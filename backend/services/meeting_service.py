@@ -15,6 +15,7 @@ import asyncio
 import os
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from fastapi import WebSocket
@@ -52,6 +53,15 @@ class MeetingRoom:
     recordings: dict[int, dict] = field(default_factory=dict)
     # 实时转录文本行（会议结束后持久化到 DB，内存临时存储）
     transcript_lines: list[str] = field(default_factory=list)
+    # 每次参与者映射变化都会递增。延迟结束任务必须携带创建时的
+    # generation，防止旧任务结束一次重连后已经变化的房间。
+    generation: int = 0
+    ending: bool = False
+    pending_auto_end_task: asyncio.Task | None = field(default=None, repr=False)
+
+
+class MeetingEndingError(RuntimeError):
+    """Raised when a participant tries to enter a room already being ended."""
 
 
 class MeetingManager:
@@ -109,27 +119,46 @@ class MeetingManager:
         loop: asyncio.AbstractEventLoop,
         avatar: str | None = None,
     ) -> ParticipantConnection:
-        """参会者加入房间：打开 PCM 录音文件，计算加入偏移。"""
+        """参会者加入或重连房间，并保留同一用户已有的录音。"""
         room = self.create_room(meeting_id)
 
         audio_file_path = os.path.join(AUDIO_DIR, f"{meeting_id}_{user_id}.pcm")
-        audio_file = open(audio_file_path, "wb")
-        join_offset = time.time() - room.started_at
-
-        conn = ParticipantConnection(
-            websocket=websocket,
-            user_id=user_id,
-            username=username,
-            conversation=conversation,
-            audio_file=audio_file,
-            audio_file_path=audio_file_path,
-            join_offset_seconds=join_offset,
-            loop=loop,
-            avatar=avatar,
-        )
-
+        replaced_conn = None
         with self._rooms_lock:
+            if room.ending:
+                raise MeetingEndingError(f"meeting {meeting_id} is ending")
+
+            self._cancel_auto_end_locked(room)
+            replaced_conn = room.participants.get(user_id)
+            recording = room.recordings.get(user_id)
+
+            # A reconnect must append to the original recording. Closing the
+            # previous handle before opening the replacement also avoids two
+            # writers racing on the same PCM file (especially on Windows).
+            if replaced_conn and replaced_conn.audio_file and not replaced_conn.audio_file.closed:
+                replaced_conn.audio_file.close()
+
+            if recording:
+                join_offset = recording["join_offset_seconds"]
+                audio_mode = "ab"
+            else:
+                join_offset = time.time() - room.started_at
+                audio_mode = "wb"
+
+            audio_file = open(audio_file_path, audio_mode)
+            conn = ParticipantConnection(
+                websocket=websocket,
+                user_id=user_id,
+                username=username,
+                conversation=conversation,
+                audio_file=audio_file,
+                audio_file_path=audio_file_path,
+                join_offset_seconds=join_offset,
+                loop=loop,
+                avatar=avatar,
+            )
             room.participants[user_id] = conn
+            room.generation += 1
             # 注册录音信息（持久保留至房间销毁，供 end_meeting 收集）
             room.recordings[user_id] = {
                 "user_id": user_id,
@@ -139,10 +168,40 @@ class MeetingManager:
                 "avatar": avatar,
             }
 
-        logger.info(f"参会者加入会议 {meeting_id}: user_id={user_id} username={username} offset={join_offset:.2f}s")
+        # Stop the superseded ASR session after the new connection is visible.
+        # Its stale websocket finally block is identity-guarded below and can no
+        # longer remove this replacement connection.
+        if replaced_conn:
+            self._close_conversation(replaced_conn)
+            logger.info(
+                f"参会者重连会议 {meeting_id}: user_id={user_id} "
+                f"username={username} offset={join_offset:.2f}s"
+            )
+        else:
+            logger.info(
+                f"参会者加入会议 {meeting_id}: user_id={user_id} "
+                f"username={username} offset={join_offset:.2f}s"
+            )
         return conn
 
-    def remove_participant(self, meeting_id: str, user_id: int):
+    @staticmethod
+    def _close_conversation(conn: ParticipantConnection):
+        """Best-effort close for a participant's provider session."""
+        try:
+            conn.conversation.end_session()
+        except Exception:
+            pass
+        try:
+            conn.conversation.close()
+        except Exception:
+            pass
+
+    def remove_participant(
+        self,
+        meeting_id: str,
+        user_id: int,
+        websocket: WebSocket | None = None,
+    ):
         """
         参会者离开：关闭 PCM 文件与 DashScope 会话，从房间移除，广播离开事件。
         返回 (conn, is_last_participant)，is_last 表示该参会者离开后房间是否已空。
@@ -151,7 +210,18 @@ class MeetingManager:
             room = self._rooms.get(meeting_id)
             if not room:
                 return None, False
+            conn = room.participants.get(user_id)
+            # A reconnect may replace the mapping before the old websocket's
+            # finally block runs. Only the socket that owns the current mapping
+            # is allowed to remove it.
+            if conn is not None and websocket is not None and conn.websocket is not websocket:
+                logger.info(
+                    f"忽略过期连接清理: meeting={meeting_id} user_id={user_id}"
+                )
+                return None, False
             conn = room.participants.pop(user_id, None)
+            if conn is not None:
+                room.generation += 1
             is_last = len(room.participants) == 0
 
         if conn is None:
@@ -164,14 +234,7 @@ class MeetingManager:
             logger.warning(f"关闭 PCM 文件失败: {e}")
 
         # 关闭 DashScope 会话
-        try:
-            conn.conversation.end_session()
-        except Exception:
-            pass
-        try:
-            conn.conversation.close()
-        except Exception:
-            pass
+        self._close_conversation(conn)
 
         # 广播离开事件
         self.broadcast_participant_event(meeting_id, conn.user_id, conn.username, joined=False)
@@ -182,6 +245,133 @@ class MeetingManager:
         # 在合并录音后通过 end_meeting 统一清理，确保不丢失录音信息
         return conn, is_last
 
+    # ------------------------------------------------------------------ #
+    #  可取消的最后一人离会宽限期 / 结束所有权
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _cancel_auto_end_locked(room: MeetingRoom) -> None:
+        """Cancel a room timer while the caller owns ``_rooms_lock``."""
+        task = room.pending_auto_end_task
+        room.pending_auto_end_task = None
+        if task is None or task.done():
+            return
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        # The timer claims its own room when the grace expires. Cancelling the
+        # currently executing task would inject CancelledError at the first
+        # merge/upload await, so only external superseders cancel it.
+        if task is not current_task:
+            task.cancel()
+
+    def cancel_scheduled_auto_end(self, meeting_id: str) -> bool:
+        """Cancel a pending delayed end, if this room still has one."""
+        with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if room is None or room.pending_auto_end_task is None:
+                return False
+            self._cancel_auto_end_locked(room)
+            return True
+
+    def schedule_auto_end(
+        self,
+        meeting_id: str,
+        callback: Callable[[str, int], Awaitable[object]],
+        *,
+        delay_seconds: float,
+    ) -> bool:
+        """End an empty room after a grace period unless a participant returns.
+
+        The callback receives the room generation captured at scheduling time.
+        It must pass that value to :meth:`begin_end`; this makes a stale timer a
+        no-op even if cancellation races with its wake-up.
+        """
+        if delay_seconds < 0:
+            raise ValueError("delay_seconds cannot be negative")
+        loop = asyncio.get_running_loop()
+
+        with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if room is None or room.participants or room.ending:
+                return False
+            generation = room.generation
+            self._cancel_auto_end_locked(room)
+
+            async def delayed_end() -> None:
+                try:
+                    await asyncio.sleep(delay_seconds)
+                    await callback(meeting_id, generation)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    logger.exception(
+                        f"延迟自动结束会议失败: meeting={meeting_id} generation={generation}"
+                    )
+                finally:
+                    with self._rooms_lock:
+                        current_room = self._rooms.get(meeting_id)
+                        current_task = asyncio.current_task()
+                        if (
+                            current_room is not None
+                            and current_room.pending_auto_end_task is current_task
+                        ):
+                            current_room.pending_auto_end_task = None
+
+            task = loop.create_task(
+                delayed_end(),
+                name=f"meeting-auto-end-{meeting_id[:12]}-{generation}",
+            )
+            room.pending_auto_end_task = task
+
+        logger.info(
+            f"会议进入离会宽限期: meeting={meeting_id} generation={generation} "
+            f"delay={delay_seconds:.1f}s"
+        )
+        return True
+
+    def begin_end(
+        self,
+        meeting_id: str,
+        *,
+        expected_generation: int | None = None,
+        require_empty: bool = False,
+    ) -> int | None:
+        """Atomically claim ownership of a room-ending transition.
+
+        Returning a generation token prevents a delayed task or concurrent end
+        request from later popping a room it no longer owns.
+        """
+        with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if room is None or room.ending:
+                return None
+            if expected_generation is not None and room.generation != expected_generation:
+                return None
+            if require_empty and room.participants:
+                return None
+
+            room.ending = True
+            room.generation += 1
+            claim_generation = room.generation
+            self._cancel_auto_end_locked(room)
+            return claim_generation
+
+    def abort_end(self, meeting_id: str, claim_generation: int) -> bool:
+        """Release an end claim when the durable status transition failed."""
+        with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if (
+                room is None
+                or not room.ending
+                or room.generation != claim_generation
+            ):
+                return False
+            room.ending = False
+            room.generation += 1
+            return True
+
     def get_participants(self, meeting_id: str) -> list[dict]:
         """返回房间内当前活跃参会者列表 [{id, name, avatar}]。"""
         with self._rooms_lock:
@@ -191,20 +381,69 @@ class MeetingManager:
             return [{"id": c.user_id, "name": c.username, "avatar": c.avatar}
                     for c in room.participants.values()]
 
-    def write_audio_chunk(self, meeting_id: str, user_id: int, data: bytes):
-        """将一段 PCM 写入参会者的录音文件。"""
+    @staticmethod
+    def _is_current_connection_locked(
+        room: MeetingRoom | None,
+        user_id: int,
+        websocket: WebSocket,
+    ) -> bool:
+        if room is None or room.ending:
+            return False
+        conn = room.participants.get(user_id)
+        return conn is not None and conn.websocket is websocket
+
+    def is_current_connection(
+        self,
+        meeting_id: str,
+        user_id: int,
+        websocket: WebSocket,
+    ) -> bool:
+        """Return whether this socket still owns the user's room connection."""
+        with self._rooms_lock:
+            return self._is_current_connection_locked(
+                self._rooms.get(meeting_id), user_id, websocket
+            )
+
+    def write_audio_chunk(
+        self,
+        meeting_id: str,
+        user_id: int,
+        data: bytes,
+        websocket: WebSocket | None = None,
+    ) -> bool:
+        """将 PCM 写入当前连接；忽略已被重连替换的旧 socket。"""
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
             conn = room.participants.get(user_id) if room else None
+        if conn and websocket is not None and conn.websocket is not websocket:
+            return False
         if conn and conn.audio_file and not conn.audio_file.closed:
             conn.audio_file.write(data)
+            return True
+        return False
 
-    def add_transcript_line(self, meeting_id: str, text: str):
-        """向指定会议的转录文本列表追加一行。"""
+    def add_transcript_line(
+        self,
+        meeting_id: str,
+        text: str,
+        *,
+        source_user_id: int | None = None,
+        source_websocket: WebSocket | None = None,
+    ) -> bool:
+        """向会议追加文本，并可拒绝旧 provider 的迟到结果。"""
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
-            if room:
+            if source_websocket is not None and (
+                source_user_id is None
+                or not self._is_current_connection_locked(
+                    room, source_user_id, source_websocket
+                )
+            ):
+                return False
+            if room and not room.ending:
                 room.transcript_lines.append(text)
+                return True
+        return False
 
     def get_transcript_lines(self, meeting_id: str) -> list[str]:
         """获取转录文本行列表（原始列表，不拼接）。"""
@@ -235,7 +474,9 @@ class MeetingManager:
         speaker_name: str,
         text: str,
         is_final: bool,
-    ):
+        *,
+        source_websocket: WebSocket | None = None,
+    ) -> bool:
         """向房间内所有参会者广播转写结果（带说话人标签）。"""
         message = {
             "type": "transcript",
@@ -246,11 +487,23 @@ class MeetingManager:
         }
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
+            if source_websocket is not None and not self._is_current_connection_locked(
+                room, speaker_id, source_websocket
+            ):
+                return False
             participants = list(room.participants.values()) if room else []
         for conn in participants:
             self._send_to_participant(conn, message)
+        return bool(participants)
 
-    def broadcast_speech_event(self, meeting_id: str, speaker_id: int, started: bool):
+    def broadcast_speech_event(
+        self,
+        meeting_id: str,
+        speaker_id: int,
+        started: bool,
+        *,
+        source_websocket: WebSocket | None = None,
+    ) -> bool:
         """广播 VAD 语音开始/停止事件（带说话人标签）。"""
         message = {
             "type": "speech_started" if started else "speech_stopped",
@@ -258,9 +511,14 @@ class MeetingManager:
         }
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
+            if source_websocket is not None and not self._is_current_connection_locked(
+                room, speaker_id, source_websocket
+            ):
+                return False
             participants = list(room.participants.values()) if room else []
         for conn in participants:
             self._send_to_participant(conn, message)
+        return bool(participants)
 
     def route_signal(
         self,
@@ -270,8 +528,10 @@ class MeetingManager:
         to_user_id: int,
         signal_type: str,
         data,
-    ):
-        """将 WebRTC 信令路由给指定目标参会者。"""
+        *,
+        source_websocket: WebSocket | None = None,
+    ) -> bool:
+        """仅把当前 source socket 的 WebRTC 信令路由给目标参会者。"""
         message = {
             "type": "signal",
             "from": from_user_id,
@@ -281,14 +541,30 @@ class MeetingManager:
         }
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
+            source_conn = room.participants.get(from_user_id) if room else None
+            if (
+                source_conn is None
+                or room.ending
+                or (
+                    source_websocket is not None
+                    and source_conn.websocket is not source_websocket
+                )
+            ):
+                logger.info(
+                    f"忽略过期连接信令: meeting={meeting_id} "
+                    f"from={from_user_id} type={signal_type}"
+                )
+                return False
             conn = room.participants.get(to_user_id) if room else None
         if conn:
             self._send_to_participant(conn, message)
+            return True
         else:
             logger.warning(
                 f"信令丢弃: 目标参会者不在房间 meeting={meeting_id} "
                 f"to_user={to_user_id} type={signal_type} from={from_user_id}"
             )
+            return False
 
     def broadcast_participant_event(
         self, meeting_id: str, user_id: int, username: str, joined: bool, avatar: str | None = None
@@ -320,14 +596,31 @@ class MeetingManager:
     #  结束会议（收集录音信息）
     # ------------------------------------------------------------------ #
 
-    def end_meeting(self, meeting_id: str) -> list[dict]:
+    def end_meeting(
+        self,
+        meeting_id: str,
+        *,
+        claim_generation: int | None = None,
+    ) -> list[dict]:
         """
         结束会议：关闭所有参会者连接与 PCM 文件，返回录音信息供合并。
         返回所有已注册录音 [{user_id, audio_file_path, join_offset_seconds}]，
         包括已离会的参会者（录音文件已关闭，但仍参与合并）。
         """
         with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if claim_generation is not None and (
+                room is None
+                or not room.ending
+                or room.generation != claim_generation
+            ):
+                logger.info(
+                    f"忽略过期结束任务: meeting={meeting_id} claim={claim_generation}"
+                )
+                return []
             room = self._rooms.pop(meeting_id, None)
+            if room is not None:
+                self._cancel_auto_end_locked(room)
 
         if room is None:
             logger.warning(f"结束会议时房间不存在: {meeting_id}")

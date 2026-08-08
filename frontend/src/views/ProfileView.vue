@@ -55,7 +55,7 @@ async function handleAvatarUpload(options: UploadRequestOptions) {
     options.onSuccess?.({})
   } catch (e: any) {
     ElMessage.error(getErrorMessage(e, '头像上传失败，请稍后重试'))
-    options.onError?.(e as Error)
+    options.onError?.(e)
   } finally {
     uploadingAvatar.value = false
   }

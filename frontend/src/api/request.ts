@@ -74,7 +74,11 @@ request.interceptors.response.use(
       // 提取后端错误信息
       const detail = error.response?.data?.detail || error.response?.data?.status_message
       // /auth 与 /user 接口的错误由各页面自行提示，避免重复弹窗
-      const isSelfHandled = error.config?.url?.includes('/auth/') || error.config?.url?.includes('/user/')
+      const isSelfHandled =
+        error.config?.url?.includes('/auth/') ||
+        error.config?.url?.includes('/user/') ||
+        // ICE 错误由会议页在有限重试后统一提示，避免每次重试重复弹窗。
+        error.config?.url?.includes('/meeting/ice-servers')
       if (detail && !isSelfHandled) {
         ElMessage.error(detail)
       }

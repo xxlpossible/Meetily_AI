@@ -8,6 +8,7 @@
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
     "type-check": "vue-tsc --noEmit",
+    "test:realtime-meeting": "node test/realtime-meeting-policy.mjs && node test/realtime-meeting-repro.mjs && node test/webrtc-signaling-resilience.mjs && node test/meeting-websocket-reconnect.mjs",
     "lint": "eslint . --ext .vue,.js,.ts --fix"
   },
   "dependencies": {

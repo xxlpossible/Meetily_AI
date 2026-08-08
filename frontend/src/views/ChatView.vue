@@ -263,7 +263,7 @@ onMounted(async () => {
               </div>
               <button
                 class="chat-item-delete"
-                @click.stop="handleDeleteSession(session.session_id, session.session_name)"
+                @click.stop="handleDeleteSession(session.session_id, session.session_name || undefined)"
                 title="删除会话"
               >
                 ×

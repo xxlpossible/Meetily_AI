@@ -9,6 +9,7 @@ import type {
   MeetingStatisticsData,
   CreateMeetingData,
   JoinMeetingData,
+  MeetingIceServersData,
   Participant,
   MeetingStatusItem,
   MeetingResultData,
@@ -28,6 +29,17 @@ export const meetingApi = {
   /** 加入会议 */
   async join(meetingId: string): Promise<JoinMeetingData> {
     const resp = await request.post<ApiResponse<JoinMeetingData>>(`/meeting/${meetingId}/join`)
+    if (resp.data.status_code === 200) return resp.data.data
+    throw new Error(resp.data.status_message)
+  },
+
+  /** 获取当前部署环境的 WebRTC STUN/TURN 配置 */
+  async getIceServers(meetingId: string): Promise<MeetingIceServersData> {
+    const resp = await request.get<ApiResponse<MeetingIceServersData>>('/meeting/ice-servers', {
+      // 该请求位于会议初始化关键路径；调用方会有限重试并按环境验证 TURN。
+      timeout: 1500,
+      params: { meeting_id: meetingId },
+    })
     if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
   },

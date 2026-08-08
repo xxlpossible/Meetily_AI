@@ -16,6 +16,9 @@ RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debia
     gcc \
     libmagic1 \
     ffmpeg \
+    tzdata \
+    && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+    && echo "Asia/Shanghai" > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
 # 安装 uv（快速 Python 包管理器，使用阿里云 PyPI 镜像）
@@ -26,6 +29,9 @@ WORKDIR /app
 # 设置虚拟环境路径，让 uv 和后续命令都能找到
 ENV VIRTUAL_ENV=/app/.venv
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
+
+# 设置时区为北京时间（UTC+8），修复容器日志时间相差 8 小时的问题
+ENV TZ=Asia/Shanghai
 
 # ---- 第一阶段：安装依赖（利用 Docker 缓存层） ----
 COPY backend/pyproject.toml backend/uv.lock ./

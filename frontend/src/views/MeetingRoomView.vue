@@ -13,6 +13,12 @@ import { getAccessToken } from '@/api/request'
 import { useAudioCapture } from '@/composables/useAudioCapture'
 import { useMeetingWebSocket } from '@/composables/useMeetingWebSocket'
 import { useWebRTC } from '@/composables/useWebRTC'
+import {
+  createMeetingLifecycleGuard,
+  getTerminalMeetingCloseAction,
+  loadMeetingRtcConfiguration,
+  reconcileParticipantSnapshot,
+} from '@/utils/meetingRealtime'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import type { Participant } from '@/api/types'
 
@@ -62,12 +68,13 @@ const sidebarCollapsed = ref(false)
 
 // ---- Composables ----
 const { start: startAudio, stop: stopAudio, getStream, setTrackEnabled } = useAudioCapture()
-const { connected, connect: connectWS, sendAudio, sendSignal, disconnect: disconnectWS } = useMeetingWebSocket()
+const { connected, reconnecting, connect: connectWS, sendAudio, sendSignal, disconnect: disconnectWS } = useMeetingWebSocket()
 const { isReady: webrtcReady, initialize: initWebRTC, connectToPeer, handleSignal: handleWebRTCSignal, closePeerConnection, closeAll: closeAllWebRTC } = useWebRTC()
 
 // ---- 计时器 ----
 let timerInterval: ReturnType<typeof setInterval> | null = null
 let pollParticipantsTimer: ReturnType<typeof setInterval> | null = null
+const lifecycleGuard = createMeetingLifecycleGuard()
 
 // ---- 计算属性 ----
 const timerDisplay = computed(() => {
@@ -106,8 +113,18 @@ async function copyMeetingId() {
 // ---- 生命周期 ----
 onMounted(async () => {
   try {
-    // 1. 加入会议
+    // 1. ICE 短期凭据只签发给活跃会议成员，因此必须先完成 join。
     const data = await meetingApi.join(meetingId)
+    if (lifecycleGuard.stopIfDisposed()) return
+
+    // 生产环境中 TURN 是完整 Mesh 的必要条件；有限重试后仍不可用就阻止
+    // 入会，不能静默降级为仅 STUN。
+    const rtcConfiguration = await loadMeetingRtcConfiguration(
+      () => meetingApi.getIceServers(meetingId),
+      { attempts: 2, retryDelayMs: 300, requireTurn: import.meta.env.PROD },
+    )
+    if (lifecycleGuard.stopIfDisposed()) return
+
     meetingName.value = data.meeting_name
     isHost.value = data.is_host
     meetingStore.setCurrentMeeting(meetingId, data.meeting_name, data.is_host)
@@ -124,13 +141,14 @@ onMounted(async () => {
         sendAudio(pcm)
       }
     })
+    if (lifecycleGuard.stopIfDisposed(cleanup)) return
 
     // 2.5 初始化 WebRTC（仅注入依赖：麦克风流 + 信令函数）
     // 不在此处发起连接——等 WS 连上后由 handleParticipantsList 回调触发，
     // 确保 sendSignal 时 WS 已 open（参考 frontend_test/meeting.js 方案）
     const stream = getStream()
     if (stream && authStore.userId) {
-      initWebRTC(stream, authStore.userId, sendSignal)
+      initWebRTC(stream, authStore.userId, sendSignal, rtcConfiguration)
     }
 
     // 3. 连接 WebSocket
@@ -142,22 +160,26 @@ onMounted(async () => {
     // 5. 启动参与者轮询（每 10s）
     pollParticipantsTimer = setInterval(pollParticipants, 10000)
   } catch (e: any) {
+    cleanup()
+    if (lifecycleGuard.isDisposed()) return
     ElMessage.error(e.message || '加入会议失败')
     router.push('/dashboard')
   }
 })
 
 onUnmounted(() => {
+  lifecycleGuard.dispose()
   cleanup()
 })
 
 // ---- WebSocket ----
 function connectWebSocket() {
-  const token = getAccessToken()
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const url = `${proto}//${location.host}/api/v1/meeting/ws/realtime?meeting_id=${encodeURIComponent(meetingId)}&token=${encodeURIComponent(token || '')}`
-
-  connectWS(url, handleWsMessage, handleWsClose)
+  // URL 在每次实际连接时重新生成，确保自动重连使用刷新后的 access token。
+  connectWS(() => {
+    const token = getAccessToken()
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${proto}//${location.host}/api/v1/meeting/ws/realtime?meeting_id=${encodeURIComponent(meetingId)}&token=${encodeURIComponent(token || '')}`
+  }, handleWsMessage, handleWsClose)
 }
 
 function handleWsMessage(msg: any) {
@@ -190,9 +212,11 @@ function handleWsMessage(msg: any) {
 }
 
 function handleWsClose(code: number) {
-  if (code === 4401) {
-    ElMessage.error('认证失败，请重新登录')
-    router.push('/login')
+  const terminalAction = getTerminalMeetingCloseAction(code)
+  if (terminalAction) {
+    cleanup()
+    ElMessage.error(terminalAction.message)
+    router.push(terminalAction.route)
   } else if (code === 1000) {
     // 正常关闭
   } else if (code !== 1006) {
@@ -232,14 +256,24 @@ function scrollTranscriptToBottom() {
 
 // ---- 参与者 ----
 function handleParticipantsList(list: Participant[]) {
-  list.forEach((p) => {
-    participants.set(p.id, p)
+  applyParticipantSnapshot(list, true)
+}
+
+function applyParticipantSnapshot(list: Participant[], connectPeers: boolean) {
+  reconcileParticipantSnapshot(participants, list, (userId) => {
+    speakingSpeakers.delete(userId)
+    closePeerConnection(userId)
+  })
+
+  if (connectPeers) {
+    list.forEach((p) => {
     // WS 已连接，此时发起 WebRTC 连接（参考 meeting.js 方案）
     // connectToPeer 内部已去重（已存在连接则跳过）
-    if (webrtcReady.value && p.id !== authStore.userId) {
-      connectToPeer(p.id)
-    }
-  })
+      if (webrtcReady.value && p.id !== authStore.userId) {
+        connectToPeer(p.id)
+      }
+    })
+  }
 }
 
 function handleParticipantJoined(user: Participant) {
@@ -260,9 +294,8 @@ function handleParticipantLeft(user: any) {
 async function pollParticipants() {
   try {
     const list = await meetingApi.getParticipants(meetingId)
-    list.forEach((p) => {
-      participants.set(p.id, p)
-    })
+    // HTTP 列表同样是权威快照；WS 在线时还可补偿偶发遗漏的 joined 信号。
+    applyParticipantSnapshot(list, connected.value)
   } catch {
     // 静默失败
   }
@@ -342,17 +375,6 @@ function startTimer() {
 }
 
 // ---- 视频停靠区 ----
-function addDockedVideo(userId: number, userName: string, stream: MediaStream) {
-  // 避免重复添加
-  if (dockedVideos.some((v) => v.userId === userId)) return
-  dockedVideos.push({
-    userId,
-    userName,
-    stream,
-    minimizedAt: formatTime(new Date()),
-  })
-}
-
 function removeDockedVideo(userId: number) {
   const idx = dockedVideos.findIndex((v) => v.userId === userId)
   if (idx !== -1) {
@@ -406,7 +428,8 @@ function toggleSidebar() {
                   <polyline points="20 6 9 17 4 12"/>
                 </svg>
               </button>
-              <span v-if="!connected" class="ws-status ws-status-offline">· 离线</span>
+              <span v-if="reconnecting" class="ws-status ws-status-offline">· 重连中</span>
+              <span v-else-if="!connected" class="ws-status ws-status-offline">· 离线</span>
               <span v-else class="ws-status ws-status-online">· 在线</span>
             </div>
           </div>
@@ -445,7 +468,7 @@ function toggleSidebar() {
           class="transcript-line"
         >
           <div class="tl-speaker">
-            <img v-if="getAvatar(t.speaker_id)" :src="getAvatar(t.speaker_id)" class="tl-avatar-img" alt="" />
+            <img v-if="getAvatar(t.speaker_id)" :src="getAvatar(t.speaker_id) || undefined" class="tl-avatar-img" alt="" />
             <div v-else class="tl-avatar" :class="`tl-avatar-${t.speaker_id % 4}`">
               {{ t.speaker_name?.charAt(0) || '?' }}
             </div>
@@ -464,7 +487,7 @@ function toggleSidebar() {
           class="transcript-line interim"
         >
           <div class="tl-speaker">
-            <img v-if="getAvatar(t.speaker_id)" :src="getAvatar(t.speaker_id)" class="tl-avatar-img" alt="" />
+            <img v-if="getAvatar(t.speaker_id)" :src="getAvatar(t.speaker_id) || undefined" class="tl-avatar-img" alt="" />
             <div v-else class="tl-avatar" :class="`tl-avatar-${t.speaker_id % 4}`">
               {{ t.speaker_name?.charAt(0) || '?' }}
             </div>

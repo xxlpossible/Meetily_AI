@@ -3,6 +3,7 @@ import re
 
 import yaml
 from loguru import logger
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings
 
 from utils.env import load_project_env
@@ -31,6 +32,14 @@ class Settings(BaseSettings):
     database_url: str | None = None
     redis_url: str | dict | None = None
     celery_redis_url: str | dict | None = None
+    # Browsers need a public STUN server even when TURN relay is disabled.  The
+    # production environment overrides this with the co-located coturn URL.
+    webrtc_stun_urls: str = "stun:stun.l.google.com:19302"
+    webrtc_turn_urls: str | None = None
+    coturn_shared_secret: SecretStr | None = None
+    coturn_shared_secret_file: str | None = None
+    webrtc_require_turn: bool = False
+    coturn_credential_ttl_seconds: int = Field(default=3600, ge=60, le=86_400)
 
     @staticmethod
     def get_all_config():

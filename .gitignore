@@ -35,6 +35,11 @@ backend/checkpoints.db
 backend/*.db
 backend/*.sqlite3
 backend/test
+!backend/test/
+backend/test/*
+!backend/test/test_realtime_meeting_repro.py
+!backend/test/test_meeting_manager_reconnect.py
+!backend/test/test_resilient_realtime_asr.py
 
 # ===== Node.js (frontend) =====
 node_modules/
@@ -68,6 +73,13 @@ coverage/
 # ===== 设计稿与文档（不纳入版本控制）=====
 design/
 docs/
+!docs/
+docs/*
+!docs/TROUBLESHOOTING.md
+!docs/DEPLOY.md
+!docs/agents/
+docs/agents/*
+!docs/agents/*.md
 
 # ===== WorkBuddy / CodeBuddy 工具元数据 =====
 .workbuddy/

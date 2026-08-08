@@ -110,6 +110,18 @@ export interface JoinMeetingData {
   participants: Participant[]
 }
 
+/** WebRTC ICE 服务配置（由后端按部署环境动态下发） */
+export interface MeetingIceServer {
+  urls: string | string[]
+  username?: string
+  credential?: string
+}
+
+export interface MeetingIceServersData {
+  iceServers: MeetingIceServer[]
+  iceTransportPolicy?: 'all' | 'relay'
+}
+
 // ---- 转写/录音 ----
 export interface TranscriptionItem {
   id: string

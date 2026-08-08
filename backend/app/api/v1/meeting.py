@@ -40,13 +40,24 @@ from core.database.models.user import User, UserDao
 from services import audio_service as audio_merger
 from services.meeting_callback import MeetingCallback
 from services.meeting_service import meeting_manager
+from services.resilient_realtime_asr import ResilientRealtimeASRSession
 from settings import settings
 from task.tasks import transcription
 from app.api.deps import get_current_user
 from utils.security import TOKEN_TYPE_ACCESS, decode_token
+from utils.webrtc_ice import IceServerConfigurationError, get_ice_servers
 from core.storage.uploader import TmpFilesUploader
 
 router = APIRouter(prefix="/meeting", tags=["会议"])
+
+# A transient browser/network loss must not immediately finalize the meeting:
+# the frontend reconnects after one second. Twelve seconds is long enough for
+# its capped retry sequence to recover while still finalizing abandoned rooms.
+MEETING_AUTO_END_GRACE_SECONDS = 12.0
+# Frontend AudioWorklet/ScriptProcessor chunks are normally 8192 bytes
+# (4096 signed 16-bit samples). Allow batching headroom while preventing one
+# websocket frame from consuming the ASR queue and process memory unchecked.
+MAX_MEETING_PCM_FRAME_BYTES = 64 * 1024
 
 
 # ----------------------------- 请求体 ----------------------------- #
@@ -93,6 +104,23 @@ async def create_meeting(
         "host_user_id": current_user.id,
         "need_summary": meeting.need_summary,
     })
+
+
+@router.get("/ice-servers", summary="获取 WebRTC ICE 服务器配置")
+async def get_meeting_ice_servers(
+        meeting_id: str = Query(..., min_length=1),
+        current_user: User = Depends(get_current_user),
+):
+    """向活跃会议成员下发短期 TURN 凭据；共享密钥永不发送到浏览器。"""
+    meeting = MeetingDao.get_by_id(m_id=meeting_id, user_id=current_user.id)
+    if not meeting or meeting.status != MeetingStatus.ACTIVE.value:
+        raise HTTPException(status_code=403, detail="无权获取该会议的中继凭据")
+    try:
+        ice_servers = get_ice_servers(current_user.id)
+    except IceServerConfigurationError as exc:
+        logger.error(f"WebRTC ICE 配置无效: {exc}")
+        raise HTTPException(status_code=503, detail="WebRTC 中继服务配置不可用") from exc
+    return resp_200(data={"iceServers": ice_servers})
 
 
 @router.post("/list", summary="我的会议列表")
@@ -295,6 +323,13 @@ async def end_meeting(
     if meeting.status != MeetingStatus.ACTIVE.value:
         raise HTTPException(status_code=400, detail="会议已结束")
 
+    # Claim the room and durably leave ACTIVE before any merge/upload await.
+    # This prevents a reconnect from creating a new room while the old room is
+    # already being finalized in the background.
+    claim_generation = _claim_meeting_end(meeting_id)
+    if claim_generation is None:
+        raise HTTPException(status_code=400, detail="会议正在结束或无活动会议房间")
+
     # 0. 先广播 meeting_ended（必须在 end_meeting pop 房间之前），
     #    确保剩余参会者收到通知立刻停止音频并退出会议室
     t_id = uuid.uuid4().hex
@@ -305,10 +340,13 @@ async def end_meeting(
     logger.info(f"会议 {meeting_id} 读取到 {len(realtime_lines)} 行实时转录文本")
 
     # 2. 关闭所有连接，收集录音信息（从内存房间）
-    participants_info = meeting_manager.end_meeting(meeting_id)
+    participants_info = meeting_manager.end_meeting(
+        meeting_id, claim_generation=claim_generation
+    )
     logger.info(f"会议 {meeting_id} 收集到 {len(participants_info)} 路录音")
 
     if not participants_info:
+        MeetingDao.update_status(meeting_id, MeetingStatus.ERROR.value)
         raise HTTPException(status_code=400, detail="会议无录音数据")
 
     # 执行共享的结束会议逻辑（使用预生成的 t_id）
@@ -508,30 +546,54 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
         user_id=user_id,
         username=username,
         room_started_at=room_started_at,
+        websocket=websocket,
     )
-    conversation = OmniRealtimeConversation(
-        model='qwen3-asr-flash-realtime',
-        callback=callback,
-        api_key=dashscope_config.get("api_key"),
-        url=ws_url,
+    def handle_asr_status(status: str, details: dict):
+        """Record provider health without exposing credentials or killing signaling."""
+        if status == "connected":
+            logger.info(
+                f"[Meeting] DashScope 会话已就绪: meeting={meeting_id} user={username}"
+            )
+        elif status in {"provider_error", "reconnecting", "buffer_overflow"}:
+            logger.warning(
+                f"[Meeting] ASR 状态: meeting={meeting_id} user={username} "
+                f"status={status} phase={details.get('phase')} "
+                f"failure={details.get('failure')} dropped={details.get('dropped_chunks')}"
+            )
+
+    # Provider connect/update/append are synchronous SDK calls. Keep all of
+    # them on a dedicated worker so participant registration and WebRTC
+    # signaling are immediate, and buffer startup/reconnect PCM in FIFO order.
+    conversation = ResilientRealtimeASRSession(
+        OmniRealtimeConversation,
+        conversation_kwargs={
+            "model": "qwen3-asr-flash-realtime",
+            "callback": callback,
+            "api_key": dashscope_config.get("api_key"),
+            "url": ws_url,
+        },
+        session_kwargs={
+            "output_modalities": [MultiModality.TEXT],
+            "enable_input_audio_transcription": True,
+            "transcription_params": TranscriptionParams(
+                language="zh",
+                sample_rate=16000,
+                input_audio_format="pcm",
+            ),
+            "enable_turn_detection": True,
+            "turn_detection_type": "server_vad",
+        },
+        status_callback=handle_asr_status,
+        # ScriptProcessor emits roughly four 4096-sample chunks per second.
+        # Ten seconds covers normal startup while drop-oldest prevents stale
+        # transcript catch-up from drifting far behind live audio.
+        max_buffer_chunks=40,
+        worker_name=f"meeting-asr-{meeting_id[:8]}-{user_id}",
     )
 
     try:
-        conversation.connect()
-        conversation.update_session(
-            output_modalities=[MultiModality.TEXT],
-            enable_input_audio_transcription=True,
-            transcription_params=TranscriptionParams(
-                language='zh',
-                sample_rate=16000,
-                input_audio_format="pcm"
-            ),
-            enable_turn_detection=True,
-            turn_detection_type='server_vad'
-        )
-        logger.info(f"[Meeting] DashScope 会话已就绪: meeting={meeting_id} user={username}")
-
-        # 4. 加入房间（开 PCM 录音文件、记 join_offset）
+        # 4. 先加入房间（开 PCM 录音文件、记 join_offset），不要让外部 ASR
+        # 初始化阻塞参与者列表和 WebRTC 协商。
         meeting_manager.add_participant(
             meeting_id=meeting_id,
             websocket=websocket,
@@ -553,6 +615,9 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
         # 广播加入事件给其他参会者
         meeting_manager.broadcast_participant_event(meeting_id, user_id, username, joined=True, avatar=user.avatar)
 
+        # 房间和信令已就绪后再异步启动 ASR；启动期间收到的 PCM 会被缓存。
+        conversation.start()
+
         # 5. 接收循环：同时处理二进制(音频)和文本(信令)
         while True:
             msg = await websocket.receive()
@@ -564,10 +629,22 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
             if "bytes" in msg:
                 data = msg["bytes"]
                 if data:
+                    frame_size = len(data)
+                    if (
+                        frame_size > MAX_MEETING_PCM_FRAME_BYTES
+                        or frame_size % 2 != 0
+                    ):
+                        logger.warning(
+                            f"[Meeting] 丢弃非法 PCM 帧: meeting={meeting_id} "
+                            f"user={username} bytes={frame_size}"
+                        )
+                        continue
                     audio_b64 = base64.b64encode(data).decode('ascii')
                     conversation.append_audio(audio_b64)
                     # 同时写入 PCM 录音文件
-                    meeting_manager.write_audio_chunk(meeting_id, user_id, data)
+                    meeting_manager.write_audio_chunk(
+                        meeting_id, user_id, data, websocket=websocket
+                    )
                 else:
                     break
 
@@ -581,7 +658,8 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
                     if to_user_id is not None and signal_type:
                         meeting_manager.route_signal(
                             meeting_id, user_id, username,
-                            to_user_id, signal_type, signal_data
+                            to_user_id, signal_type, signal_data,
+                            source_websocket=websocket,
                         )
                 except json.JSONDecodeError:
                     logger.warning(f"[Meeting] 无效信令消息: {text_msg[:200]}")
@@ -595,19 +673,54 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
         logger.error(f"[Meeting] WS 异常: meeting={meeting_id} user={username}, {e!r}")
     finally:
         # 6. 清理：移除参会者、关 PCM、关 DashScope、广播离开
-        _conn, is_last = meeting_manager.remove_participant(meeting_id, user_id)
+        _conn, is_last = meeting_manager.remove_participant(
+            meeting_id, user_id, websocket=websocket
+        )
         if is_last:
-            # 最后一人离开：自动结束会议（合并录音 → OSS 上传 → 触发转录任务）
-            logger.info(f"[Meeting] 最后一名参会者离开，自动结束会议: meeting={meeting_id}")
-            try:
-                await auto_end_meeting(meeting_id)
-            except Exception:
-                logger.exception(f"[Meeting] 自动结束会议失败: meeting={meeting_id}")
+            # Give transient disconnects time to reconnect. add_participant
+            # cancels this task and increments the room generation; even if a
+            # cancellation races with wake-up, the stale generation cannot
+            # claim the reconnected room.
+            scheduled = meeting_manager.schedule_auto_end(
+                meeting_id,
+                auto_end_meeting,
+                delay_seconds=MEETING_AUTO_END_GRACE_SECONDS,
+            )
+            if scheduled:
+                logger.info(
+                    f"[Meeting] 最后一名参会者离开，{MEETING_AUTO_END_GRACE_SECONDS:.0f}s "
+                    f"后自动结束: meeting={meeting_id}"
+                )
         else:
             logger.info(f"[Meeting] 参会者 {username} 离开，房间仍有其他参会者: meeting={meeting_id}")
 
 
-async def auto_end_meeting(meeting_id: str) -> bool:
+def _claim_meeting_end(
+        meeting_id: str,
+        *,
+        expected_generation: int | None = None,
+        require_empty: bool = False,
+) -> int | None:
+    """Claim the in-memory room and persist the non-ACTIVE gate synchronously."""
+    claim_generation = meeting_manager.begin_end(
+        meeting_id,
+        expected_generation=expected_generation,
+        require_empty=require_empty,
+    )
+    if claim_generation is None:
+        return None
+    try:
+        MeetingDao.update_status(meeting_id, MeetingStatus.END_AND_ANALYZE.value)
+    except Exception:
+        meeting_manager.abort_end(meeting_id, claim_generation)
+        raise
+    return claim_generation
+
+
+async def auto_end_meeting(
+        meeting_id: str,
+        expected_generation: int | None = None,
+) -> bool:
     """
     自动结束会议：当最后一名参会者离开房间时调用。
 
@@ -627,19 +740,28 @@ async def auto_end_meeting(meeting_id: str) -> bool:
         logger.info(f"[AutoEnd] 会议已结束或异常，跳过: {meeting_id} status={meeting.status}")
         return False
     
-    # 安全校验：最后一人已离开，房间应为空
-    if meeting_manager.room_exists(meeting_id):
-        participants = meeting_manager.get_participants(meeting_id)
-        if len(participants) > 0:
-            logger.warning(f"[AutoEnd] 房间仍有参会者，不自动结束: {meeting_id}")
-            return False
+    # The grace timer may be stale after a reconnect. Claiming with its room
+    # generation and an empty-room precondition makes that timer a no-op.
+    claim_generation = _claim_meeting_end(
+        meeting_id,
+        expected_generation=expected_generation,
+        require_empty=True,
+    )
+    if claim_generation is None:
+        logger.info(
+            f"[AutoEnd] 宽限期任务已失效或房间重新有人加入: {meeting_id} "
+            f"generation={expected_generation}"
+        )
+        return False
     
     # 读取实时转录文本（必须在 end_meeting 之前，因为 end_meeting 会 pop 掉房间）
     realtime_lines = meeting_manager.get_transcript_lines(meeting_id)
     logger.info(f"[AutoEnd] 会议 {meeting_id} 读取到 {len(realtime_lines)} 行实时转录文本")
 
     # 收集录音信息（如果房间还存在，end_meeting 会清理房间录音）
-    participants_info = meeting_manager.end_meeting(meeting_id)
+    participants_info = meeting_manager.end_meeting(
+        meeting_id, claim_generation=claim_generation
+    )
     logger.info(f"[AutoEnd] 会议 {meeting_id} 自动结束，收集到 {len(participants_info)} 路录音")
     
     if not participants_info:

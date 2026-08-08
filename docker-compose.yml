@@ -15,6 +15,8 @@ services:
     container_name: meetily-nginx
     ports:
       - "80:80"
+    environment:
+      - TZ=Asia/Shanghai
     depends_on:
       - backend
     networks:
@@ -41,7 +43,13 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Shanghai
       - CORS_ORIGINS=${CORS_ORIGINS:-}
+      # Mask the env_file value and read the same secret as coturn from a file.
+      - COTURN_SHARED_SECRET=
+      - COTURN_SHARED_SECRET_FILE=/run/secrets/coturn_shared_secret
+    secrets:
+      - coturn_shared_secret
     depends_on:
       mysql:
         condition: service_healthy
@@ -84,6 +92,10 @@ services:
       --pool=eventlet
     env_file:
       - .env
+    environment:
+      - TZ=Asia/Shanghai
+      # Celery does not issue TURN credentials; mask the env_file secret.
+      - COTURN_SHARED_SECRET=
     depends_on:
       mysql:
         condition: service_healthy
@@ -115,6 +127,7 @@ services:
     image: mysql:8.0
     container_name: meetily-mysql
     environment:
+      TZ: Asia/Shanghai
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-123456}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-graduation_db}
       MYSQL_CHARSET: utf8mb4
@@ -153,6 +166,8 @@ services:
   redis:
     image: redis:7-alpine
     container_name: meetily-redis
+    environment:
+      TZ: Asia/Shanghai
     command: >
       redis-server
       --maxmemory 256mb
@@ -174,6 +189,95 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Coturn provides relay candidates when browsers cannot establish a direct
+  # peer-to-peer route. Its REST secret is mounted as a Docker secret and used
+  # only to generate short-lived credentials in the backend.
+  coturn:
+    image: coturn/coturn:${COTURN_IMAGE_TAG:-4.15.0-r0-alpine}
+    container_name: meetily-coturn
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        secret="$$(cat /run/secrets/coturn_shared_secret)"
+        if [ -z "$$secret" ]; then
+          echo "COTURN_SHARED_SECRET must not be empty" >&2
+          exit 1
+        fi
+        umask 077
+        {
+          printf '%s\n' \
+            'listening-port=3478' \
+            'listening-ip=0.0.0.0' \
+            'fingerprint' \
+            'use-auth-secret' \
+            'no-cli' \
+            'no-tls' \
+            'no-dtls' \
+            'no-multicast-peers' \
+            'stale-nonce=600' \
+            'user-quota=32' \
+            'total-quota=900' \
+            'max-bps=262144' \
+            'denied-peer-ip=0.0.0.0-0.255.255.255' \
+            'denied-peer-ip=10.0.0.0-10.255.255.255' \
+            'denied-peer-ip=100.64.0.0-100.127.255.255' \
+            'denied-peer-ip=127.0.0.0-127.255.255.255' \
+            'denied-peer-ip=169.254.0.0-169.254.255.255' \
+            'denied-peer-ip=172.16.0.0-172.31.255.255' \
+            'denied-peer-ip=192.168.0.0-192.168.255.255' \
+            'denied-peer-ip=198.18.0.0-198.19.255.255' \
+            'denied-peer-ip=::-::1' \
+            'denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' \
+            'denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff' \
+            'log-file=stdout' \
+            'simple-log' \
+            'pidfile=/tmp/turnserver.pid'
+          printf 'realm=%s\n' "$$COTURN_REALM"
+          printf 'server-name=%s\n' "$$COTURN_REALM"
+          printf 'external-ip=%s\n' "$$COTURN_EXTERNAL_IP"
+          printf 'denied-peer-ip=%s\n' "$$COTURN_EXTERNAL_IP"
+          printf 'min-port=%s\n' "$$COTURN_MIN_PORT"
+          printf 'max-port=%s\n' "$$COTURN_MAX_PORT"
+          printf 'static-auth-secret=%s\n' "$$secret"
+        } > /tmp/turnserver.conf
+        unset secret
+        exec turnserver -c /tmp/turnserver.conf
+    environment:
+      COTURN_REALM: ${COTURN_REALM:?COTURN_REALM is required}
+      COTURN_EXTERNAL_IP: ${COTURN_EXTERNAL_IP:?COTURN_EXTERNAL_IP is required}
+      COTURN_MIN_PORT: ${COTURN_MIN_PORT:-49152}
+      COTURN_MAX_PORT: ${COTURN_MAX_PORT:-50175}
+      TZ: Asia/Shanghai
+    secrets:
+      - coturn_shared_secret
+    ports:
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "${COTURN_MIN_PORT:-49152}-${COTURN_MAX_PORT:-50175}:${COTURN_MIN_PORT:-49152}-${COTURN_MAX_PORT:-50175}/udp"
+    networks:
+      # Isolate the public relay from backend, MySQL, and Redis.
+      - turn-net
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /var/lib/coturn:size=16m,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pidof turnserver >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    mem_limit: 256m
+    mem_reservation: 64m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 # ─────────────────────────────────────────────
 # 自定义网络
 # ─────────────────────────────────────────────
@@ -181,6 +285,9 @@ networks:
   meetily-net:
     driver: bridge
     name: meetily-net
+  turn-net:
+    driver: bridge
+    name: meetily-turn-net
 
 # ─────────────────────────────────────────────
 # 持久化数据卷
@@ -200,3 +307,7 @@ volumes:
     name: meetily-knowledge-uploads-data
   meeting_audio_data:
     name: meetily-meeting-audio-data
+
+secrets:
+  coturn_shared_secret:
+    environment: COTURN_SHARED_SECRET
