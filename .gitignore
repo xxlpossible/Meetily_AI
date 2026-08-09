@@ -82,6 +82,7 @@ docs/
 docs/*
 !docs/TROUBLESHOOTING.md
 !docs/DEPLOY.md
+!docs/DEPLOY_2C2G_IP_TEST.md
 !docs/DEPLOY_2C2G_WWW_DOMAIN.md
 !docs/agents/
 docs/agents/*

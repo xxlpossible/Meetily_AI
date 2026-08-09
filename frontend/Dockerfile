@@ -32,9 +32,9 @@ LABEL description="Meetily Frontend + Nginx"
 # 从构建阶段复制静态文件
 COPY --from=builder /app/dist /usr/share/nginx/html
 
-# 复制生产 HTTPS 配置
-COPY nginx/nginx.https.conf /etc/nginx/conf.d/default.conf
+# ICP 备案期间使用 IP + HTTP 测试配置；备案完成后再切换为 nginx.https.conf。
+COPY nginx/nginx.conf /etc/nginx/conf.d/default.conf
 
-EXPOSE 80 443
+EXPOSE 80
 
 CMD ["nginx", "-g", "daemon off;"]

@@ -15,11 +15,6 @@ services:
     container_name: meetily-nginx
     ports:
       - "80:80"
-      - "443:443"
-    volumes:
-      # Let's Encrypt 证书及 ACME webroot；证书签发步骤见部署文档。
-      - /etc/letsencrypt:/etc/letsencrypt:ro
-      - ./certbot/www:/var/www/certbot:ro
     environment:
       - TZ=Asia/Shanghai
     depends_on:
@@ -256,7 +251,7 @@ services:
       COTURN_REALM: ${COTURN_REALM:?COTURN_REALM is required}
       COTURN_EXTERNAL_IP: ${COTURN_EXTERNAL_IP:?COTURN_EXTERNAL_IP is required}
       COTURN_MIN_PORT: ${COTURN_MIN_PORT:-49152}
-      COTURN_MAX_PORT: ${COTURN_MAX_PORT:-50175}
+      COTURN_MAX_PORT: ${COTURN_MAX_PORT:-49183}
       TZ: Asia/Shanghai
     secrets:
       - coturn_shared_secret

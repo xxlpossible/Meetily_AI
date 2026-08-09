@@ -1,5 +1,7 @@
 # Meetily 2 核 2G 与 `www.meetilyai.cn` 部署说明
 
+> **暂不启用：** `www.meetilyai.cn` 正在进行 ICP 备案。当前测试环境使用 IP + HTTP，本文件仅保留为备案完成后的上线指南。当前部署请参考 [2 核 2G IP 测试部署说明](./DEPLOY_2C2G_IP_TEST.md)。
+
 本文说明如何将 Meetily 从 2 核 4G 调整到 2 核 2G，并使用 `https://www.meetilyai.cn` 作为正式网站入口。
 
 ## 1. 本次项目配置
@@ -139,7 +141,25 @@ Nginx 容器会以只读方式挂载整个 `/etc/letsencrypt` 目录，从而正
 
 ## 8. 构建并启动
 
-证书存在后再构建生产镜像：
+证书存在后，先将 `frontend/Dockerfile` 中的 Nginx 配置切换为：
+
+```dockerfile
+COPY nginx/nginx.https.conf /etc/nginx/conf.d/default.conf
+EXPOSE 80 443
+```
+
+然后在 `docker-compose.yml` 的 Nginx 服务中增加：
+
+```yaml
+ports:
+  - "80:80"
+  - "443:443"
+volumes:
+  - /etc/letsencrypt:/etc/letsencrypt:ro
+  - ./certbot/www:/var/www/certbot:ro
+```
+
+完成这些切换后再构建生产镜像：
 
 ```bash
 cd /home/meetily/meetily
