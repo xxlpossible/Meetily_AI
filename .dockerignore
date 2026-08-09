@@ -59,6 +59,8 @@ coverage/
 .env
 .env.local
 .env.*.local
+.secrets/
+certbot/
 # 注意：不排除 .env.production —— frontend/.env.production 是前端构建必需
 #（frontend/Dockerfile 显式 COPY），dockerignore 的 basename 匹配会误伤它；
 # 根目录 .env.production 为配置模板，体积很小，保留在 context 中无害。

@@ -1,5 +1,7 @@
 # Meetily 生产环境部署指南
 
+> **当前生产配置说明：** 本文保留原 2 核 4G 部署背景。若部署到 2 核 2G ECS，并使用 `www.meetilyai.cn`，请以 [Meetily 2 核 2G 与 www.meetilyai.cn 部署说明](./DEPLOY_2C2G_WWW_DOMAIN.md) 为准。
+
 > 从零开始，将 Meetily（智能会议纪要助手）部署到阿里云 ECS 云服务器。
 > 适用配置：**2核4G**，操作系统 **Ubuntu 22.04**。
 

@@ -1,6 +1,6 @@
 # ============================================================
 # Meetily Docker Compose 生产环境部署
-# 适配：2核4G 云服务器
+# 适配：2核2G 云服务器（建议宿主机额外配置 2G swap）
 # 架构：Nginx → FastAPI + Celery Worker + MySQL + Redis
 # ============================================================
 
@@ -15,6 +15,11 @@ services:
     container_name: meetily-nginx
     ports:
       - "80:80"
+      - "443:443"
+    volumes:
+      # Let's Encrypt 证书及 ACME webroot；证书签发步骤见部署文档。
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - ./certbot/www:/var/www/certbot:ro
     environment:
       - TZ=Asia/Shanghai
     depends_on:
@@ -22,8 +27,8 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 128m
-    mem_reservation: 64m
+    mem_limit: 64m
+    mem_reservation: 32m
     logging:
       driver: "json-file"
       options:
@@ -38,8 +43,9 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     container_name: meetily-backend
-    ports:
-      - "31818:31818"
+    # 仅供 Docker 内部网络访问，不向公网暴露后端端口。
+    expose:
+      - "31818"
     env_file:
       - .env
     environment:
@@ -58,8 +64,8 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 1g
-    mem_reservation: 512m
+    mem_limit: 640m
+    mem_reservation: 384m
     volumes:
       # 挂载 config.yaml，部署后可直接在服务器上编辑
       - ./backend/config.yaml:/app/config.yaml:ro
@@ -88,7 +94,7 @@ services:
     command: >
       celery -A task.celery_app worker
       --loglevel=info
-      --concurrency=4
+      --concurrency=2
       --pool=eventlet
     env_file:
       - .env
@@ -104,8 +110,8 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 512m
-    mem_reservation: 256m
+    mem_limit: 320m
+    mem_reservation: 192m
     volumes:
       - ./backend/config.yaml:/app/config.yaml:ro
       # ChromaDB 向量库：必须与 backend 共用同一卷，否则 Celery 写入的向量
@@ -135,17 +141,18 @@ services:
     command: >
       --character-set-server=utf8mb4
       --collation-server=utf8mb4_unicode_ci
-      --innodb-buffer-pool-size=536870912
-      --innodb-log-file-size=134217728
-      --max-connections=200
-      --performance-schema=ON
-    ports:
-      - "3306:3306"
+      --innodb-buffer-pool-size=268435456
+      --innodb-log-file-size=67108864
+      --max-connections=50
+      --performance-schema=OFF
+    # 仅供 Docker 内部网络访问，不向公网暴露数据库端口。
+    expose:
+      - "3306"
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 1g
-    mem_reservation: 512m
+    mem_limit: 384m
+    mem_reservation: 256m
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -170,17 +177,18 @@ services:
       TZ: Asia/Shanghai
     command: >
       redis-server
-      --maxmemory 256mb
+      --maxmemory 64mb
       --maxmemory-policy allkeys-lru
       --appendonly yes
       --appendfsync everysec
-    ports:
-      - "6379:6379"
+    # 仅供 Docker 内部网络访问，不向公网暴露 Redis 端口。
+    expose:
+      - "6379"
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 256m
-    mem_reservation: 128m
+    mem_limit: 96m
+    mem_reservation: 64m
     volumes:
       - redis_data:/data
     logging:
@@ -272,8 +280,8 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
-    mem_limit: 256m
-    mem_reservation: 64m
+    mem_limit: 64m
+    mem_reservation: 32m
     logging:
       driver: "json-file"
       options:

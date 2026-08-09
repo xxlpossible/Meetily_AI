@@ -56,6 +56,8 @@ coverage/
 .env
 .env.local
 .env.*.local
+.secrets/
+certbot/
 # 注意：frontend/.env.development 与 .env.production 保留纳入版本控制（前端配置无敏感信息）
 
 # ===== IDE / 编辑器 =====
@@ -80,6 +82,7 @@ docs/
 docs/*
 !docs/TROUBLESHOOTING.md
 !docs/DEPLOY.md
+!docs/DEPLOY_2C2G_WWW_DOMAIN.md
 !docs/agents/
 docs/agents/*
 !docs/agents/*.md
