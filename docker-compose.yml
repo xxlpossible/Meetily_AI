@@ -258,7 +258,7 @@ services:
     ports:
       - "3478:3478/tcp"
       - "3478:3478/udp"
-      - "${COTURN_MIN_PORT:-49152}-${COTURN_MAX_PORT:-50175}:${COTURN_MIN_PORT:-49152}-${COTURN_MAX_PORT:-50175}/udp"
+      - "${COTURN_MIN_PORT:-49152}-${COTURN_MAX_PORT:-49183}:${COTURN_MIN_PORT:-49152}-${COTURN_MAX_PORT:-49183}/udp"
     networks:
       # Isolate the public relay from backend, MySQL, and Redis.
       - turn-net
