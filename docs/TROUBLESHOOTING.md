@@ -20,6 +20,7 @@
 - [12. Celery 与 backend 未共用 ChromaDB 卷，导致向量"写入了却查不到"](#12-celery-与-backend-未共用-chromadb-卷导致向量写入了却查不到)
 - [13. 容器日志时间相差 8 小时（时区问题）](#13-容器日志时间相差-8-小时时区问题)
 - [14. MeetingRoom 三人会议缺少音频、转录延迟与音文不同步](#14-meetingroom-三人会议缺少音频转录延迟与音文不同步)
+- [15. MeetingRoom TURN 生产部署与跨网络无声排障](#15-meetingroom-turn-生产部署与跨网络无声排障)
 
 ---
 
@@ -398,9 +399,73 @@ flowchart LR
 - ASR 链路正常、WebRTC 某条 NAT 路径失败时，会出现文本先到但声音延迟或完全缺失。
 - B 能同时听见 A、C，并不表示 B 在转发 A 与 C 的声音。会议使用浏览器 Full Mesh，A-B、A-C、B-C 是三条相互独立的连接。
 
+#### 给初次接触 WebRTC 的读者：先区分“声音”和“文字”
+
+会议中的声音和文字虽然都来自麦克风，但进入 `MediaStream` 后走的是两套相互独立的系统：
+
+- **声音链路**：浏览器通过 WebRTC 把音频直接发送给其他参会者；直连不成功时，需要 TURN 服务器中转。
+- **文字链路**：浏览器把音频转换成 16 kHz PCM，通过会议 WebSocket 发给后端，再由 ASR（Automatic Speech Recognition，自动语音识别）生成文字并广播给前端。
+
+因此，“能听见声音”不能证明 WebSocket 和 ASR 正常，“能看见文字”也不能证明两台浏览器之间的 WebRTC 音频连接正常。例如 WebSocket 断开后，已经建立的 WebRTC 音频仍可能继续工作，于是表现为“有声音、没有文字”。
+
+三人会议使用 **Full Mesh（全网状连接）**，不是把所有声音先发给 B，再由 B 转发。三个人会分别建立三条独立连接：
+
+```text
+A-B：一条连接
+A-C：一条连接
+B-C：一条连接
+```
+
+所以 A-B 和 B-C 正常，并不能证明 A-C 也正常；任意一条连接都可能单独失败。
+
 ### 14.4 根因一：生产环境只有 STUN，没有 TURN
 
 修复前 `useWebRTC.ts` 只配置了 Google STUN。STUN 只能帮助浏览器发现公网候选地址，不能保证所有 NAT、防火墙和运营商网络之间都能建立直连。
+
+#### STUN、TURN、NAT 和 ICE 分别是什么
+
+普通电脑和手机通常没有独占的公网 IP。设备在家用、公司或校园网络中可能使用 `192.168.x.x`、`10.x.x.x` 等局域网地址，路由器或运营商再把局域网地址和端口转换成对外可见的公网地址和端口。这个转换过程称为 **NAT（Network Address Translation，网络地址转换）**。
+
+例如：
+
+```text
+浏览器在局域网中的地址：192.168.1.15:5000
+经过路由器 NAT 后的地址：203.0.113.8:52001
+```
+
+浏览器通常只知道前一个地址，不知道互联网中的其他设备看到的后一个地址。
+
+**STUN（Session Traversal Utilities for NAT）** 是公网地址查询服务。浏览器向 STUN 服务器发送请求，STUN 根据请求的来源告诉浏览器：“你在互联网上看起来是 `203.0.113.8:52001`。”浏览器随后把这个地址告诉另一位参会者，双方尝试直连。STUN 通常只帮助发现地址，**不负责转发会议音频**。
+
+**TURN（Traversal Using Relays around NAT）** 是直连失败时的中转服务。两端无法直接通信时，双方都连接 TURN，由 TURN 代为转发音频：
+
+```text
+A 浏览器 -> TURN 服务器 -> C 浏览器
+C 浏览器 -> TURN 服务器 -> A 浏览器
+```
+
+可以把 STUN 理解成“地址查询处”，把 TURN 理解成“中转站”：STUN 告诉双方可以尝试联系的地址，TURN 则在双方无法直连时真正搬运数据。TURN 更可靠，但服务器需要承担音频流量和带宽成本。
+
+**ICE（Interactive Connectivity Establishment）** 是 WebRTC 自动寻找可用网络路径的机制。浏览器会收集多种 **ICE Candidate（ICE 候选地址）**，测试不同候选地址的组合，并选择一条真正可用的路径：
+
+| Candidate 类型 | 来源 | 含义 |
+| --- | --- | --- |
+| `host` | 浏览器本机 | 局域网地址，例如 `192.168.1.15` |
+| `srflx` | STUN | NAT 映射后的公网地址 |
+| `relay` | TURN | TURN 分配的中转地址 |
+
+测试成功后实际使用的两端地址组合称为 **selected candidate pair**。正常情况下，ICE 会优先选择延迟更低且不消耗 TURN 带宽的直连路径；直连不可用时再选择 `relay` 路径。
+
+#### “STUN 只能发现地址，不能保证直连”是什么意思
+
+“知道公网地址”和“能够从外部连接该地址”是两件不同的事。即使 STUN 正确返回了公网 IP 和端口，连接仍可能被以下因素阻止：
+
+- 某些严格 NAT 只允许特定的远端地址返回数据。
+- 公司、校园或宿主机防火墙可能拦截陌生的 UDP 连接。
+- 运营商可能使用 CGNAT，让大量用户共享公网 IP，并限制入站连接。
+- 两端经过不同运营商和多层 NAT 时，双方的公网候选地址可能都无法从对方网络访问。
+
+因此，修复前只配置 Google STUN 的实际含义是：浏览器可以查询公网候选地址并尝试直连，但没有直连失败后的中转路线。如果所有 `host` 和 `srflx` 路径都失败，又不存在 `relay` 候选地址，这一对参会者就无法传输音频。
 
 本次故障中：
 
@@ -435,6 +500,36 @@ flowchart LR
 3. 前端加入会议后获取动态 `iceServers`，传给每一个 `RTCPeerConnection`。
 4. 生产构建要求配置中必须包含 `turn:` 或 `turns:`；获取失败时有限重试，之后阻止入会，不能静默降级为仅 STUN。
 5. Compose 新增 coturn 服务，并隔离到独立 `turn-net`，避免 TURN 用户访问 backend、MySQL、Redis 所在网络。
+
+以上五步可以按下面的实际流程理解：
+
+1. **确认请求者有权使用 TURN。** 用户加入会议后，前端请求 `GET /api/v1/meeting/ice-servers?meeting_id=...`。后端检查用户已经登录、会议仍为 `ACTIVE`、用户确实属于该会议，避免陌生人盗用 TURN 带宽。
+2. **签发会过期的 TURN 通行证。** coturn 是本项目部署的 TURN 服务端软件。后端和 coturn 持有同一个 `COTURN_SHARED_SECRET`，后端用它按照 coturn REST 认证规则生成临时用户名和 credential。HMAC-SHA1 是生成认证值的算法，Base64 是把结果编码成可传输文本的方式。浏览器只得到临时通行证，不会得到共享密钥；即使临时凭据泄漏，过期后也不能继续使用。
+3. **让每一条 WebRTC 连接都拥有直连和中转配置。** 前端把后端返回的 `iceServers` 交给每个 `RTCPeerConnection`。三人 Full Mesh 中，A-B、A-C、B-C 三条连接都必须获得该配置。浏览器先尝试直连，直连失败后才能自动选择 TURN 的 `relay` 候选地址。
+4. **生产环境缺少 TURN 时明确拒绝入会。** 如果获取配置失败，前端只进行有限次数的重试；仍然失败就展示错误并阻止入会。不能悄悄退回“仅 STUN”，否则用户看起来成功进入会议，实际上某些参会者之间可能永远没有声音。
+5. **把 coturn 作为独立服务部署并限制其网络权限。** TURN 面向公网并接收用户流量，因此放入独立的 `turn-net`，不让 TURN 用户直接接触 backend、MySQL 和 Redis 所在的内部网络，降低安全风险。
+
+后端返回给合法参会者的数据可概念化为：
+
+```json
+{
+  "iceServers": [
+    {
+      "urls": ["stun:turn.example.com:3478"]
+    },
+    {
+      "urls": [
+        "turn:turn.example.com:3478?transport=udp",
+        "turn:turn.example.com:3478?transport=tcp"
+      ],
+      "username": "有有效期的临时用户名",
+      "credential": "有有效期的临时认证值"
+    }
+  ]
+}
+```
+
+注意：TURN 不是 WebRTC 信令服务器。Offer、Answer 和 ICE Candidate 等协商消息仍通过会议 WebSocket 交换；TURN 只在 ICE 选择 `relay` 路径后中转实际媒体数据。
 
 关键实现：
 
@@ -542,14 +637,118 @@ WebRTC 音频：正常
 - `participants_list` 和 HTTP 轮询结果都作为权威快照，删除缺席用户、清理 speaking 状态并关闭旧 PC。
 - PCM 帧必须是偶数字节的 16-bit 数据且不超过 64 KiB，非法帧不会进入录音或 ASR 队列。
 
-### 14.9 TURN 生产配置
+---
 
-在服务器**实际被 Docker Compose 加载的 `.env`** 中填写以下配置。不要把真实 secret 提交到 Git：
+## 15. MeetingRoom TURN 生产部署与跨网络无声排障
+
+第 14 章记录 MeetingRoom 音频、转录和连接状态机的代码层根因与修复。本章只讨论 TURN 的生产部署，以及“同一 Wi-Fi 有声音、跨网络无声音”这一类网络故障。
+
+### 15.1 问题描述
+
+#### 15.1.1 实际使用场景
+
+会议由连接 Wi-Fi 的电脑 A 创建，然后分别用不同设备和网络加入：
+
+| 测试场景 | 设备所在网络 | 实时转录 | 双向声音 |
+| --- | --- | --- | --- |
+| 场景一 | 电脑 A 和电脑 B 连接同一个 Wi-Fi | 正常 | 正常 |
+| 场景二 | 电脑 A 连接 Wi-Fi，手机使用移动数据/数据漫游 | 正常 | 无声 |
+| 场景三 | 电脑 A 连接 Wi-Fi，电脑 B 连接手机热点 | 正常 | 无声 |
+
+这里的“无声”不是偶尔卡顿，也不是扬声器音量小，而是跨网络的两端都无法听见对方；与此同时，双方说话产生的实时文字仍能正常出现在会议页面中。
+
+期望结果是：不论参会者连接同一个 Wi-Fi、不同 Wi-Fi、手机热点还是移动网络，只要浏览器已经获得麦克风权限，所有参会者都应当能够双向听见声音，并且实时转录正常。
+
+#### 15.1.2 为什么“转录正常”仍然可能完全没有声音
+
+MeetingRoom 会把同一份麦克风数据送入两条互相独立的链路：
+
+```text
+麦克风
+├─ PCM → WebSocket → backend → ASR → 实时文字
+└─ WebRTC 音轨 → ICE 选择网络路径 → 对方浏览器 → 扬声器
+```
+
+因此，“实时转录正常”只能证明以下部分正常：
+
+- 浏览器已经采集到麦克风数据；
+- 页面到 backend 的会议 WebSocket 可用；
+- backend 能收到 PCM，并且 ASR 服务可以生成文字。
+
+它不能证明浏览器之间的 WebRTC 音频已经连通。浏览器可能持续向 backend 上传 PCM，所以文字不断出现；但浏览器之间没有找到可用的 ICE Candidate pair，所以对方始终收不到音轨。
+
+#### 15.1.3 为什么同一个 Wi-Fi 正常会掩盖问题
+
+同一个 Wi-Fi 下，两台设备通常可以直接使用 `host` Candidate，也就是局域网地址之间直接通信。切换到手机热点或移动网络后，双方位于不同 NAT、不同防火墙甚至不同运营商网络中，局域网地址互相不可达，此时只能：
+
+1. 通过 STUN 获得公网映射地址并尝试 NAT 打洞；或
+2. 直连失败后，通过 TURN 服务器中转音频。
+
+所以“同一 Wi-Fi 有声音”只能说明 WebRTC 代码和本地音轨具备基本工作能力，不能说明公网会议已经可用。这个问题真正的验收场景必须是跨网络测试。
+
+#### 15.1.4 故障时的直接证据
+
+会议对应的 `chrome://webrtc-internals` 页面显示：
+
+```text
+Signaling state: new -> have-local-offer -> stable
+ICE connection state: new -> checking
+Connection state: new -> connecting
+ICE Candidate pair: <空>
+```
+
+这组状态的含义是：
+
+- `stable`：Offer/Answer 信令交换已经完成，会议 WebSocket 不是主要故障点；
+- ICE 长期停在 `checking`：浏览器一直在尝试候选网络路径，但没有成功；
+- Candidate pair 为空：没有选出可承载音频的本地地址与远端地址组合；
+- `connecting` 没有进入 `connected`：WebRTC 连接尚未真正建立。
+
+浏览器同时出现 TURN 701：
+
+```json
+{
+  "url": "turn:<TURN 公网地址>:3478?transport=tcp",
+  "error_text": "Failed to establish connection",
+  "error_code": 701
+}
+```
+
+服务器端则先后出现了两类关键日志：
+
+```text
+cat: can't open '/run/secrets/coturn_shared_secret': Permission denied
+meetily-coturn exited with code 1 (restarting)
+```
+
+以及 coturn 能启动之后的：
+
+```text
+A peer IP <真实公网 IPv4> denied in the range: ::-::1
+```
+
+这些证据共同说明：浏览器配置中虽然出现了 TURN 地址，但 TURN 服务先是因为无法读取共享密钥而不断重启；权限修复后，又错误拒绝了真实公网 IPv4 Peer。因此浏览器始终拿不到可用的 `relay` 路径。
+
+### 15.2 最终结论和完整根因链
+
+本次问题不是麦克风、扬声器或 ASR 故障，核心问题是**跨网络时没有可用的 WebRTC 媒体路径**。故障经历了三个阶段：
+
+1. **最初只有 STUN，没有可靠的 TURN 中继。** 同一局域网能够直连，但面对移动网络、热点、对称 NAT 或严格防火墙时，STUN 打洞不保证成功。
+2. **加入 TURN 配置后，coturn 实际没有运行。** coturn 以 `nobody:nogroup` 启动，而 Docker secret 是 `root:root 0600`；启动脚本无法读取共享密钥，容器反复退出。浏览器拿到 TURN URL 不等于 TURN 服务可用。
+3. **coturn 启动后，错误的 IPv6 拒绝范围继续阻断公网连接。** `denied-peer-ip=::-::1` 在本次 Coturn 4.15.0 环境中误匹配了真实公网 IPv4 Peer，导致 allocation 已建立但无法向对端转发媒体。
+
+最终解决方案由四部分组成：
+
+1. 配置 STUN 和 TURN，并同时提供 UDP、TCP 两种 TURN 入口；
+2. 使用本地文件型 Compose secret，让 root 启动脚本读取密钥，再让 `turnserver` 降权到 `nobody:nogroup`；
+3. 删除会误伤公网 IPv4 的 `denied-peer-ip=::-::1`，保留其他私网和特殊地址保护；
+4. 开放 TURN 监听端口和完整 relay UDP 端口范围，并使用跨网络设备验证 `relay` Candidate、RTP 字节和双向音频。
+
+### 15.3 最终可用的 TURN 生产配置
+
+在服务器**实际被 Docker Compose 加载的 `.env`** 中填写以下公开配置。共享密钥不要提交到 Git，也不要依赖 environment-backed Compose secret；本次生产事故证明部分 Compose 运行时会把它挂成 `root:root 0600`，同时忽略 `uid`、`gid` 和 `mode`：
 
 ```env
-# 使用 openssl rand -hex 32 生成
-COTURN_SHARED_SECRET=<随机生成的共享密钥>
-
 # TURN 公网域名和服务器公网 IPv4
 COTURN_REALM=turn.meetilyai.cn
 COTURN_EXTERNAL_IP=<服务器公网 IPv4>
@@ -568,11 +767,51 @@ COTURN_MIN_PORT=49152
 COTURN_MAX_PORT=50175
 ```
 
-生成 secret：
+在服务器项目目录创建仅 root 可读、且不会提交到 Git 的共享密钥文件：
 
 ```bash
-openssl rand -hex 32
+install -d -m 700 .secrets
+openssl rand -hex 32 > .secrets/coturn_shared_secret
+chmod 600 .secrets/coturn_shared_secret
 ```
+
+`.gitignore` 必须包含：
+
+```gitignore
+.secrets/
+```
+
+Compose 顶层 secret 使用文件作为唯一来源：
+
+```yaml
+secrets:
+  coturn_shared_secret:
+    file: ./.secrets/coturn_shared_secret
+```
+
+backend 和 coturn 都使用短语法挂载同一个文件：
+
+```yaml
+secrets:
+  - coturn_shared_secret
+```
+
+backend 继续通过 `COTURN_SHARED_SECRET_FILE=/run/secrets/coturn_shared_secret` 读取；coturn 启动 shell 先读取该文件并生成 `/tmp/turnserver.conf`。共享密钥只存在于服务器文件、backend 内存和 coturn 临时配置中，永不返回浏览器。
+
+配置项的通俗含义如下：
+
+| 配置项 | 作用 |
+| --- | --- |
+| `.secrets/coturn_shared_secret` | 后端和 coturn 共同持有的总密钥文件，只能保存在服务器端 |
+| `COTURN_REALM` | TURN 服务用于认证的域标识，通常使用 TURN 域名 |
+| `COTURN_EXTERNAL_IP` | TURN 服务器对互联网可见的真实公网 IPv4 |
+| `WEBRTC_STUN_URLS` | 浏览器到哪里查询 NAT 映射后的公网候选地址 |
+| `WEBRTC_TURN_URLS` | 浏览器直连失败时到哪里申请中转，可同时配置 UDP 和 TCP |
+| `WEBRTC_REQUIRE_TURN` | 为 `true` 时，生产环境没有有效 TURN 配置就拒绝入会 |
+| `COTURN_CREDENTIAL_TTL_SECONDS` | 临时 TURN 通行证的有效期，当前示例为 24 小时 |
+| `COTURN_MIN_PORT` / `COTURN_MAX_PORT` | coturn 可用于实际转发媒体数据的 UDP 端口范围 |
+
+`3478/tcp` 和 `3478/udp` 主要用于浏览器联系 TURN、认证并申请中转资源；`49152-50175/udp` 是 TURN 实际中转媒体时使用的 relay 端口池。只开放 3478、没有开放 relay 端口范围时，可能出现“能够联系并认证 TURN，但音频仍然传不过去”。
 
 DNS 和防火墙要求：
 
@@ -583,7 +822,7 @@ DNS 和防火墙要求：
   - `3478/udp`
   - `49152-50175/udp`
 - 如果服务器位于额外 NAT 后面，relay 端口必须保持相同端口的 1:1 映射。
-- 只能使用 `docker compose`；当前 environment-backed Docker secret 不适用于 `docker stack deploy`。
+- 当前生产方案使用本地文件型 Compose secret，只能从包含 `.secrets/coturn_shared_secret` 的服务器项目目录启动。
 
 coturn 加固项：
 
@@ -594,31 +833,543 @@ coturn 加固项：
 - `user-quota=32`，`total-quota=900`，单 session 使用 `max-bps` 限速。
 - relay 端口池为 1024 个，配额低于端口数并留有余量。
 
-### 14.10 部署步骤
+coturn 官方 Alpine 镜像默认以 `nobody:nogroup` 运行，而服务器上的文件型 secret 为 `root:root 0600`。为同时满足“密钥只允许 root 读取”和“TURN 主进程不能长期使用 root”，coturn 使用 root shell 完成一次性引导，再由 turnserver 主动降权：
 
-```bash
-# 1. 确认实际 .env 已填写真实 TURN 配置和其他生产凭据
-docker compose config --quiet
-
-# 2. 重建前端、backend 和 coturn
-docker compose up -d --build --force-recreate backend nginx coturn
-
-# 3. 检查服务状态和日志
-docker compose ps
-docker compose logs --tail=100 backend coturn
+```yaml
+coturn:
+  user: "0:0"
+  command:
+    - |
+      secret="$$(cat /run/secrets/coturn_shared_secret)"
+      # 省略空值检查和其他配置
+      {
+        printf '%s\n' \
+          'proc-user=nobody' \
+          'proc-group=nogroup'
+        printf 'static-auth-secret=%s\n' "$$secret"
+      } > /tmp/turnserver.conf
+      unset secret
+      exec turnserver -c /tmp/turnserver.conf
 ```
 
-coturn 容器必须是 `healthy`，后端日志中不应出现：
+`/var/lib/coturn` 的 tmpfs 也必须归降权后的用户所有；本次 Alpine 镜像实测 UID/GID 为 `65534:65533`：
+
+```yaml
+tmpfs:
+  - /tmp:size=16m,mode=1777
+  - /var/lib/coturn:size=16m,mode=0700,uid=65534,gid=65533
+```
+
+不要只写 `/var/lib/coturn:size=16m,mode=0700`，否则 tmpfs 默认属于 root，turnserver 降权后可能无法写 SQLite 状态文件。
+
+### 15.4 详细修复和部署步骤
+
+以下命令都在服务器上的项目根目录执行，也就是能够看到 `docker-compose.yml` 的目录。不要在本地开发机生成 secret 后提交到 Git；密钥应当直接在生产服务器生成。
+
+#### 15.4.1 第一步：确认正在修改正确的部署目录
+
+```bash
+pwd
+ls -l docker-compose.yml .env
+docker compose version
+docker compose config --services
+```
+
+应当满足：
+
+- `docker compose config --services` 同时列出 `backend`、`nginx` 和 `coturn`；
+- 当前目录中的 `.env` 就是 Compose 实际加载的文件；
+- 修改的 `docker-compose.yml` 与执行 `docker compose up` 使用的是同一份文件。
+
+如果服务器上存在多份项目副本，先解决目录混淆，再继续操作。否则很容易出现“文件明明改过，容器配置却没有变化”。
+
+#### 15.4.2 第二步：创建并保护共享密钥
+
+backend 使用这个密钥签发有时效的 TURN 用户名和密码，coturn 使用同一个密钥验证它们。两个服务读取的内容必须逐字相同，但浏览器永远不应得到这个总密钥。
+
+```bash
+install -d -o root -g root -m 700 .secrets
+
+# 只在文件不存在或为空时创建，避免每次部署都意外轮换密钥。
+if [ ! -s .secrets/coturn_shared_secret ]; then
+  openssl rand -hex 32 > .secrets/coturn_shared_secret
+fi
+
+chown root:root .secrets/coturn_shared_secret
+chmod 600 .secrets/coturn_shared_secret
+stat -c '%U:%G %a %s %n' .secrets/coturn_shared_secret
+```
+
+预期最后一行类似：
+
+```text
+root:root 600 65 .secrets/coturn_shared_secret
+```
+
+十六进制密钥通常显示 65 字节，因为末尾包含一个换行符；启动脚本通过命令替换读取时会去掉末尾换行，不影响 backend 和 coturn 使用同一密钥。
+
+确认 `.gitignore` 中存在：
+
+```gitignore
+.secrets/
+```
+
+再检查 Git 不会跟踪该文件：
+
+```bash
+git check-ignore -v .secrets/coturn_shared_secret
+```
+
+该命令应当输出匹配到的 `.gitignore` 规则。如果没有输出，先修正 `.gitignore`，不要继续提交代码。
+
+> 不要在问题已经解决后随意重新生成这个文件。轮换密钥会立即使 backend 之前签发、但尚未过期的 TURN 临时凭据失效；确需轮换时，应同时重建 backend 和 coturn，并让客户端创建新连接。
+
+#### 15.4.3 第三步：填写 TURN 公网配置
+
+在 Compose 实际加载的 `.env` 中填写：
+
+```env
+COTURN_REALM=turn.meetilyai.cn
+COTURN_EXTERNAL_IP=<服务器公网 IPv4>
+
+WEBRTC_STUN_URLS=stun:turn.meetilyai.cn:3478
+WEBRTC_TURN_URLS=turn:turn.meetilyai.cn:3478?transport=udp,turn:turn.meetilyai.cn:3478?transport=tcp
+WEBRTC_REQUIRE_TURN=true
+
+COTURN_CREDENTIAL_TTL_SECONDS=86400
+COTURN_MIN_PORT=49152
+COTURN_MAX_PORT=50175
+```
+
+逐项检查：
+
+1. `COTURN_EXTERNAL_IP` 必须是部署 coturn 的服务器公网 IPv4，不能填写容器 IP、`127.0.0.1`、`10.x` 或 `192.168.x`。
+2. 使用域名时，`turn.meetilyai.cn` 的 A 记录必须直接解析到该公网 IP，不能经过普通 HTTP 反向代理。
+3. `WEBRTC_TURN_URLS` 同时保留 UDP 和 TCP。UDP 通常延迟更低；部分网络屏蔽 UDP 时可以退回 TCP。
+4. `COTURN_REALM` 应使用稳定的 TURN 域标识，通常直接使用 TURN 域名；不要在服务运行期间频繁修改。
+5. 不要把 `COTURN_SHARED_SECRET=<密钥>` 写入 `.env`；生产配置统一从文件型 secret 读取。
+
+可以在服务器上验证 DNS：
+
+```bash
+getent ahostsv4 turn.meetilyai.cn
+```
+
+输出的公网 IPv4 应当与 `COTURN_EXTERNAL_IP` 相同。
+
+#### 15.4.4 第四步：检查 Compose 中的 secret 和权限方案
+
+顶层 secret 必须使用 `file`：
+
+```yaml
+secrets:
+  coturn_shared_secret:
+    file: ./.secrets/coturn_shared_secret
+```
+
+backend 必须挂载同一个 secret，并通过文件路径读取：
+
+```yaml
+backend:
+  environment:
+    - COTURN_SHARED_SECRET=
+    - COTURN_SHARED_SECRET_FILE=/run/secrets/coturn_shared_secret
+  secrets:
+    - coturn_shared_secret
+```
+
+coturn 也使用短语法挂载：
+
+```yaml
+coturn:
+  user: "0:0"
+  secrets:
+    - coturn_shared_secret
+```
+
+这里的 `user: "0:0"` 只让入口 shell 有权读取 `root:root 0600` 的 secret。生成临时配置后，`turnserver` 必须依靠下面两项主动降权：
+
+```text
+proc-user=nobody
+proc-group=nogroup
+```
+
+同时确保降权后的用户有权写入运行目录：
+
+```yaml
+tmpfs:
+  - /tmp:size=16m,mode=1777
+  - /var/lib/coturn:size=16m,mode=0700,uid=65534,gid=65533
+```
+
+不要再给 service secret 配置 `uid`、`gid` 和 `mode` 来尝试修改所有者。服务器上的 Docker Compose v5.3.1 会忽略这些字段，并输出：
+
+```text
+WARN secrets `uid`, `gid` and `mode` are not supported, they will be ignored
+```
+
+也不要改回 environment-backed secret。本次环境中，它与 `read_only: true` 组合时会导致 coturn 容器根本无法创建。
+
+#### 15.4.5 第五步：删除误伤公网 IPv4 的规则
+
+检查 Compose 生成 coturn 配置的命令中是否仍有：
+
+```bash
+grep -nF "denied-peer-ip=::-::1" docker-compose.yml
+```
+
+正确状态是没有输出。如果仍能找到，删除这一整行：
+
+```diff
+- 'denied-peer-ip=::-::1' \
+```
+
+只删除这一条，不要删除 RFC1918、CGNAT、loopback、链路本地、测试网段、IPv6 ULA/链路本地以及服务器自身公网 IP 的拒绝规则。这些规则用于防止 TURN 被当成访问服务器内网、Docker 网络或云 metadata 的代理。
+
+修改后再检查：
+
+```bash
+grep -n "denied-peer-ip" docker-compose.yml
+```
+
+看到 `10.0.0.0/8`、`192.168.0.0/16` 等保护规则是正确的；唯一不应再出现的是本次误匹配的 `::-::1` 组合范围。
+
+#### 15.4.6 第六步：开放监听端口和 relay 端口池
+
+阿里云安全组和服务器本机防火墙必须同时允许入站：
+
+| 协议 | 端口 | 用途 |
+| --- | --- | --- |
+| UDP | `3478` | STUN、TURN UDP 连接和 allocation |
+| TCP | `3478` | TURN TCP 备用连接 |
+| UDP | `49152-50175` | coturn 实际转发音频使用的 relay 端口池 |
+
+如果使用 UFW，可以执行：
+
+```bash
+ufw allow 3478/udp
+ufw allow 3478/tcp
+ufw allow 49152:50175/udp
+ufw status
+```
+
+如果服务器没有使用 UFW，不要仅因为 `ufw` 显示 inactive 就认为端口已经开放；还要检查阿里云安全组，以及实际使用的 firewalld/nftables/iptables 规则。
+
+只开放 `3478` 不够。3478 是浏览器申请 TURN allocation 的入口，真正的媒体包会使用 `COTURN_MIN_PORT` 到 `COTURN_MAX_PORT` 指定的 relay UDP 端口。
+
+#### 15.4.7 第七步：校验配置并重建服务
+
+先做静态校验：
+
+```bash
+test -s .secrets/coturn_shared_secret
+docker compose config --quiet
+docker compose config --services | grep -E '^(backend|nginx|coturn)$'
+```
+
+`docker compose config --quiet` 没有输出且退出码为 0，只代表 YAML、变量替换和依赖关系能解析；它不能证明 secret 权限、容器启动或 TURN 公网路径正常。
+
+重建相关服务：
+
+```bash
+docker compose up -d --build --force-recreate backend nginx coturn
+docker compose ps backend nginx coturn
+```
+
+如果输出以下错误：
+
+```text
+cannot create secret "...coturn_shared_secret" in read-only service coturn:
+`file` is the sole supported option
+```
+
+说明顶层 secret 仍不是 `file: ./.secrets/coturn_shared_secret`。修正以后再次重建。
+
+#### 15.4.8 第八步：确认 coturn 完成启动并成功降权
+
+```bash
+docker compose logs --tail=100 backend coturn
+docker compose ps coturn
+docker top meetily-coturn -eo user,pid,comm,args
+```
+
+成功启动至少应看到：
+
+```text
+Relay ports initialization done
+New GID: nogroup(65533)
+New UID: nobody(65534)
+```
+
+`docker compose ps coturn` 应显示 `Up` 或 `healthy`；`docker top` 中的 `turnserver` 应当以 `nobody` 运行，而不是长期以 root 运行。
+
+后端或 coturn 日志中不应再出现：
 
 ```text
 WebRTC ICE 配置无效
 WebRTC 中继服务配置不可用
 COTURN_SHARED_SECRET must not be empty
+cat: can't open '/run/secrets/coturn_shared_secret': Permission denied
 ```
 
-注意：当前 healthcheck 只验证 `turnserver` 进程存在，不能证明公网 relay 真正可用；仍必须执行真实 allocation 测试。
+如果仍然出现 secret 权限错误，执行一次性诊断：
 
-### 14.11 浏览器排查方法
+```bash
+docker compose run --rm --no-deps --entrypoint /bin/sh coturn \
+  -c 'id; ls -ln /run/secrets/coturn_shared_secret; test -r /run/secrets/coturn_shared_secret'
+```
+
+最终配置中该诊断 shell 应为 `uid=0(root)`，secret 应为 `0:0`、权限 `600`，并且 `test -r` 返回成功。如果仍显示 `uid=65534(nobody)`，说明实际加载的 Compose 配置没有包含 `coturn.user: "0:0"`，或者容器没有按新配置重建。
+
+可以再确认宿主机端口映射：
+
+```bash
+docker compose port --protocol udp coturn 3478
+docker compose port --protocol tcp coturn 3478
+docker inspect meetily-coturn --format '{{json .NetworkSettings.Ports}}'
+```
+
+#### 15.4.9 第九步：创建全新会议做跨网络验证
+
+不要只刷新旧会议。浏览器可能继续使用旧 PeerConnection、旧 ICE 配置或旧的临时 TURN 凭据，应退出旧会议并创建一个全新会议。
+
+推荐使用下面的最小组合：
+
+1. 电脑 A 连接 Wi-Fi并创建会议；
+2. 电脑 B 断开该 Wi-Fi，连接手机热点后加入；
+3. 两端轮流持续说话 10 秒，同时检查声音和实时文字；
+4. 两端打开 `chrome://webrtc-internals`，选择标题包含实际 MeetingRoom URL 的卡片。
+
+通过条件：
+
+```text
+Signaling state = stable
+ICE connection state = connected 或 completed
+Connection state = connected
+ICE Candidate pair = 已选中一对可用 Candidate
+bytesSent / bytesReceived = 持续增长
+```
+
+直连受限时，selected candidate pair 中至少一侧通常会显示 `candidateType=relay`。`relay` 不是每场会议都必须出现：如果两端能通过 `host` 或 `srflx` 直连，ICE 会优先选择延迟更低的直连路径。验收的重点是跨网络连接成功；若要专门验证 TURN，需在 Trickle ICE 测试工具中使用相同的临时用户名和密码执行 relay-only 测试。
+
+#### 15.4.10 每一步失败时看什么
+
+| 失败位置 | 典型现象 | 最可能原因 | 处理方法 |
+| --- | --- | --- | --- |
+| Compose 解析 | `COTURN_REALM is required` | `.env` 未被加载或变量为空 | 回到正确目录，补齐 `.env` |
+| 容器创建 | `` `file` is the sole supported option `` | 仍在使用 environment-backed secret | 顶层 secret 改成 `file:` |
+| 启动脚本 | secret `Permission denied` | 入口 shell 仍是 nobody，或没有重建 | 检查 `user: "0:0"` 并 force-recreate |
+| TURN 认证 | 持续 `401`、`438` | backend 与 coturn 读取的 secret 不一致、临时凭据过期，或系统时间异常 | 核对同一 secret、凭据有效期和服务器时间；首次 401 challenge 本身可能是正常认证流程 |
+| TURN Peer | 公网 IPv4 被 `::-::1` denied | 错误的 IPv6 组合拒绝范围 | 只删除 `denied-peer-ip=::-::1` |
+| allocation | `No available ports` | relay 端口池耗尽或配额过低 | 检查端口范围、配额和并发量 |
+| 浏览器 ICE | 一直 `checking`，Candidate pair 为空 | TURN 不可达、relay 端口未开放或 Peer 被拒绝 | 联合检查浏览器 701、coturn 日志和安全组 |
+| 已连接但无声 | RTP 接收字节为 0 | 选中的路径单向受阻或远端未发送音轨 | 检查 candidate pair、`bytesSent`、`bytesReceived` 和 track 状态 |
+
+注意：当前 healthcheck 只验证 `turnserver` 进程存在，不能证明浏览器能从公网申请 allocation，也不能证明 relay UDP 端口可以双向传输。只有跨网络实机测试或强制 relay 测试通过，才能认定修复完成。
+
+### 15.5 跨网络无声故障的完整生产排障复盘
+
+#### 15.5.1 最小对照实验
+
+修复部署后的实机测试形成了非常稳定的网络对照：
+
+| 参会者 | 网络关系 | 实时转录 | WebRTC 声音 |
+| --- | --- | --- | --- |
+| 电脑 A Wi-Fi + 电脑 B 同一 Wi-Fi | 同一局域网 | 正常 | 正常 |
+| 电脑 A Wi-Fi + 手机移动网络 | 跨 NAT/运营商网络 | 正常 | 失败 |
+| 电脑 A Wi-Fi + 电脑 B 手机热点 | 跨 NAT/运营商网络 | 正常 | 失败 |
+
+这个对照实验把问题压缩到 WebRTC 公网路径：同一 Wi-Fi 可以使用 `host ↔ host` 局域网 Candidate；切换到手机热点后，局域网 Candidate 不再可达，必须使用 `srflx` 打洞或 TURN `relay`。文字始终正常，证明麦克风采集、PCM、会议 WebSocket 和 ASR 链路都健康。
+
+#### 15.5.2 正确选择 webrtc-internals 卡片
+
+排障时 `chrome://webrtc-internals` 同时存在阿里云 ECS 控制台和 MeetingRoom 的 PeerConnection。曾经误选：
+
+```text
+https://ecs.console.aliyun.com/...
+```
+
+该连接使用 Mozilla STUN，与会议无关。必须选择标题为实际会议地址的卡片，例如：
+
+```text
+http://<会议服务器>/meeting/room/...
+```
+
+真正的故障连接显示：
+
+```text
+Signaling state: new -> have-local-offer -> stable
+ICE connection state: new -> checking
+Connection state: new -> connecting
+ICE Candidate pair: <空>
+```
+
+`signalingState=stable` 证明 Offer/Answer 已完成；ICE 长期 `checking` 且没有 selected candidate pair，说明故障位于 Candidate 网络连通，而不是 SDP 或 WebSocket 信令。
+
+浏览器还报告：
+
+```json
+{
+  "url": "turn:<TURN 公网地址>:3478?transport=tcp",
+  "error_text": "Failed to establish connection",
+  "error_code": 701
+}
+```
+
+以及个别虚拟网卡的 STUN 错误：
+
+```json
+{
+  "url": "stun:<TURN 公网地址>:3478",
+  "address": "198.18.0.x",
+  "error_text": "STUN binding request timed out.",
+  "error_code": 701
+}
+```
+
+单个 `198.18.0.0/15` 虚拟/基准测试网卡 Candidate 超时不一定导致整条连接失败；Chrome 会同时测试多个接口。最终是否健康应以 selected candidate pair、`connected/completed` 和 RTP 字节增长为准。
+
+#### 15.5.3 第一层根因：coturn 无权读取 Docker secret
+
+最初的 coturn 日志反复出现：
+
+```text
+cat: can't open '/run/secrets/coturn_shared_secret': Permission denied
+meetily-coturn exited with code 1 (restarting)
+```
+
+容器内检查得到：
+
+```text
+uid=65534(nobody) gid=65533(nogroup)
+-rw------- 1 0 0 ... /run/secrets/coturn_shared_secret
+```
+
+即：官方 Alpine 镜像以 `nobody:nogroup` 运行，而 Compose 把 environment-backed secret 挂成 `root:root 0600`。浏览器收到 TURN URL 和临时凭据，只表示 backend 能签发配置，不表示 coturn 进程正在提供服务；coturn 崩溃时浏览器自然得到 701。
+
+曾尝试在服务 secret 长语法中设置：
+
+```yaml
+uid: "65534"
+gid: "65533"
+mode: 0o400
+```
+
+虽然 `docker compose config --format json` 能看到这些字段，但服务器上的 Docker Compose v5.3.1 在真正创建容器时明确输出：
+
+```text
+WARN secrets `uid`, `gid` and `mode` are not supported, they will be ignored
+```
+
+secret 仍为 `root:root 0600`。继续使用 environment secret 配合 `read_only: true` 又会在容器创建前失败：
+
+```text
+cannot create secret "...coturn_shared_secret" in read-only service coturn:
+`file` is the sole supported option
+```
+
+`docker compose config --quiet` 只能验证 YAML 和变量展开，不能发现这种运行时物化 secret 的错误；此时 `docker compose ps coturn` 与日志均为空，因为容器根本没有创建成功。
+
+最终修复为 15.3 所述的文件型 secret + root bootstrap + `proc-user`/`proc-group` 降权方案。修复后的关键启动日志为：
+
+```text
+Relay ports initialization done
+Total relay threads: 2
+New GID: nogroup(65533)
+New UID: nobody(65534)
+```
+
+#### 15.5.4 第二层根因：IPv6 拒绝范围误伤全部 IPv4 Peer
+
+coturn 能启动后，浏览器仍无法跨网络传声。此时服务器已经收到 TURN session，但日志显示：
+
+```text
+A peer IP <真实公网 IPv4> denied in the range: ::-::1
+```
+
+原加固配置试图用下面的 IPv6 范围同时拒绝未指定地址和 loopback：
+
+```text
+denied-peer-ip=::-::1
+```
+
+在本次 Coturn 4.15.0 部署中，该范围异常匹配了所有 IPv4 Peer，连真实公网 Candidate 也被拒绝。修复时只删除这一条：
+
+```diff
+- 'denied-peer-ip=::-::1' \
+```
+
+不能为了让日志安静而删除下列私网保护：
+
+```text
+10.0.0.0/8
+100.64.0.0/10
+127.0.0.0/8
+169.254.0.0/16
+172.16.0.0/12
+192.168.0.0/16
+198.18.0.0/15
+fc00::/7
+fe80::/10
+服务器自身公网 IP
+```
+
+也不能添加 `allowed-peer-ip=0.0.0.0-255.255.255.255`；allowed 规则会覆盖 denied 规则，使 TURN 可能被利用来访问 Docker/VPC 私网、云 metadata 或内部服务。
+
+#### 15.5.5 修复后的正常日志如何判读
+
+删除异常 IPv6 范围后，跨网络双向音频恢复。日志中仍会出现：
+
+```text
+A peer IP 10.x.x.x denied in the range: 10.0.0.0-10.255.255.255
+A peer IP 192.168.x.x denied in the range: 192.168.0.0-192.168.255.255
+```
+
+这不是新的故障。浏览器会把 Wi-Fi、热点、VPN 和虚拟网卡的私网 Candidate 一并发送；公网 coturn 无法也不应该替客户端访问这些地址。coturn 拒绝私网 Candidate 后继续测试允许的公网/relay Candidate，最终仍能建立音频。即使日志级别写作 `ERROR`，只要公网 Peer 没有被拒绝、连接最终 `connected` 且音频正常，这些记录就是预期安全行为。
+
+以下启动信息也属于非阻塞状态：
+
+- `Certificate file not found` / `Private key file not found`：当前显式使用 `no-tls`、`no-dtls` 和 `turn:`，没有启用 `turns:`。
+- `RFC5780 disabled`：额外 NAT 行为发现未启用，不影响基本 STUN/TURN。
+- `Relay address to use: 0.0.0.0`：容器监听所有 IPv4 接口，实际对外地址由 `external-ip` 声明。
+- `prometheus collector disabled`：仅表示未启用指标采集。
+- `Domain name` 为空且 realm 为公网 IP：使用 IP 部署时可工作；正式域名部署建议把 realm 改成 TURN 域名。
+
+真正需要告警的是：公网 IP 被 denied、持续 `401 Unauthorized`/`438 Stale Nonce`、`No available ports`、allocation failure、权限错误或容器反复重启。
+
+#### 15.5.6 最终验证闭环
+
+服务器端：
+
+```bash
+test -s .secrets/coturn_shared_secret
+docker compose config --quiet
+docker compose up -d --force-recreate backend coturn
+docker compose ps backend coturn
+docker compose logs --tail=100 coturn
+docker top meetily-coturn -eo user,pid,comm,args
+```
+
+通过条件：
+
+- coturn 为 `Up/healthy`，不再重启。
+- 日志没有 secret `Permission denied`。
+- `turnserver` 最终以 `nobody` 运行。
+- `Relay ports initialization done` 已出现。
+
+客户端使用“电脑 Wi-Fi + 另一台电脑手机热点”创建全新会议，检查：
+
+```text
+candidateType=relay（需要中继时）
+ICE connection state=connected/completed
+Connection state=connected
+Signaling state=stable
+bytesSent/bytesReceived 持续增长
+```
+
+最终实机结果为：同一 Wi-Fi 和跨 Wi-Fi/手机热点均可双向听见，实时转录同时正常。
+
+### 15.6 浏览器排查方法
 
 在三个 Chrome 中打开：
 
@@ -642,7 +1393,7 @@ chrome://webrtc-internals
 4. 检查服务器 UDP relay 端口是否被云安全组或系统防火墙拦截。
 5. 使用 WebRTC Trickle ICE 工具做一次强制 relay 测试，不能只验证 STUN candidate。
 
-### 14.12 回归测试
+### 15.7 回归测试
 
 前端：
 
@@ -696,7 +1447,7 @@ cd backend
 - TURN 凭据 5 项测试通过。
 - Python `py_compile`、Compose 配置解析、`git diff --check` 通过。
 
-### 14.13 部署后验收清单
+### 15.8 部署后验收清单
 
 建议至少使用三台设备，并让它们处于不同网络，例如家庭宽带、手机热点、公司网络：
 
@@ -712,7 +1463,7 @@ cd backend
 - [ ] coturn 没有 allocation failure、端口耗尽或鉴权失败日志。
 - [ ] 声音和文本不再出现由 P2P 链路失败引起的秒级异常错位。
 
-### 14.14 已知边界
+### 15.9 已知边界
 
 - 当前 TURN 凭据最长为 24 小时。会议超过 24 小时后再发生 ICE restart，需增加凭据刷新和 `setConfiguration`/重新协商机制。
 - 当前只启用了 `turn:` 的 3478 UDP/TCP，没有配置 `turns:`。仅允许 TLS/443 的严格企业网络仍可能无法使用 relay，需要额外配置证书和 TURNS/443。

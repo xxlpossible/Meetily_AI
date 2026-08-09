@@ -72,6 +72,9 @@ coverage/
 
 # ===== 设计稿与文档（不纳入版本控制）=====
 design/
+!design/
+design/*
+!design/SYSTEM_IMPROVEMENT_ROADMAP.md
 docs/
 !docs/
 docs/*

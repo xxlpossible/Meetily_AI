@@ -195,6 +195,7 @@ services:
   coturn:
     image: coturn/coturn:${COTURN_IMAGE_TAG:-4.15.0-r0-alpine}
     container_name: meetily-coturn
+    user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
@@ -208,6 +209,8 @@ services:
           printf '%s\n' \
             'listening-port=3478' \
             'listening-ip=0.0.0.0' \
+            'proc-user=nobody' \
+            'proc-group=nogroup' \
             'fingerprint' \
             'use-auth-secret' \
             'no-cli' \
@@ -226,7 +229,6 @@ services:
             'denied-peer-ip=172.16.0.0-172.31.255.255' \
             'denied-peer-ip=192.168.0.0-192.168.255.255' \
             'denied-peer-ip=198.18.0.0-198.19.255.255' \
-            'denied-peer-ip=::-::1' \
             'denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' \
             'denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff' \
             'log-file=stdout' \
@@ -261,7 +263,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
-      - /var/lib/coturn:size=16m,mode=0700
+      - /var/lib/coturn:size=16m,mode=0700,uid=65534,gid=65533
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -310,4 +312,4 @@ volumes:
 
 secrets:
   coturn_shared_secret:
-    environment: COTURN_SHARED_SECRET
+    file: ./.secrets/coturn_shared_secret
