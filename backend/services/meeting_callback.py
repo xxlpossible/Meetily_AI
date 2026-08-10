@@ -157,7 +157,7 @@ class MeetingCallback(OmniRealtimeCallback):
                 source_user_id=self.user_id,
                 source_websocket=self.websocket,
             )
-            logger.debug(f"[Meeting] 转录已持久化: {formatted[:80]}...")
+            # logger.debug(f"[Meeting] 转录已持久化: {formatted[:80]}...")
         except Exception as e:
             logger.warning(f"[Meeting] 持久化转录失败: {e}")
         finally:

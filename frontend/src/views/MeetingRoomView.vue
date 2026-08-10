@@ -634,12 +634,12 @@ function toggleSidebar() {
       :visible="showLeaveConfirmDialog"
       title="离开会议室"
       :message="isLastParticipant
-        ? '您离开后会议室将被销毁，会议自动结束。'
+        ? '您是会议室内最后一人，您离开后，会议将在20秒内自动结束，以释放程序资源'
         : '确定要离开会议室吗？'"
       confirm-text="离开"
       cancel-text="取消"
       :type="isLastParticipant ? 'danger' : 'warning'"
-      :subtitle="isLastParticipant ? '您是会议室内最后一人' : ''"
+      :subtitle="isLastParticipant ? '此操作不可撤销' : ''"
       @close="showLeaveConfirmDialog = false"
       @confirm="confirmLeaveMeeting"
     />

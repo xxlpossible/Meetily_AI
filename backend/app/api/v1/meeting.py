@@ -57,7 +57,7 @@ router = APIRouter(prefix="/meeting", tags=["会议"])
 # A transient browser/network loss must not immediately finalize the meeting:
 # the frontend reconnects after one second. Twelve seconds is long enough for
 # its capped retry sequence to recover while still finalizing abandoned rooms.
-MEETING_AUTO_END_GRACE_SECONDS = 12.0
+MEETING_AUTO_END_GRACE_SECONDS = 10.0
 # Frontend AudioWorklet/ScriptProcessor chunks are normally 8192 bytes
 # (4096 signed 16-bit samples). Allow batching headroom while preventing one
 # websocket frame from consuming the ASR queue and process memory unchecked.
@@ -680,7 +680,12 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
         _conn, is_last = meeting_manager.remove_participant(
             meeting_id, user_id, websocket=websocket
         )
-        if is_last:
+        # conn=None 表示房间已不存在（可能已被 end_meeting 清理），无需调度 auto_end
+        if _conn is None:
+            logger.info(
+                f"[Meeting] 参会者 {username} 离开，房间已结束: meeting={meeting_id}"
+            )
+        elif is_last:
             # Give transient disconnects time to reconnect. add_participant
             # cancels this task and increments the room generation; even if a
             # cancellation races with wake-up, the stale generation cannot
@@ -799,6 +804,8 @@ async def _execute_end_meeting(
     if not meeting.need_summary:
         # 无需生成纪要：清理 PCM 文件，创建 Transcription 记录保存实时转录文本，不执行后台任务
         logger.info(f"会议 {meeting_id} 无需生成纪要，跳过转录任务")
+        # 直接清理PCM音频数据，不生成纪要暂时没有必要将完整语音文件传入OSS
+        # 后续如果需要用到完整的语音文件，再将该逻辑重新补充上
         _cleanup_pcm_files(meeting_id, participants_info)
         # 创建 Transcription 记录，保存实时转录文本
         t_id = task_id or uuid.uuid4().hex
