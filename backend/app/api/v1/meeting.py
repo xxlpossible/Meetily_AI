@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -47,6 +48,9 @@ from app.api.deps import get_current_user
 from utils.security import TOKEN_TYPE_ACCESS, decode_token
 from utils.webrtc_ice import IceServerConfigurationError, get_ice_servers
 from core.storage.uploader import TmpFilesUploader
+from langchain_core.documents import Document
+from rag.embedding import db_manager
+from rag.splitter import Splitter
 
 router = APIRouter(prefix="/meeting", tags=["会议"])
 
@@ -807,6 +811,9 @@ async def _execute_end_meeting(
             is_delete=Delete.NOT.value,
             realtime_asr_text=realtime_lines,
         ))
+        # 将实时转录文本存入向量数据库
+        if realtime_lines:
+            _store_realtime_vectors(meeting_id, realtime_lines)
         MeetingDao.update_status(meeting_id, MeetingStatus.FINISH.value)
         MeetingDao.update_task_id(meeting_id, t_id)
         return t_id
@@ -879,3 +886,44 @@ def _cleanup_pcm_files(meeting_id: str, participants_info: list):
                 logger.info(f"已删除 PCM 文件: {pcm_path}")
             except Exception as e:
                 logger.warning(f"删除 PCM 文件失败: {pcm_path}, {e}")
+
+
+def _store_realtime_vectors(meeting_id: str, realtime_lines: list[str]) -> None:
+    """将无需生成纪要时的实时转录文本存入向量数据库。
+
+    仅存储带时间戳的句子和原文分块（无摘要/行动项/主题分段）。
+    参考 task/tasks.py 中 _store_meeting_vectors 的入库逻辑。
+    """
+    collection_name = f"collection_meeting_{meeting_id}"
+    db_manager.get_or_create_collection(name=collection_name)
+    logger.info(f"实时转录向量集合创建成功，集合名称：{collection_name}")
+
+    prefixed_sentences = [f"[带时间戳的会议记录]{s}" for s in realtime_lines]
+    db_manager.add_documents(
+        collection_name=collection_name,
+        documents=prefixed_sentences,
+        metadatas=[{"doc_type": "sentence"} for _ in realtime_lines],
+        ids=[uuid.uuid4().hex for _ in realtime_lines],
+    )
+    logger.info(f"实时转录 sentence 入库: {len(realtime_lines)} 条")
+
+    # 会议原文 chunk（仅提取文本内容，去掉时间戳和发言人前缀）
+    # realtime_line 格式: [MM:SS ~ MM:SS] [username]: text
+    def _extract_text(line: str) -> str:
+        m = re.match(r'^\[[^\]]+\]\s*\[[^\]]+\]:\s*(.*)', line)
+        return m.group(1) if m else line
+    
+    complete_text = "\n".join(_extract_text(line) for line in realtime_lines)
+    chunks = Splitter.split_documents([Document(page_content=complete_text)])
+    chunk_page_contents = [chunk.page_content for chunk in chunks]
+    if chunk_page_contents:
+        db_manager.add_documents(
+            collection_name=collection_name,
+            documents=chunk_page_contents,
+            metadatas=[
+                {"doc_type": "fine_chunk", "chunk_index": i, "meeting_id": meeting_id}
+                for i in range(len(chunk_page_contents))
+            ],
+            ids=[uuid.uuid4().hex for _ in chunk_page_contents],
+        )
+        logger.info(f"实时转录 chunk 入库: {len(chunk_page_contents)} 条 (doc_type=fine_chunk)")

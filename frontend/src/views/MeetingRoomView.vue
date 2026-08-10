@@ -74,6 +74,7 @@ const { isReady: webrtcReady, initialize: initWebRTC, connectToPeer, handleSigna
 // ---- 计时器 ----
 let timerInterval: ReturnType<typeof setInterval> | null = null
 let pollParticipantsTimer: ReturnType<typeof setInterval> | null = null
+const PARTICIPANT_POLL_INTERVAL_MS = 30_000
 const lifecycleGuard = createMeetingLifecycleGuard()
 
 // ---- 计算属性 ----
@@ -157,8 +158,8 @@ onMounted(async () => {
     // 4. 启动计时器
     startTimer()
 
-    // 5. 启动参与者轮询（每 10s）
-    pollParticipantsTimer = setInterval(pollParticipants, 10000)
+    // 5. 启动参与者轮询（每 30s）
+    pollParticipantsTimer = setInterval(pollParticipants, PARTICIPANT_POLL_INTERVAL_MS)
   } catch (e: any) {
     cleanup()
     if (lifecycleGuard.isDisposed()) return

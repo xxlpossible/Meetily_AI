@@ -52,8 +52,8 @@ const modules = computed<ModuleDef[]>(() => {
   if (getThemeSegmentation().length > 0) {
     list.push({ key: 'themes', label: '讨论主题', icon: '🏷', iconClass: 'section-icon-purple' })
   }
-  if (getSentences().length > 0) {
-    list.push({ key: 'transcript', label: '时间戳转写', icon: '💬', iconClass: 'section-icon-cyan' })
+  if (getTranscriptLines().length > 0) {
+    list.push({ key: 'transcript', label: '实时转录', icon: '💬', iconClass: 'section-icon-cyan' })
   }
   return list
 })
@@ -148,6 +148,23 @@ function getRealtimeLines(): string[] {
   const lines = resultData.value?.realtime_asr_text
   if (Array.isArray(lines) && lines.length > 0) return lines
   return []
+}
+
+/**
+ * 获取详情页要展示的转录内容。
+ * 无纪要会议只使用实时转录；AI 纪要会议优先使用实时转录，缺失时回退到时间戳转写。
+ */
+function getTranscriptLines(): string[] {
+  const realtimeLines = getRealtimeLines()
+  if (realtimeLines.length > 0) return realtimeLines
+  if (resultData.value?.need_summary === true) return getSentences()
+  return []
+}
+
+function renderTranscriptLine(line: string): string {
+  return getRealtimeLines().length > 0
+    ? renderRealtimeLine(line)
+    : renderSingleSentence(line)
 }
 
 /** 渲染单条实时转录句子 */
@@ -268,8 +285,8 @@ function exportMarkdown() {
     '## 主题分割',
     taskResult.value['theme_segmentation'] || '*暂无主题分割*',
     '',
-    '## 时间戳转写',
-    ...getSentences(),
+    '## 实时转录',
+    ...getTranscriptLines(),
   ]
 
   const md = lines.join('\n')
@@ -328,17 +345,17 @@ onMounted(loadDetail)
 
       <!-- ========== 实时转录（need_summary=false） ========== -->
       <section
-        v-if="showRealtimeTranscript && getRealtimeLines().length > 0"
+        v-if="showRealtimeTranscript && getTranscriptLines().length > 0"
         :class="['content-section', 'module-content', { active: activeModule === 'realtime' }]"
       >
         <div class="section-header">
           <h2 class="section-title">
             <span class="section-icon section-icon-cyan">💬</span> 实时转录
           </h2>
-          <span class="section-count">共 {{ getRealtimeLines().length }} 条</span>
+          <span class="section-count">共 {{ getTranscriptLines().length }} 条</span>
         </div>
         <div class="realtime-transcript">
-          <div v-for="(line, idx) in getRealtimeLines()" :key="idx" class="rt-line">
+          <div v-for="(line, idx) in getTranscriptLines()" :key="idx" class="rt-line">
             <div v-html="renderRealtimeLine(line)"></div>
           </div>
         </div>
@@ -409,20 +426,20 @@ onMounted(loadDetail)
         </div>
       </section>
 
-      <!-- ========== 时间戳转写 ========== -->
+      <!-- ========== 实时转录 ========== -->
       <section
-        v-if="getSentences().length > 0"
+        v-if="!showRealtimeTranscript && getTranscriptLines().length > 0"
         :class="['content-section', 'module-content', { active: activeModule === 'transcript' }]"
       >
         <div class="section-header">
           <h2 class="section-title">
-            <span class="section-icon section-icon-cyan">💬</span> 时间戳转写
+            <span class="section-icon section-icon-cyan">💬</span> 实时转录
           </h2>
-          <span class="section-count">带时间戳</span>
+          <span class="section-count">共 {{ getTranscriptLines().length }} 条</span>
         </div>
         <div class="timestamp-transcript">
-          <div v-for="(line, idx) in getSentences()" :key="idx" class="ts-line">
-            <div v-html="renderSingleSentence(line)"></div>
+          <div v-for="(line, idx) in getTranscriptLines()" :key="idx" class="ts-line">
+            <div v-html="renderTranscriptLine(line)"></div>
           </div>
         </div>
       </section>
@@ -828,7 +845,7 @@ onMounted(loadDetail)
   color: var(--color-stone-800);
 }
 
-// ---- 时间戳转写 ----
+// ---- 实时转录 ----
 .timestamp-transcript {
   display: flex;
   flex-direction: column;
