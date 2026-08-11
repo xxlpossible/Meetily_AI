@@ -22,8 +22,8 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 64m
-    mem_reservation: 32m
+    mem_limit: 48m
+    mem_reservation: 24m
     logging:
       driver: "json-file"
       options:
@@ -46,6 +46,11 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - CORS_ORIGINS=${CORS_ORIGINS:-}
+      # Limit glibc arenas and return unused native allocations more eagerly.
+      # ChromaDB / document processing use native extensions that otherwise
+      # tend to retain memory after a request has completed.
+      - MALLOC_ARENA_MAX=2
+      - MALLOC_TRIM_THRESHOLD_=65536
       # Mask the env_file value and read the same secret as coturn from a file.
       - COTURN_SHARED_SECRET=
       - COTURN_SHARED_SECRET_FILE=/run/secrets/coturn_shared_secret
@@ -59,8 +64,11 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 640m
-    mem_reservation: 384m
+    # Keep enough headroom above the observed ~241 MiB baseline without
+    # allowing this service to consume most of a 1.6 GiB host by itself.
+    mem_limit: 416m
+    mem_reservation: 256m
+    memswap_limit: 512m
     volumes:
       # 挂载 config.yaml，部署后可直接在服务器上编辑
       - ./backend/config.yaml:/app/config.yaml:ro
@@ -89,12 +97,17 @@ services:
     command: >
       celery -A task.celery_app worker
       --loglevel=info
-      --concurrency=2
-      --pool=eventlet
+      --concurrency=1
+      --pool=solo
+      --prefetch-multiplier=1
+      --without-gossip
+      --without-mingle
     env_file:
       - .env
     environment:
       - TZ=Asia/Shanghai
+      - MALLOC_ARENA_MAX=2
+      - MALLOC_TRIM_THRESHOLD_=65536
       # Celery does not issue TURN credentials; mask the env_file secret.
       - COTURN_SHARED_SECRET=
     depends_on:
@@ -105,8 +118,11 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 320m
+    # Heavy audio/document jobs run one at a time, so their peaks cannot stack.
+    # The limit still leaves headroom above the observed ~257 MiB idle RSS.
+    mem_limit: 352m
     mem_reservation: 192m
+    memswap_limit: 512m
     volumes:
       - ./backend/config.yaml:/app/config.yaml:ro
       # ChromaDB 向量库：必须与 backend 共用同一卷，否则 Celery 写入的向量
@@ -136,9 +152,15 @@ services:
     command: >
       --character-set-server=utf8mb4
       --collation-server=utf8mb4_unicode_ci
-      --innodb-buffer-pool-size=268435456
+      --innodb-buffer-pool-size=134217728
+      --innodb-log-buffer-size=8388608
       --innodb-log-file-size=67108864
-      --max-connections=50
+      --max-connections=30
+      --table-open-cache=400
+      --table-definition-cache=400
+      --thread-cache-size=8
+      --tmp-table-size=16777216
+      --max-heap-table-size=16777216
       --performance-schema=OFF
     # 仅供 Docker 内部网络访问，不向公网暴露数据库端口。
     expose:
@@ -146,8 +168,9 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 384m
-    mem_reservation: 256m
+    mem_limit: 256m
+    mem_reservation: 160m
+    memswap_limit: 320m
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -172,7 +195,7 @@ services:
       TZ: Asia/Shanghai
     command: >
       redis-server
-      --maxmemory 64mb
+      --maxmemory 48mb
       --maxmemory-policy allkeys-lru
       --appendonly yes
       --appendfsync everysec
@@ -182,8 +205,9 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 96m
-    mem_reservation: 64m
+    mem_limit: 80m
+    mem_reservation: 48m
+    memswap_limit: 96m
     volumes:
       - redis_data:/data
     logging:
@@ -275,8 +299,8 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
-    mem_limit: 64m
-    mem_reservation: 32m
+    mem_limit: 48m
+    mem_reservation: 24m
     logging:
       driver: "json-file"
       options:

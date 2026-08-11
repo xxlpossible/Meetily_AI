@@ -444,6 +444,7 @@ scp -r /path/to/the_graduation_project root@<公网IP>:/home/meetily/meetily
 ```bash
 cd /home/meetily/meetily
 git checkout chain_update   # 或你的部署分支
+git branch --show-current   # 查看你当前的分支
 ```
 
 ---
