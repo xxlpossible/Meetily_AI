@@ -1,10 +1,12 @@
 import asyncio
 import importlib.util
 import os
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SERVICE_PATH = Path(__file__).parents[1] / "services" / "meeting_service.py"
@@ -90,6 +92,101 @@ class MeetingManagerReconnectTests(unittest.TestCase):
 
         self.assertTrue(old_conversation.closed)
         self.assertTrue(new_conversation.closed)
+
+    def test_recording_preserves_a_gap_between_positioned_pcm_frames(self):
+        websocket = _WebSocket()
+        self.manager.add_participant(
+            "meeting-timeline", websocket, 1, "A", _Conversation(), self.loop
+        )
+
+        first = struct.pack("<4h", 1, 1, 1, 1)
+        second = struct.pack("<4h", 2, 2, 2, 2)
+        capture_session_id = b"capture-session!"
+        self.assertEqual(16, len(capture_session_id))
+
+        self.assertTrue(
+            self.manager.write_audio_chunk(
+                "meeting-timeline",
+                1,
+                first,
+                websocket=websocket,
+                capture_session_id=capture_session_id,
+                start_sample=0,
+            )
+        )
+        self.assertTrue(
+            self.manager.write_audio_chunk(
+                "meeting-timeline",
+                1,
+                second,
+                websocket=websocket,
+                capture_session_id=capture_session_id,
+                start_sample=8,
+            )
+        )
+
+        recordings = self.manager.end_meeting("meeting-timeline")
+        with open(recordings[0]["audio_file_path"], "rb") as audio_file:
+            samples = struct.unpack("<12h", audio_file.read())
+
+        self.assertEqual(
+            (1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2),
+            samples,
+        )
+
+    def test_rejoined_capture_session_starts_at_its_real_meeting_time(self):
+        clock = [100.0]
+        first_websocket = _WebSocket()
+        second_websocket = _WebSocket()
+
+        with patch.object(SERVICE_MODULE.time, "time", side_effect=lambda: clock[0]):
+            self.manager.add_participant(
+                "meeting-rejoin",
+                first_websocket,
+                1,
+                "A",
+                _Conversation(),
+                self.loop,
+            )
+            self.manager.write_audio_chunk(
+                "meeting-rejoin",
+                1,
+                struct.pack("<4h", 1, 1, 1, 1),
+                websocket=first_websocket,
+                capture_session_id=b"first-capture!!!",
+                start_sample=0,
+            )
+            self.manager.remove_participant(
+                "meeting-rejoin", 1, websocket=first_websocket
+            )
+
+            clock[0] = 102.0
+            self.manager.add_participant(
+                "meeting-rejoin",
+                second_websocket,
+                1,
+                "A",
+                _Conversation(),
+                self.loop,
+            )
+            self.manager.write_audio_chunk(
+                "meeting-rejoin",
+                1,
+                struct.pack("<4h", 2, 2, 2, 2),
+                websocket=second_websocket,
+                capture_session_id=b"second-capture!!",
+                start_sample=0,
+            )
+            recordings = self.manager.end_meeting("meeting-rejoin")
+
+        with open(recordings[0]["audio_file_path"], "rb") as audio_file:
+            data = audio_file.read()
+        samples = struct.unpack(f"<{len(data) // 2}h", data)
+
+        self.assertEqual(32004, len(samples))
+        self.assertEqual((1, 1, 1, 1), samples[:4])
+        self.assertTrue(all(sample == 0 for sample in samples[4:32000]))
+        self.assertEqual((2, 2, 2, 2), samples[32000:])
 
 
 class MeetingAutoEndGraceTests(unittest.IsolatedAsyncioTestCase):

@@ -95,8 +95,13 @@ def merge(participants_info: list[dict]) -> str:
 
     # 2. ffmpeg 合并
     if len(wav_paths) == 1:
-        # 单人：直接转 MP3
-        cmd = ["ffmpeg", "-y", "-i", wav_paths[0][0], "-codec:a", "libmp3lame", "-qscale:a", "2", output_path]
+        # 单人：仍需保留其相对会议开始时间，不能直接把音轨移到 0 秒。
+        wav_path, offset = wav_paths[0]
+        cmd = ["ffmpeg", "-y", "-i", wav_path]
+        delay_ms = int(max(0.0, offset) * 1000)
+        if delay_ms > 0:
+            cmd.extend(["-af", f"adelay={delay_ms}|{delay_ms}"])
+        cmd.extend(["-codec:a", "libmp3lame", "-qscale:a", "2", output_path])
         logger.info(f"单人转码: {' '.join(cmd)}")
     else:
         # 多人：amix + adelay

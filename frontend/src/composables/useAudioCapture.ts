@@ -5,6 +5,7 @@
 // ============================================================
 
 import { ref, onUnmounted } from 'vue'
+import type { MeetingPcmFrame } from '@/utils/audioFrameProtocol'
 
 export function useAudioCapture() {
   const isCapturing = ref(false)
@@ -27,9 +28,9 @@ export function useAudioCapture() {
 
   /**
    * 开始采集
-   * @param onChunk 每次采集到 PCM 帧时的回调（ArrayBuffer, 16kHz, Int16, mono）
+   * @param onChunk 每次采集到带会话 ID 和样本位置的 PCM 帧时的回调
    */
-  async function start(onChunk: (pcm: ArrayBuffer) => void): Promise<void> {
+  async function start(onChunk: (frame: MeetingPcmFrame) => void): Promise<void> {
     error.value = null
 
     // 安全检查：getUserMedia 需要安全上下文
@@ -41,6 +42,10 @@ export function useAudioCapture() {
     }
 
     try {
+      const captureSessionId = new Uint8Array(16)
+      crypto.getRandomValues(captureSessionId)
+      let nextSample = 0
+
       // 1. 获取麦克风流（请求 16kHz 单声道，回声消除等）
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -66,7 +71,13 @@ export function useAudioCapture() {
         const copy = new Float32Array(inputData.length)
         copy.set(inputData)
         const pcm = float32ToInt16(copy)
-        onChunk(pcm)
+        const startSample = nextSample
+        nextSample += copy.length
+        onChunk({
+          captureSessionId: captureSessionId.slice(),
+          startSample,
+          pcm,
+        })
       }
 
       source.connect(processor)

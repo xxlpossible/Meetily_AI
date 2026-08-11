@@ -6,6 +6,10 @@
 // ============================================================
 
 import { ref } from 'vue'
+import {
+  encodeMeetingPcmFrame,
+  type MeetingPcmFrame,
+} from '@/utils/audioFrameProtocol'
 
 export interface MeetingWSMessage {
   type: string
@@ -219,7 +223,8 @@ export function useMeetingWebSocket() {
   }
 
   /** 发送 PCM 音频帧（二进制） */
-  function sendAudio(buffer: ArrayBuffer): boolean {
+  function sendAudio(frame: MeetingPcmFrame): boolean {
+    const buffer = encodeMeetingPcmFrame(frame)
     const socket = ws
     if (socket?.readyState === WebSocket.OPEN) {
       try {

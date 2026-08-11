@@ -39,6 +39,7 @@ from core.database.models.transcription import (
 )
 from core.database.models.user import User, UserDao
 from services import audio_service as audio_merger
+from services.audio_frame_protocol import decode_meeting_pcm_frame
 from services.meeting_callback import MeetingCallback
 from services.meeting_service import meeting_manager
 from services.resilient_realtime_asr import ResilientRealtimeASRSession
@@ -633,6 +634,21 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
             if "bytes" in msg:
                 data = msg["bytes"]
                 if data:
+                    capture_session_id = None
+                    start_sample = None
+                    if data.startswith(b"MPC1"):
+                        try:
+                            positioned_frame = decode_meeting_pcm_frame(data)
+                        except ValueError as exc:
+                            logger.warning(
+                                f"[Meeting] 丢弃非法时间化 PCM 帧: "
+                                f"meeting={meeting_id} user={username} error={exc}"
+                            )
+                            continue
+                        data = positioned_frame.pcm
+                        capture_session_id = positioned_frame.capture_session_id
+                        start_sample = positioned_frame.start_sample
+
                     frame_size = len(data)
                     if (
                         frame_size > MAX_MEETING_PCM_FRAME_BYTES
@@ -647,7 +663,12 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
                     conversation.append_audio(audio_b64)
                     # 同时写入 PCM 录音文件
                     meeting_manager.write_audio_chunk(
-                        meeting_id, user_id, data, websocket=websocket
+                        meeting_id,
+                        user_id,
+                        data,
+                        websocket=websocket,
+                        capture_session_id=capture_session_id,
+                        start_sample=start_sample,
                     )
                 else:
                     break

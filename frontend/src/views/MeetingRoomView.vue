@@ -137,9 +137,9 @@ onMounted(async () => {
     })
 
     // 2. 启动麦克风
-    await startAudio((pcm: ArrayBuffer) => {
+    await startAudio((frame) => {
       if (micEnabled.value) {
-        sendAudio(pcm)
+        sendAudio(frame)
       }
     })
     if (lifecycleGuard.stopIfDisposed(cleanup)) return

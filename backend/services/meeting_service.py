@@ -26,6 +26,8 @@ AUDIO_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "data", "meeting_audio"
 )
+PCM_SAMPLE_WIDTH_BYTES = 2
+PCM_SAMPLE_RATE = 16000
 
 
 @dataclass
@@ -38,6 +40,7 @@ class ParticipantConnection:
     audio_file: object  # 已打开的二进制写入句柄
     audio_file_path: str
     join_offset_seconds: float  # 相对会议开始的偏移(秒)，用于 ffmpeg adelay 对齐
+    connection_offset_seconds: float  # 当前连接相对会议开始的偏移(秒)
     loop: asyncio.AbstractEventLoop  # 该参会者所在的事件循环
     avatar: str | None = None  # 用户头像（base64 data URL）
 
@@ -140,10 +143,11 @@ class MeetingManager:
 
             if recording:
                 join_offset = recording["join_offset_seconds"]
-                audio_mode = "ab"
+                audio_mode = "r+b"
             else:
                 join_offset = time.time() - room.started_at
-                audio_mode = "wb"
+                audio_mode = "w+b"
+            connection_offset = time.time() - room.started_at
 
             audio_file = open(audio_file_path, audio_mode)
             conn = ParticipantConnection(
@@ -154,19 +158,23 @@ class MeetingManager:
                 audio_file=audio_file,
                 audio_file_path=audio_file_path,
                 join_offset_seconds=join_offset,
+                connection_offset_seconds=connection_offset,
                 loop=loop,
                 avatar=avatar,
             )
             room.participants[user_id] = conn
             room.generation += 1
             # 注册录音信息（持久保留至房间销毁，供 end_meeting 收集）
-            room.recordings[user_id] = {
-                "user_id": user_id,
-                "username": username,
-                "audio_file_path": audio_file_path,
-                "join_offset_seconds": join_offset,
-                "avatar": avatar,
-            }
+            if recording:
+                recording.update({"username": username, "avatar": avatar})
+            else:
+                room.recordings[user_id] = {
+                    "user_id": user_id,
+                    "username": username,
+                    "audio_file_path": audio_file_path,
+                    "join_offset_seconds": join_offset,
+                    "avatar": avatar,
+                }
 
         # Stop the superseded ASR session after the new connection is visible.
         # Its stale websocket finally block is identity-guarded below and can no
@@ -410,17 +418,58 @@ class MeetingManager:
         user_id: int,
         data: bytes,
         websocket: WebSocket | None = None,
+        capture_session_id: bytes | None = None,
+        start_sample: int | None = None,
     ) -> bool:
-        """将 PCM 写入当前连接；忽略已被重连替换的旧 socket。"""
+        """将 PCM 写入当前连接；有采样位置时保留采集时间线空档。"""
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
             conn = room.participants.get(user_id) if room else None
-        if conn and websocket is not None and conn.websocket is not websocket:
-            return False
-        if conn and conn.audio_file and not conn.audio_file.closed:
+            if conn and websocket is not None and conn.websocket is not websocket:
+                return False
+            if not conn or not conn.audio_file or conn.audio_file.closed:
+                return False
+
+            if capture_session_id is None or start_sample is None:
+                conn.audio_file.seek(0, os.SEEK_END)
+                conn.audio_file.write(data)
+                return True
+
+            if len(capture_session_id) != 16:
+                raise ValueError("capture_session_id must contain exactly 16 bytes")
+            if start_sample < 0 or len(data) % PCM_SAMPLE_WIDTH_BYTES != 0:
+                raise ValueError("positioned PCM data is invalid")
+
+            recording = room.recordings[user_id]
+            capture_sessions = recording.setdefault("capture_sessions", {})
+            session = capture_sessions.get(capture_session_id)
+            if session is None:
+                conn.audio_file.seek(0, os.SEEK_END)
+                file_end_sample = (
+                    conn.audio_file.tell() // PCM_SAMPLE_WIDTH_BYTES
+                )
+                connection_start_sample = round(
+                    (
+                        conn.connection_offset_seconds
+                        - conn.join_offset_seconds
+                    )
+                    * PCM_SAMPLE_RATE
+                )
+                session = {
+                    "source_origin_sample": start_sample,
+                    "recording_origin_sample": max(
+                        file_end_sample, connection_start_sample
+                    ),
+                }
+                capture_sessions[capture_session_id] = session
+
+            relative_start = start_sample - session["source_origin_sample"]
+            if relative_start < 0:
+                return False
+            target_sample = session["recording_origin_sample"] + relative_start
+            conn.audio_file.seek(target_sample * PCM_SAMPLE_WIDTH_BYTES)
             conn.audio_file.write(data)
             return True
-        return False
 
     def add_transcript_line(
         self,

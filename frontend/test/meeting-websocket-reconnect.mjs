@@ -79,6 +79,28 @@ const bundled = await build({
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`
 const { useMeetingWebSocket } = await import(moduleUrl)
 
+const captureSessionId = Uint8Array.from([
+  0, 1, 2, 3, 4, 5, 6, 7,
+  8, 9, 10, 11, 12, 13, 14, 15,
+])
+
+function audioFrame(value, startSample) {
+  return {
+    captureSessionId,
+    startSample,
+    pcm: Int16Array.from([value]).buffer,
+  }
+}
+
+function decodeAudioFrame(payload) {
+  const encoded = new Uint8Array(payload)
+  assert.deepEqual([...encoded.slice(0, 4)], [77, 80, 67, 49])
+  return {
+    startSample: Number(new DataView(encoded.buffer).getBigUint64(20, true)),
+    value: new DataView(encoded.buffer).getInt16(28, true),
+  }
+}
+
 const messages = []
 const closes = []
 const meetingSocket = useMeetingWebSocket()
@@ -91,10 +113,10 @@ meetingSocket.connect(
 
 const firstSocket = FakeWebSocket.instances[0]
 assert.equal(firstSocket.url, 'wss://meeting.test.invalid/ws?token=first-token')
-const startupPcm = Uint8Array.from([99]).buffer
+const startupPcm = audioFrame(99, 0)
 assert.equal(meetingSocket.sendAudio(startupPcm), true, 'startup PCM should be buffered')
 firstSocket.open()
-assert.deepEqual([...new Uint8Array(firstSocket.sent[0])], [99])
+assert.deepEqual(decodeAudioFrame(firstSocket.sent[0]), { startSample: 0, value: 99 })
 assert.equal(meetingSocket.connected.value, true)
 
 firstSocket.closeFromServer(1006)
@@ -106,7 +128,7 @@ currentToken = 'refreshed-token'
 // Queue ten frames while disconnected. The production queue retains the most
 // recent eight, preventing stale transcript catch-up after a long outage.
 for (let value = 1; value <= 10; value += 1) {
-  assert.equal(meetingSocket.sendAudio(Uint8Array.from([value]).buffer), true)
+  assert.equal(meetingSocket.sendAudio(audioFrame(value, value * 4096)), true)
 }
 
 runTimerWithDelay(1000)
@@ -119,8 +141,11 @@ assert.equal(
 )
 secondSocket.open()
 assert.deepEqual(
-  secondSocket.sent.map((payload) => new Uint8Array(payload)[0]),
-  [3, 4, 5, 6, 7, 8, 9, 10],
+  secondSocket.sent.map(decodeAudioFrame),
+  [3, 4, 5, 6, 7, 8, 9, 10].map((value) => ({
+    startSample: value * 4096,
+    value,
+  })),
 )
 assert.equal(meetingSocket.reconnecting.value, false)
 
@@ -132,7 +157,7 @@ assert.deepEqual(JSON.parse(secondSocket.sent.at(-1)), {
 })
 
 meetingSocket.disconnect()
-assert.equal(meetingSocket.sendAudio(Uint8Array.from([11]).buffer), false)
+assert.equal(meetingSocket.sendAudio(audioFrame(11, 11 * 4096)), false)
 assert.equal(meetingSocket.connected.value, false)
 assert.equal(meetingSocket.reconnecting.value, false)
 

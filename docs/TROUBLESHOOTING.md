@@ -21,6 +21,7 @@
 - [13. 容器日志时间相差 8 小时（时区问题）](#13-容器日志时间相差-8-小时时区问题)
 - [14. MeetingRoom 三人会议缺少音频、转录延迟与音文不同步](#14-meetingroom-三人会议缺少音频转录延迟与音文不同步)
 - [15. MeetingRoom TURN 生产部署与跨网络无声排障](#15-meetingroom-turn-生产部署与跨网络无声排障)
+- [16. MeetingRoom 结束会议后合并音频发言顺序错乱](#16-meetingroom-结束会议后合并音频发言顺序错乱)
 
 ---
 
@@ -630,7 +631,7 @@ WebRTC 音频：正常
 #### 解决方法
 
 - `remove_participant`、录音写入、信令路由和 ASR callback 都携带 WebSocket identity；只有当前连接能操作。
-- 重连以 `ab` 模式追加原 PCM，并保留原始 `join_offset_seconds`。
+- 重连继续复用同一 PCM 文件，但不能再以 `ab` 模式盲目追加。音频帧必须携带采集会话 ID 和样本位置，服务端按目标位置写入，并为静音、丢帧和重连空档保留零值采样；详见第 16 章。
 - 房间增加 `generation` 和 `ending` claim，旧延迟任务不能结束新一代房间。
 - 最后一人离开后等待 12 秒；期间重连会取消自动结束任务。
 - 真正结束前先把数据库状态移出 `ACTIVE`，防止合并/上传窗口重新创建房间。
@@ -1469,6 +1470,491 @@ cd backend
 - 当前只启用了 `turn:` 的 3478 UDP/TCP，没有配置 `turns:`。仅允许 TLS/443 的严格企业网络仍可能无法使用 relay，需要额外配置证书和 TURNS/443。
 - Python 无法安全强杀永久卡死在第三方 SDK 原生调用中的线程。当前 worker 是 daemon，正常 provider 异常、断线和超时路径都可恢复，但 SDK 永不返回仍需依靠进程级监控和重启兜底。
 - 文本与声音属于两条独立实时链路，修复消除了 relay 缺失造成的秒级异常错位，但没有提供媒体时间戳级的严格同步。如果产品要求逐字与音频精确对齐，需要额外设计统一时间轴和客户端延迟缓冲。
+
+---
+
+## 16. MeetingRoom 结束会议后合并音频发言顺序错乱
+
+本章讨论的不是会议中“听不见对方”的 WebRTC 故障，而是会议结束后执行 `_execute_end_meeting()`，调用 `audio_service.merge(participants_info)` 生成完整 MP3 时出现的离线录音时间线错乱。
+
+### 16.1 故障现象
+
+典型表现包括：
+
+- MP3 可以成功生成，ffmpeg 返回码也是 `0`，但录音内容与实际会议过程不一致。
+- 某人静音一段时间后再次发言，第二段发言会紧接在静音前的内容之后，整体提前。
+- 用户短暂断网、WebSocket 重连或离会后重新加入时，重连后的语音出现在错误时间点。
+- 多人交替发言时，合并结果听起来像“串台”或顺序被打乱。
+- 长时间断线后，一部分发言内容直接消失，剩余内容又被提前播放。
+- 单路有效录音带有非零 `join_offset_seconds` 时，输出 MP3 仍从第 0 秒开始播放该用户的语音。
+
+这个故障很容易被误判为：
+
+- `participants_info` 列表顺序不稳定；
+- ffmpeg `amix` 改变了输入顺序；
+- MP3 编码器重新排列了音频帧；
+- `_execute_end_meeting()` 在线程池中执行导致竞态。
+
+实际情况是：**ffmpeg 收到输入之前，单用户 PCM 文件就已经丢失了真实时间轴中的空档。** ffmpeg 只是正确地混合了错误的输入时间线。
+
+### 16.2 相关代码链路
+
+```text
+浏览器麦克风
+  ↓ 16 kHz / mono / Int16 PCM
+useAudioCapture.ts
+  ↓ 带采集会话 ID 和 startSample 的 MPC1 帧
+useMeetingWebSocket.ts
+  ↓ WebSocket binary frame
+meeting.py::_meeting_websocket_loop
+  ↓ 解包后：纯 PCM → ASR；PCM + 时间位置 → MeetingManager
+MeetingManager.write_audio_chunk
+  ↓ 按样本位置写入每个用户的 PCM 文件
+MeetingManager.end_meeting
+  ↓ participants_info
+_execute_end_meeting
+  ↓
+audio_service.merge
+  ↓ PCM → WAV → adelay/amix → MP3
+```
+
+关键文件：
+
+- `frontend/src/composables/useAudioCapture.ts`
+- `frontend/src/utils/audioFrameProtocol.ts`
+- `frontend/src/composables/useMeetingWebSocket.ts`
+- `frontend/src/views/MeetingRoomView.vue`
+- `backend/services/audio_frame_protocol.py`
+- `backend/app/api/v1/meeting.py`
+- `backend/services/meeting_service.py`
+- `backend/services/audio_service.py`
+
+### 16.3 旧实现隐含了一个错误前提
+
+旧的 `participants_info` 每个用户只有：
+
+```python
+{
+    "user_id": 2,
+    "audio_file_path": ".../meeting_2.pcm",
+    "join_offset_seconds": 3.5,
+}
+```
+
+合并器据此假设：
+
+```text
+某个 PCM 样本的会议时间
+= join_offset_seconds
++ PCM 文件中的样本索引 / 16000
+```
+
+这个公式只有在“用户加入后，浏览器不间断地发送每一个采样，包括静音采样”时才成立。
+
+真实会议中存在以下空档：
+
+- 用户点击关闭麦克风；
+- WebSocket 断线并等待重连；
+- 重连队列溢出并丢弃旧帧；
+- 用户离开后又重新加入；
+- 页面刷新后创建了新的麦克风采集生命周期。
+
+旧实现没有保存这些空档，只把收到的 PCM 字节连续写入文件。因此其实际公式变成：
+
+```text
+错误的合并时间
+= join_offset_seconds
++ 已成功发送的样本数 / 16000
+```
+
+所有没有发送的时间都会被压缩掉。
+
+#### 最小示例
+
+| 实际会议时间 | 用户状态 | 旧 PCM 文件 |
+|---|---|---|
+| `0s–1s` | 发言 A | 保存发言 A |
+| `1s–4s` | 静音 | 不写入任何数据 |
+| `4s–5s` | 发言 B | 直接追加发言 B |
+
+真实时间线是：
+
+```text
+发言 A → 3 秒空档 → 发言 B
+```
+
+旧 PCM 文件却是：
+
+```text
+发言 A → 发言 B
+```
+
+合并器只看 PCM 字节，无法知道发言 B 实际发生在第 4 秒，所以会把它放到第 1 秒。
+
+### 16.4 完整根因链
+
+#### 16.4.1 静音时前端完全停止发送 PCM
+
+会议页面原来的逻辑是：
+
+```typescript
+await startAudio((pcm) => {
+  if (micEnabled.value) {
+    sendAudio(pcm)
+  }
+})
+```
+
+静音期间没有 PCM 到达服务端。恢复麦克风后，新字节直接写在旧字节之后，静音持续时间不再可恢复。
+
+#### 16.4.2 重连队列会主动丢弃旧帧
+
+前端重连队列最多保留 8 个 chunk。每个 chunk 是 4096 个 16 kHz 样本，约为：
+
+```text
+4096 / 16000 ≈ 0.256 秒
+8 × 0.256 ≈ 2.048 秒
+```
+
+断线超过约 2 秒时，队列会丢弃更早的音频，以保证实时转录恢复后不会追赶大量陈旧内容。这一策略本身是合理的，但旧协议没有帧位置，因此服务端既不知道丢了多少帧，也不知道应该在哪里补静音。
+
+结果同时包含两种问题：
+
+- 被丢弃的语音内容无法恢复；
+- 后续保留的语音被连续追加，发生时间前移。
+
+#### 16.4.3 重连和重新加入使用 `ab` 盲目追加
+
+旧服务端为避免 `wb` 截断历史录音，重连时改用 `ab`。这解决了“旧内容被清空”，但引入了另一个问题：`ab` 只能表达“新数据排在文件末尾”，不能表达“新数据发生在会议第 N 秒”。
+
+同时，重新加入仍沿用第一次加入时的 `join_offset_seconds`。因此：
+
+```text
+第一次加入偏移 + 连续追加的 PCM 时长
+```
+
+被错误地当成了整个用户的真实会议时间线。
+
+#### 16.4.4 `write_audio_chunk()` 只接收裸 PCM
+
+裸 PCM 只有采样值，没有以下信息：
+
+- 这一帧属于哪次浏览器采集生命周期；
+- 这一帧从该生命周期的第几个样本开始；
+- 前后两帧之间是否发生静音、丢帧或重连；
+- 页面刷新后的新采集会话应该放在会议的什么位置。
+
+当 `_execute_end_meeting()` 开始执行时，这些信息已经永久丢失。只修改 `merge()` 无法从音频波形中可靠反推出真实发生时间。
+
+#### 16.4.5 单路合并分支忽略加入偏移
+
+多人分支通过 `adelay + amix` 使用 `join_offset_seconds`，但旧的单路有效录音分支直接转码为 MP3，没有应用 `adelay`。当其他用户录音为空、被过滤后只剩一条有效音轨时，这条音轨会被错误地移动到第 0 秒。
+
+### 16.5 为什么不是 ffmpeg `amix` 打乱顺序
+
+诊断时使用固定频率音调构造了确定性复现：
+
+1. 第一段音调位于 `0s–0.25s`。
+2. 第二段音调实际位于 `1.0s–1.25s`。
+3. 模拟旧录制方式时，PCM 中间不写入 `0.75s` 静音。
+4. 调用真实 `audio_service.merge()` 并重新解码 MP3。
+
+结果第二段音调稳定地出现在 `0.25s–0.5s`。在 `0.30s–0.45s` 窗口中检测到的 RMS 约为 `4241`，而该窗口按真实时间线应该接近静音。连续三次结果完全一致。
+
+随后仅在输入 PCM 中显式加入 `0.75s` 零值采样，不修改任何 ffmpeg 参数，相同 `merge()` 流程即可正确保留空档。
+
+因此可以得出：
+
+- `amix` 会把同一会议时间点的多路音频叠加；
+- `adelay` 会把整条用户音轨移动到加入偏移；
+- 二者都不会重新排列某条输入流内部的 PCM 样本；
+- 真正缺失的是录制阶段的样本位置和空档。
+
+### 16.6 解决方案：为 PCM 建立可恢复的采样时间线
+
+#### 16.6.1 MPC1 二进制帧协议
+
+前后端新增版本化的 `MPC1` 音频帧：
+
+| 字节范围 | 长度 | 内容 |
+|---|---:|---|
+| `0–3` | 4 字节 | ASCII `MPC1`，同时作为协议标识和版本号 |
+| `4–19` | 16 字节 | `captureSessionId`，标识一次麦克风采集生命周期 |
+| `20–27` | 8 字节 | 小端无符号整数 `startSample` |
+| `28–末尾` | 可变 | 16 kHz、单声道、Int16 little-endian PCM |
+
+`startSample` 表示该帧第一条采样在当前 `captureSessionId` 中的位置，而不是“已经成功发送了多少样本”。
+
+当前协议固定为：
+
+```text
+sample rate = 16000 Hz
+channels = 1
+sample format = signed Int16 little-endian
+```
+
+将来如果改变采样率、声道或编码格式，应发布新的协议标识，例如 `MPC2`，不能让同一个标识表达两种格式。
+
+#### 16.6.2 前端采集时持续推进样本位置
+
+`useAudioCapture.start()` 为每次启动生成一个随机的 16 字节 `captureSessionId`，并维护 `nextSample`：
+
+```typescript
+const startSample = nextSample
+nextSample += inputData.length
+onChunk({ captureSessionId, startSample, pcm })
+```
+
+即使会议页面因为静音而不调用 `sendAudio(frame)`，采集器的 `nextSample` 仍继续前进。恢复发送后，下一帧的 `startSample` 会出现跳跃，服务端由此知道中间需要保留多少静音。
+
+重连队列保存的是已经编码的完整 `MPC1` 帧。即使队列溢出并丢掉早期内容，剩余帧仍保留原 `startSample`，因此只能造成“缺失内容变为静音”，不会再把后续发言提前。
+
+#### 16.6.3 WebSocket 层拆分时间元数据和纯 PCM
+
+后端 `_meeting_websocket_loop()` 收到二进制数据后：
+
+1. 如果以 `MPC1` 开头，先校验并解包。
+2. 只把 `frame.pcm` 编码为 Base64 后发送给 ASR，协议头不能进入识别音频。
+3. 把 `pcm + capture_session_id + start_sample` 传给 `MeetingManager.write_audio_chunk()`。
+4. 为平滑部署，暂时仍接受旧客户端发送的裸 PCM；裸 PCM 没有位置，只能按连续流兼容处理。
+
+#### 16.6.4 服务端按目标样本位置写文件
+
+每个用户的录音仍以第一次加入的 `join_offset_seconds` 为音轨起点，但服务端为每个采集会话保存映射：
+
+```text
+source_origin_sample
+recording_origin_sample
+```
+
+收到帧时计算：
+
+```text
+relative_start = start_sample - source_origin_sample
+target_sample = recording_origin_sample + relative_start
+target_byte = target_sample × 2
+```
+
+然后执行：
+
+```python
+audio_file.seek(target_byte)
+audio_file.write(pcm)
+```
+
+当 `target_byte` 超过当前文件末尾时，读取该文件会得到中间的零值字节，等价于为缺失时间补入静音采样。
+
+文件打开模式调整为：
+
+- 第一次创建使用 `w+b`；
+- 已有录音重新打开使用 `r+b`；
+- 不再依赖 `ab` 强制写文件尾。
+
+录音写入和当前 WebSocket identity 检查在同一房间锁内完成，避免旧连接在新连接替换后继续写入或与结束会议并发关闭文件。
+
+#### 16.6.5 同一采集会话重连
+
+同一页面的 WebSocket 重连不会重启麦克风采集，因此 `captureSessionId` 不变，`startSample` 继续增加。服务端复用原会话映射：
+
+```text
+重连后的 target_sample
+= 原 recording_origin_sample
++ 新 startSample 与 source_origin_sample 的差值
+```
+
+断线期间未收到的区间自然变成静音，不会被压缩。
+
+#### 16.6.6 页面刷新或离会后重新加入
+
+页面刷新会产生新的 `captureSessionId`。新会话不能沿用旧会话的 source origin，因此服务端根据当前连接相对会议开始的时间建立新的 recording origin：
+
+```text
+connection_start_sample
+= (当前连接偏移 - 第一次加入偏移) × 16000
+```
+
+新会话的录音起点取：
+
+```text
+max(当前 PCM 文件末尾, connection_start_sample)
+```
+
+这样既不会覆盖旧录音，也不会把重新加入后的发言紧贴到旧内容之后。
+
+#### 16.6.7 合并器继续混音，但修复单路偏移
+
+多人会议仍采用：
+
+```text
+每路 PCM → WAV
+每路按 join_offset_seconds 执行 adelay
+所有音轨执行 amix(duration=longest)
+```
+
+由于每路 PCM 内部已经包含静音和断线空档，`amix` 可以恢复真实会议时间线。
+
+单路有效录音也必须应用：
+
+```text
+adelay = join_offset_seconds × 1000 ms
+```
+
+不能再直接从第 0 秒转码。
+
+### 16.7 修复后的行为矩阵
+
+| 场景 | 内容是否可恢复 | 时间位置是否保留 | 处理结果 |
+|---|---|---|---|
+| 正常连续发送 | 是 | 是 | 连续写入 |
+| 静音后恢复 | 静音期无语音 | 是 | 中间补静音 |
+| 短暂断线，帧仍在 8 帧队列内 | 是 | 是 | 重连后写入原位置 |
+| 长时间断线，队列丢帧 | 被丢帧内容不可恢复 | 是 | 缺失区间补静音，后续内容不前移 |
+| 同一页面自动重连 | 队列范围内可恢复 | 是 | 复用同一采集会话映射 |
+| 页面刷新或离会重进 | 刷新期间内容不可恢复 | 是 | 新会话按重新连接时间定位 |
+| 晚加入会议 | 是 | 是 | 整路通过 `join_offset` 延迟 |
+| 只剩一条有效音轨 | 是 | 是 | 单路分支也执行 `adelay` |
+| 旧版裸 PCM 客户端 | 是 | 仅能假设连续 | 兼容追加，但无法修复旧协议固有限制 |
+
+“内容不可恢复”和“时间位置不可恢复”必须区分：协议无法重新创造网络断开时没有到达服务器的语音，但可以保证断线后的内容不会移动到更早时间。
+
+### 16.8 不应采用的修复方式
+
+以下方法不能解决根因：
+
+1. **对 `participants_info` 按加入时间排序。** `amix` 是并行混音，列表顺序不会补回单路 PCM 内部丢失的空档。
+2. **把每个用户的完整 PCM 依次 `concat`。** 这会完全丢失多人同时发言和真实会议时间线。
+3. **只把重连模式从 `wb` 改成 `ab`。** 它能避免截断，但仍会压缩断线空档。
+4. **只增大前端重连队列。** 只能降低丢帧概率，无法表达静音、无限期断线和页面刷新。
+5. **在 `merge()` 中根据文件长度猜测空档。** 文件长度只能表示收到多少样本，不能表示样本实际发生时间。
+6. **根据 ASR 文本顺序重新拼音频。** ASR 回调存在网络和 provider 延迟，文本完成顺序不是可靠的媒体时间戳。
+
+如果产品需求不是“恢复真实会议时间线”，而是“把每次发言裁剪后依次排列成无空档播客”，需要另一套设计：VAD 发言分段、每段开始/结束时间、说话人标识，以及按片段时间排序后的 `concat`。这与当前 `amix` 会议录音不是同一种输出语义。
+
+### 16.9 TDD 回归测试
+
+本次修复按照以下 seam 逐层执行红灯、最小实现和绿灯：
+
+#### 前端协议和采集
+
+- `frontend/test/audio-frame-timeline.mjs`
+  - 用已知字节序列验证 `MPC1`、16 字节会话 ID、小端 `startSample` 和 PCM 负载。
+- `frontend/test/audio-capture-timeline.mjs`
+  - 验证丢弃前一帧后，后一帧的样本位置仍按真实采样数推进。
+- `frontend/test/meeting-websocket-audio-timeline.mjs`
+  - 验证 WebSocket 实际发送的是协议字节，而不是 JavaScript 对象或裸 PCM。
+- `frontend/test/meeting-websocket-reconnect.mjs`
+  - 验证 10 帧进入 8 帧队列后只保留 3–10，但这些帧仍携带原始样本位置。
+
+运行：
+
+```bash
+cd frontend
+npm run test:realtime-meeting
+npm run type-check
+npm run build
+```
+
+Windows PowerShell 如果执行策略禁止 `npm.ps1`，使用：
+
+```powershell
+cd frontend
+npm.cmd run test:realtime-meeting
+npm.cmd run type-check
+npm.cmd run build
+```
+
+#### 后端协议、写盘和 WebSocket 集成
+
+- `backend/test/test_audio_frame_protocol.py`
+  - 验证服务端与前端使用完全一致的协议布局。
+- `backend/test/test_meeting_manager_reconnect.py`
+  - 验证同一采集会话中的样本跳跃会落成静音。
+  - 验证离会两秒后以新采集会话加入，第二段位于第 32000 个样本，而不是紧接文件末尾。
+  - 保留旧 WebSocket 不能写入或删除新连接的回归。
+- `backend/test/test_realtime_meeting_repro.py`
+  - 验证 ASR 只收到纯 PCM。
+  - 验证录音管理器收到会话 ID 和样本位置。
+  - 使用真实 `MeetingManager` 验证 WebSocket 帧最终生成带静音空档的 PCM。
+- `backend/test/test_audio_merge_timeline.py`
+  - 使用真实 ffmpeg 验证单路加入偏移。
+  - 使用真实 ffmpeg 验证多路音轨中间空档不会被压缩。
+
+Linux/macOS：
+
+```bash
+cd backend
+./.venv/bin/python -m unittest discover -s test -p 'test_audio_frame_protocol.py' -v
+./.venv/bin/python -m unittest discover -s test -p 'test_audio_merge_timeline.py' -v
+./.venv/bin/python -m unittest discover -s test -p 'test_meeting_manager_reconnect.py' -v
+./.venv/bin/python -m unittest discover -s test -p 'test_realtime_meeting_repro.py' -v
+```
+
+Windows PowerShell：
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m unittest discover -s test -p 'test_audio_frame_protocol.py' -v
+.\.venv\Scripts\python.exe -m unittest discover -s test -p 'test_audio_merge_timeline.py' -v
+.\.venv\Scripts\python.exe -m unittest discover -s test -p 'test_meeting_manager_reconnect.py' -v
+.\.venv\Scripts\python.exe -m unittest discover -s test -p 'test_realtime_meeting_repro.py' -v
+```
+
+### 16.10 生产部署顺序
+
+这是一个前后端共同升级的二进制协议，部署顺序必须是：
+
+1. 先发布 backend。
+2. 确认 backend 可以正常接收旧裸 PCM 和新 `MPC1` 帧。
+3. 再发布 frontend。
+4. 退出旧会议并创建全新会议验证，不要复用旧页面中的 WebSocket 和采集会话。
+
+兼容关系：
+
+| 前端 | 后端 | 结果 |
+|---|---|---|
+| 旧版裸 PCM | 新版后端 | 可用，但没有精确空档修复 |
+| 新版 `MPC1` | 新版后端 | 完整时间线修复生效 |
+| 新版 `MPC1` | 旧版后端 | 不兼容；旧后端会把协议头当成音频内容 |
+
+因此不能先发布前端。如果已经错误地先发布前端，应立即回滚前端，或尽快发布支持 `MPC1` 的后端。
+
+### 16.11 生产验收方法
+
+建议至少使用两个浏览器，并记录每一步的墙上时间：
+
+1. A、B 进入会议，A 持续在线以保持总会议长度。
+2. B 在第 5 秒说“第一段”。
+3. B 静音 5 秒，然后取消静音说“第二段”。
+4. B 人为断网超过 2 秒，使前端队列发生丢帧，再恢复并说“第三段”。
+5. B 刷新页面或离会后重新加入，再说“第四段”。
+6. 结束会议，下载或播放合并 MP3。
+
+验收标准：
+
+- [ ] “第二段”与“第一段”之间保留约 5 秒空档。
+- [ ] 断线期间无法上传的语音可以缺失，但“第三段”不能提前到断线前。
+- [ ] 重新加入后的“第四段”出现在重新加入时间附近。
+- [ ] 多人同时发言仍表现为重叠混音，而不是被强制串行拼接。
+- [ ] 只有一条有效录音时，加入会议前的偏移仍被保留。
+- [ ] ASR 不会识别出协议头造成的爆音或乱码。
+- [ ] backend 日志没有“非法时间化 PCM 帧”警告。
+
+还可以用 PCM 文件大小做初步检查：
+
+```text
+PCM 时长（秒）= 文件字节数 / (16000 × 2)
+```
+
+但文件时长只能作为辅助证据。晚加入用户的 PCM 以其第一次加入为相对起点，最终在 `merge()` 中通过 `join_offset_seconds` 对齐；不能直接要求每个用户的 PCM 文件时长都等于整场会议时长。
+
+### 16.12 已知边界和后续加固
+
+- **丢失的语音内容不能恢复。** 新协议把缺失区间保留为静音，但无法重建从未到达服务端的声音。
+- **尾部静音不会主动扩展文件。** 如果用户静音后再也没有恢复发送，且其他参与者也没有更长音轨，最终 MP3 可以在最后一段有效采样处结束；这不影响已有发言顺序。
+- **浏览器或操作系统挂起整个 AudioContext 时，采样计数可能停止。** 系统休眠、浏览器冻结后台标签页等极端场景若要求严格墙上时间，需要额外发送单调时钟信息并设计服务端时钟映射。
+- **旧裸 PCM 客户端仍没有位置元数据。** 兼容路径只能维持旧行为，不能提供本章的时间线保证。
+- **`startSample` 来自客户端，属于不可信输入。** 生产环境后续应根据会议已持续时间和允许的队列裕量限制最大目标位置，防止异常客户端制造超大稀疏文件。
+- **这不是逐字音文同步方案。** `MPC1` 修复的是离线会议录音时间线；实时 ASR 文本与 WebRTC 播放之间若要求逐字对齐，仍需统一媒体时间戳和客户端播放缓冲。
 
 ---
 
