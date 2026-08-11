@@ -14,13 +14,15 @@ import { useAudioCapture } from '@/composables/useAudioCapture'
 import { useMeetingWebSocket } from '@/composables/useMeetingWebSocket'
 import { useWebRTC } from '@/composables/useWebRTC'
 import {
+  calculateMeetingElapsedSeconds,
   createMeetingLifecycleGuard,
   getTerminalMeetingCloseAction,
   loadMeetingRtcConfiguration,
+  mergeTranscriptHistory,
   reconcileParticipantSnapshot,
 } from '@/utils/meetingRealtime'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
-import type { Participant } from '@/api/types'
+import type { MeetingStateMessage, Participant, TranscriptMessage } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -44,10 +46,12 @@ const speakingSpeakers = reactive<Set<number>>(new Set())
 
 // ---- 转写记录 ----
 interface TranscriptEntry {
+  sequence?: number
   speaker_id: number
   speaker_name: string
   text: string
   time: string
+  elapsed_seconds?: number
   is_final: boolean
 }
 
@@ -73,6 +77,8 @@ const { isReady: webrtcReady, initialize: initWebRTC, connectToPeer, handleSigna
 
 // ---- 计时器 ----
 let timerInterval: ReturnType<typeof setInterval> | null = null
+let meetingClockBaseSeconds = 0
+let meetingClockSynchronizedAtMs = Date.now()
 let pollParticipantsTimer: ReturnType<typeof setInterval> | null = null
 const PARTICIPANT_POLL_INTERVAL_MS = 30_000
 const lifecycleGuard = createMeetingLifecycleGuard()
@@ -185,6 +191,9 @@ function connectWebSocket() {
 
 function handleWsMessage(msg: any) {
   switch (msg.type) {
+    case 'meeting_state':
+      handleMeetingState(msg)
+      break
     case 'transcript':
       handleTranscript(msg)
       break
@@ -212,6 +221,45 @@ function handleWsMessage(msg: any) {
   }
 }
 
+function syncMeetingClock(elapsed: number) {
+  meetingClockBaseSeconds = Number.isFinite(elapsed) ? Math.max(0, Math.floor(elapsed)) : 0
+  meetingClockSynchronizedAtMs = Date.now()
+  refreshMeetingClock()
+}
+
+function refreshMeetingClock() {
+  elapsedSeconds.value = calculateMeetingElapsedSeconds(
+    meetingClockBaseSeconds,
+    meetingClockSynchronizedAtMs,
+  )
+}
+
+function toTranscriptEntry(msg: TranscriptMessage): TranscriptEntry {
+  const transcriptElapsed = Number.isFinite(msg.elapsed_seconds)
+    ? Math.max(0, Math.floor(msg.elapsed_seconds as number))
+    : elapsedSeconds.value
+  return {
+    sequence: msg.sequence,
+    speaker_id: msg.speaker_id,
+    speaker_name: msg.speaker_name,
+    text: msg.text,
+    time: formatElapsedTime(transcriptElapsed),
+    elapsed_seconds: transcriptElapsed,
+    is_final: msg.is_final,
+  }
+}
+
+function handleMeetingState(msg: MeetingStateMessage) {
+  syncMeetingClock(msg.elapsed_seconds)
+  const history = (msg.transcripts || [])
+    .filter((entry) => entry.is_final)
+    .map(toTranscriptEntry)
+  const merged = mergeTranscriptHistory(finalTranscripts, history)
+  finalTranscripts.splice(0, finalTranscripts.length, ...merged)
+  interimTranscripts.clear()
+  scrollTranscriptToBottom()
+}
+
 function handleWsClose(code: number) {
   const terminalAction = getTerminalMeetingCloseAction(code)
   if (terminalAction) {
@@ -228,17 +276,12 @@ function handleWsClose(code: number) {
 
 // ---- 转写 ----
 function handleTranscript(msg: any) {
-  const { speaker_id, speaker_name, text, is_final } = msg
-  const entry: TranscriptEntry = {
-    speaker_id,
-    speaker_name,
-    text,
-    time: formatTime(new Date()),
-    is_final,
-  }
+  const { speaker_id, is_final } = msg
+  const entry = toTranscriptEntry(msg)
 
   if (is_final) {
-    finalTranscripts.push(entry)
+    const merged = mergeTranscriptHistory(finalTranscripts, [entry])
+    finalTranscripts.splice(0, finalTranscripts.length, ...merged)
     interimTranscripts.delete(speaker_id)
   } else {
     interimTranscripts.set(speaker_id, entry)
@@ -370,8 +413,9 @@ function cleanup() {
 
 // ---- 计时器 ----
 function startTimer() {
+  refreshMeetingClock()
   timerInterval = setInterval(() => {
-    elapsedSeconds.value++
+    refreshMeetingClock()
   }, 1000)
 }
 
@@ -390,8 +434,12 @@ function restoreVideo(userId: number) {
 }
 
 // ---- 工具函数 ----
-function formatTime(date: Date): string {
-  return date.toLocaleTimeString('zh-CN', { hour12: false })
+function formatElapsedTime(totalSeconds: number): string {
+  const total = Math.max(0, Math.floor(totalSeconds))
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const seconds = total % 60
+  return `${hours > 0 ? `${hours}:` : ''}${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
 // ---- 侧边栏折叠 ----

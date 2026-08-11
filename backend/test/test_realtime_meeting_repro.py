@@ -94,6 +94,17 @@ class _FakeManager:
     def get_room(self, _meeting_id):
         return SimpleNamespace(started_at=time.time())
 
+    def create_room(self, meeting_id):
+        return self.get_room(meeting_id)
+
+    def get_state_snapshot(self, _meeting_id):
+        return {
+            "type": "meeting_state",
+            "started_at": time.time(),
+            "elapsed_seconds": 0,
+            "transcripts": [],
+        }
+
     def add_participant(self, **kwargs):
         self.conversation = kwargs["conversation"]
         self.events.append("participant_added")
@@ -119,7 +130,7 @@ class _FakeManager:
         return object(), False
 
 
-def _load_loop(conversation_factory, manager):
+def _load_loop(conversation_factory, manager, *, user_id=1, username="A"):
     source = MEETING_MODULE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(MEETING_MODULE))
     function = next(
@@ -130,7 +141,7 @@ def _load_loop(conversation_factory, manager):
     isolated_module = ast.Module(body=[function], type_ignores=[])
     ast.fix_missing_locations(isolated_module)
 
-    user = SimpleNamespace(id=1, username="A", avatar=None)
+    user = SimpleNamespace(id=user_id, username=username, avatar=None)
     meeting = SimpleNamespace(status=1)
     namespace = {
         "asyncio": asyncio,
@@ -161,6 +172,89 @@ def _load_loop(conversation_factory, manager):
 
 
 class RealtimeMeetingReproTests(unittest.IsolatedAsyncioTestCase):
+    async def test_join_and_rejoin_receive_shared_clock_and_completed_transcripts(self):
+        class RecordingConversation:
+            def __init__(self, **_kwargs):
+                pass
+
+            def connect(self):
+                pass
+
+            def update_session(self, **_kwargs):
+                pass
+
+            def append_audio(self, _audio):
+                pass
+
+            def end_session(self):
+                pass
+
+            def close(self):
+                pass
+
+        manager = MEETING_SERVICE_RUNTIME.MeetingManager()
+        manager._rooms.clear()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_audio_dir = MEETING_SERVICE_RUNTIME.AUDIO_DIR
+            MEETING_SERVICE_RUNTIME.AUDIO_DIR = temp_dir
+            try:
+                first_socket = _FakeWebSocket([])
+                manager.add_participant(
+                    "meeting-shared-state",
+                    first_socket,
+                    1,
+                    "A",
+                    RecordingConversation(),
+                    asyncio.get_running_loop(),
+                )
+                room = manager.get_room("meeting-shared-state")
+                room.started_at = time.time() - 90
+                shared_started_at = room.started_at
+                manager.broadcast_transcript(
+                    "meeting-shared-state",
+                    1,
+                    "A",
+                    "已经讨论过的内容",
+                    is_final=True,
+                )
+
+                loop = _load_loop(
+                    RecordingConversation,
+                    manager,
+                    user_id=2,
+                    username="B",
+                )
+                join_socket = _FakeWebSocket(
+                    [{"type": "websocket.disconnect"}], receive_delay=0.02
+                )
+                await loop(join_socket, "meeting-shared-state", {"user_id": 2})
+
+                rejoin_socket = _FakeWebSocket(
+                    [{"type": "websocket.disconnect"}], receive_delay=0.02
+                )
+                await loop(rejoin_socket, "meeting-shared-state", {"user_id": 2})
+            finally:
+                manager.end_meeting("meeting-shared-state")
+                manager._rooms.clear()
+                MEETING_SERVICE_RUNTIME.AUDIO_DIR = original_audio_dir
+
+        for websocket in (join_socket, rejoin_socket):
+            state = next(
+                message
+                for message in websocket.sent
+                if message["type"] == "meeting_state"
+            )
+            self.assertEqual(shared_started_at, state["started_at"])
+            self.assertIn(state["elapsed_seconds"], range(89, 92))
+            self.assertEqual(1, len(state["transcripts"]))
+            transcript = state["transcripts"][0]
+            self.assertEqual(1, transcript["sequence"])
+            self.assertEqual(1, transcript["speaker_id"])
+            self.assertEqual("A", transcript["speaker_name"])
+            self.assertEqual("已经讨论过的内容", transcript["text"])
+            self.assertTrue(transcript["is_final"])
+            self.assertIn(transcript["elapsed_seconds"], range(89, 92))
+
     async def test_websocket_frames_produce_a_positioned_pcm_recording(self):
         class RecordingConversation:
             def __init__(self, **_kwargs):

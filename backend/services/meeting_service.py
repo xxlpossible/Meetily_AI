@@ -56,6 +56,9 @@ class MeetingRoom:
     recordings: dict[int, dict] = field(default_factory=dict)
     # 实时转录文本行（会议结束后持久化到 DB，内存临时存储）
     transcript_lines: list[str] = field(default_factory=list)
+    # 已完成的结构化实时转录，用于新加入者与重连客户端恢复会议现场。
+    transcript_history: list[dict] = field(default_factory=list)
+    next_transcript_sequence: int = 1
     # 每次参与者映射变化都会递增。延迟结束任务必须携带创建时的
     # generation，防止旧任务结束一次重连后已经变化的房间。
     generation: int = 0
@@ -111,6 +114,19 @@ class MeetingManager:
         """获取房间引用（不移除）。"""
         with self._rooms_lock:
             return self._rooms.get(meeting_id)
+
+    def get_state_snapshot(self, meeting_id: str) -> dict | None:
+        """返回同一锁时刻下的会议时钟与已完成转录快照。"""
+        with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if room is None or room.ending:
+                return None
+            return {
+                "type": "meeting_state",
+                "started_at": room.started_at,
+                "elapsed_seconds": max(0, int(time.time() - room.started_at)),
+                "transcripts": [dict(item) for item in room.transcript_history],
+            }
 
     def add_participant(
         self,
@@ -540,6 +556,14 @@ class MeetingManager:
                 room, speaker_id, source_websocket
             ):
                 return False
+            if room is not None:
+                message["elapsed_seconds"] = max(
+                    0, int(time.time() - room.started_at)
+                )
+                if is_final:
+                    message["sequence"] = room.next_transcript_sequence
+                    room.next_transcript_sequence += 1
+                    room.transcript_history.append(dict(message))
             participants = list(room.participants.values()) if room else []
         for conn in participants:
             self._send_to_participant(conn, message)

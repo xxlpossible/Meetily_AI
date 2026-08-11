@@ -542,9 +542,10 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
     dashscope_config = settings.get_dashscope_config()
     workspace_id = dashscope_config.get("workspace_id", "")
     ws_url = f'wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime' if workspace_id else None
-    # 获取会议房间创建时间，用于回调计算相对时间戳
-    room = meeting_manager.get_room(meeting_id)
-    room_started_at = room.started_at if room else time.time()
+    # 所有连接必须先取得同一个房间起点；首位参会者在此原子创建房间，
+    # 后加入与重连连接复用该 started_at。
+    room = meeting_manager.create_room(meeting_id)
+    room_started_at = room.started_at
     callback = MeetingCallback(
         manager=meeting_manager,
         meeting_id=meeting_id,
@@ -608,6 +609,12 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
             loop=loop,
             avatar=user.avatar,
         )
+
+        # 用一次快照同时初始化共享会议时钟和已完成转录。该连接已经注册，
+        # 因此快照边界之后的新转录仍会通过实时广播送达客户端。
+        state_snapshot = meeting_manager.get_state_snapshot(meeting_id)
+        if state_snapshot is not None:
+            await websocket.send_json(state_snapshot)
 
         # 向新加入者发送当前房间已有参与者列表
         # （解决竞态：后加入者可能错过之前的 participant_joined 广播）

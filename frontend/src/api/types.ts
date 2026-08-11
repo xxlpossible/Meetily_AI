@@ -289,6 +289,7 @@ export interface ChatWSMessage {
 
 /** 会议 WS 消息类型 */
 export type MeetingWSMessageType =
+  | 'meeting_state'
   | 'transcript'
   | 'signal'
   | 'participants_list'
@@ -300,10 +301,19 @@ export type MeetingWSMessageType =
 
 export interface TranscriptMessage {
   type: 'transcript'
+  sequence?: number
   speaker_id: number
   speaker_name: string
   text: string
+  elapsed_seconds?: number
   is_final: boolean
+}
+
+export interface MeetingStateMessage {
+  type: 'meeting_state'
+  started_at: number
+  elapsed_seconds: number
+  transcripts: TranscriptMessage[]
 }
 
 export interface SignalMessage {

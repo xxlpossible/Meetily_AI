@@ -15,9 +15,54 @@ interface IdentifiedParticipant {
   id: number
 }
 
+interface SequencedTranscript {
+  sequence?: number
+}
+
 export interface TerminalMeetingCloseAction {
   message: string
   route: '/login' | '/dashboard'
+}
+
+/** Advance a server-synchronized meeting clock without depending on client/server wall-clock alignment. */
+export function calculateMeetingElapsedSeconds(
+  snapshotElapsedSeconds: number,
+  synchronizedAtMs: number,
+  nowMs = Date.now(),
+): number {
+  const base = Number.isFinite(snapshotElapsedSeconds)
+    ? Math.max(0, Math.floor(snapshotElapsedSeconds))
+    : 0
+  const delta = Number.isFinite(synchronizedAtMs)
+    ? Math.max(0, Math.floor((nowMs - synchronizedAtMs) / 1000))
+    : 0
+  return base + delta
+}
+
+/** Merge snapshot and live final transcripts by their room-wide sequence number. */
+export function mergeTranscriptHistory<T extends SequencedTranscript>(
+  current: readonly T[],
+  snapshot: readonly T[],
+): T[] {
+  const sequenced = new Map<number, T>()
+  const unsequenced: T[] = []
+
+  // Snapshot is authoritative for old entries; current wins on an equal
+  // sequence so a live event racing with hydration is never rolled back.
+  for (const entry of [...snapshot, ...current]) {
+    if (Number.isInteger(entry.sequence)) {
+      sequenced.set(entry.sequence as number, entry)
+    } else {
+      unsequenced.push(entry)
+    }
+  }
+
+  return [
+    ...[...sequenced.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, entry]) => entry),
+    ...unsequenced,
+  ]
 }
 
 function wait(delayMs: number): Promise<void> {
