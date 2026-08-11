@@ -22,6 +22,7 @@
 - [14. MeetingRoom 三人会议缺少音频、转录延迟与音文不同步](#14-meetingroom-三人会议缺少音频转录延迟与音文不同步)
 - [15. MeetingRoom TURN 生产部署与跨网络无声排障](#15-meetingroom-turn-生产部署与跨网络无声排障)
 - [16. MeetingRoom 结束会议后合并音频发言顺序错乱](#16-meetingroom-结束会议后合并音频发言顺序错乱)
+- [17. MeetingRoom 会议时间不共享、加入或重进后实时转录为空](#17-meetingroom-会议时间不共享加入或重进后实时转录为空)
 
 ---
 
@@ -1955,6 +1956,694 @@ PCM 时长（秒）= 文件字节数 / (16000 × 2)
 - **旧裸 PCM 客户端仍没有位置元数据。** 兼容路径只能维持旧行为，不能提供本章的时间线保证。
 - **`startSample` 来自客户端，属于不可信输入。** 生产环境后续应根据会议已持续时间和允许的队列裕量限制最大目标位置，防止异常客户端制造超大稀疏文件。
 - **这不是逐字音文同步方案。** `MPC1` 修复的是离线会议录音时间线；实时 ASR 文本与 WebRTC 播放之间若要求逐字对齐，仍需统一媒体时间戳和客户端播放缓冲。
+
+## 17. MeetingRoom 会议时间不共享、加入或重进后实时转录为空
+
+### 17.1 故障现象
+
+同一场正在进行的会议中可以稳定复现两类问题。
+
+#### 17.1.1 后加入者的会议计时从零开始
+
+1. 创建者 A 创建会议并最先进入 `MeetingRoom`。
+2. A 已经参会 1 分 30 秒，页面右上角显示 `01:30`。
+3. 参会者 B 此时进入同一会议。
+4. B 的页面右上角却从 `00:00` 开始计时，而不是显示约 `01:30`。
+
+结果是同一场会议中的每个客户端都有自己的“入会时长”，没有共享的“会议已进行时长”。主持人说“会议第 10 分钟”时，不同用户看到的时间可能完全不同。
+
+#### 17.1.2 后加入或重新进入时历史转录为空
+
+1. A、B 已经在会议中产生多条实时转录。
+2. C 中途进入会议，只能看到 C 进入之后新广播的内容；此前内容为空。
+3. B 离开会议页面后重新加入，组件重新创建，之前已显示的最终转录全部丢失。
+4. WebSocket 短暂断线后即使能够自动重连，断线期间已经完成的转录也可能缺行。
+
+这里必须区分两种转录：
+
+- **中间转录**：ASR 正在识别的一句话，会持续改写，`is_final=false`，只适合实时展示。
+- **最终转录**：ASR 已确认的一句话，`is_final=true`，必须进入会议历史，供加入、重连和会后处理恢复。
+
+本次修复恢复的是已完成的最终转录。旧的中间转录没有稳定语义，不能在新客户端上当作历史重放。
+
+### 17.2 相关代码链路
+
+- 会议页面：`frontend/src/views/MeetingRoomView.vue`
+- 会议 WebSocket：`frontend/src/composables/useMeetingWebSocket.ts`
+- 前端转录时间线：`frontend/src/utils/transcriptTimeline.ts`
+- 前端消息类型：`frontend/src/api/types.ts`
+- 前端历史接口：`frontend/src/api/modules/meeting.ts`
+- WebSocket 和历史 API：`backend/app/api/v1/meeting.py`
+- 活跃会议管理：`backend/services/meeting_service.py`
+- ASR 回调：`backend/services/meeting_callback.py`
+- 转录历史抽象：`backend/core/transcript_history.py`
+- 转录数据模型：`backend/core/database/models/meeting_transcript.py`
+- 数据库初始化 SQL：`backend/sql/graduation_db.sql`
+- MySQL/Redis 适配器装配：`backend/main.py`
+
+修复后的主链路如下：
+
+```mermaid
+flowchart LR
+    A[ASR 最终结果] --> B[MeetingManager]
+    B --> C[先写 MySQL 完整历史]
+    C --> D[写入 Redis 热缓存]
+    D --> E[携带 cursor 广播 transcript]
+    E --> F[在线客户端按 cursor 合并]
+
+    G[新加入或重连] --> H[建立会议 WebSocket]
+    H --> I[读取同一房间 started_at]
+    H --> J[按 last_cursor 读取历史]
+    I --> K[发送 meeting_state]
+    J --> K
+    K --> L[校准共享计时]
+    K --> M[幂等恢复最终转录]
+```
+
+### 17.3 完整根因链
+
+#### 17.3.1 前端计时器表达的是“页面存活时间”
+
+修复前 `MeetingRoomView` 初始化：
+
+```typescript
+const elapsedSeconds = ref(0)
+```
+
+组件挂载后每秒执行：
+
+```typescript
+elapsedSeconds.value++
+```
+
+这段逻辑没有读取任何服务端会议时间。每次进入页面、刷新页面或离开后重进，Vue 组件都会重新创建，`elapsedSeconds` 必然从零开始。
+
+因此旧计时器实际表示：
+
+```text
+当前浏览器本次打开 MeetingRoom 的时长
+```
+
+而产品需要的是：
+
+```text
+当前会议房间从第一位参会者建立实时房间后已经持续的时长
+```
+
+#### 17.3.2 服务端已有房间起点，但从未下发给新客户端
+
+`MeetingRoom` 原本已经维护：
+
+```python
+started_at: float
+```
+
+录音加入偏移和 ASR 时间戳也会使用这个值。然而新 WebSocket 注册后只收到：
+
+```json
+{
+  "type": "participants_list",
+  "participants": []
+}
+```
+
+服务端没有把 `started_at` 或已持续秒数发给前端。也就是说，共享时钟存在于服务端内存，但协议中缺少“初始化会议状态”的消息。
+
+#### 17.3.3 实时转录只有增量广播，没有状态快照
+
+旧链路只在 ASR 产生事件时广播：
+
+```text
+ASR callback → broadcast_transcript() → 当前在线 WebSocket
+```
+
+WebSocket 广播不是消息队列。C 在第 90 秒加入时，不可能收到第 10–80 秒已经发送完的消息；B 离开页面后，旧组件内存中的 `finalTranscripts` 也会随组件销毁。
+
+因此即使广播本身完全正常，以下场景仍必然丢历史：
+
+- 晚加入；
+- 页面刷新；
+- 离会后重新进入；
+- WebSocket 断线期间产生了最终转录。
+
+#### 17.3.4 会后字符串不能直接充当实时恢复协议
+
+旧实现曾在房间内保存类似下面的字符串：
+
+```text
+[00:12 ~ 00:15] [A]: 第一条内容
+```
+
+这类字符串主要供会后拼接使用，缺少稳定的结构化标识：
+
+- 没有唯一 ID 或游标；
+- 无法判断快照与实时广播是否是同一条；
+- 无法安全分页；
+- 无法按游标补发断线区间；
+- 服务进程或房间销毁后内存数据会消失。
+
+直接把整组字符串重新推给前端，只能暂时解决最小场景，不能形成可靠的重连协议。
+
+#### 17.3.5 快照与实时广播之间存在边界竞态
+
+新连接加入房间和读取历史无法假设“此时绝对没有新转录”。可能出现：
+
+```text
+读取快照 S
+        ├─ 新最终转录 T 完成并广播
+发送快照 S
+```
+
+也可能出现：
+
+```text
+最终转录 T 写入历史并安排广播
+读取包含 T 的快照 S
+广播 T 与快照 S 先后到达客户端
+```
+
+如果消息没有稳定 ID，前端采用“快照覆盖当前数组”会丢掉竞态消息，采用“全部 append”又会把同一条显示两次。
+
+#### 17.3.6 把无限历史全部塞进一次 WebSocket 消息也不可持续
+
+会议持续时间较长时，完整转录可能达到数千或数万条。每次重连都发送全部历史会造成：
+
+- WebSocket 初始化消息越来越大；
+- MySQL/Redis 查询和 JSON 序列化延迟增长；
+- 浏览器一次创建大量 DOM，MeetingRoom 卡顿；
+- 用户只想查看最近内容，却必须等待全部历史。
+
+所以最终方案必须同时解决共享时钟、可靠恢复、分页和前端渲染规模问题。
+
+### 17.4 解决方案一：定义统一的 `meeting_state` 初始化消息
+
+服务端在创建 ASR callback 之前先执行：
+
+```python
+room = meeting_manager.create_room(meeting_id)
+room_started_at = room.started_at
+```
+
+`create_room()` 具有“存在就复用”的语义，因此同一进程内同一个 `meeting_id` 的所有连接取得同一个 `started_at`。新连接注册到房间后，服务端立即发送：
+
+```json
+{
+  "type": "meeting_state",
+  "started_at": 1786400000.125,
+  "elapsed_seconds": 90,
+  "transcripts": [],
+  "oldest_cursor": null,
+  "latest_cursor": null,
+  "has_more": false,
+  "history_mode": "recent"
+}
+```
+
+字段语义：
+
+| 字段 | 含义 |
+|---|---|
+| `started_at` | 服务端会议房间的 Unix 秒级起点 |
+| `elapsed_seconds` | 生成快照时会议已持续的整秒数 |
+| `transcripts` | 本次恢复页中的最终转录 |
+| `oldest_cursor` | 当前页最旧记录的游标 |
+| `latest_cursor` | 当前页最新记录的游标 |
+| `has_more` | 当前方向是否还有记录需要继续获取 |
+| `history_mode` | `recent` 表示最近历史快照，`delta` 表示某游标之后的增量 |
+
+发送顺序采用：
+
+```text
+验证用户和会议
+→ 创建/复用房间
+→ 注册当前 WebSocket
+→ 查询 meeting_state
+→ 发送 meeting_state
+→ 发送 participants_list
+→ 启动 ASR 并进入接收循环
+```
+
+先注册连接再读取快照，保证快照边界之后的转录仍会进入该连接的实时广播；游标合并负责处理边界上的重复或乱序。
+
+### 17.5 解决方案二：客户端用服务端经过秒数校准会议时钟
+
+前端收到 `meeting_state` 时记录两个值：
+
+```text
+meetingClockBaseSeconds = message.elapsed_seconds
+meetingClockSynchronizedAtMs = Date.now()
+```
+
+之后显示时间按下面的公式计算：
+
+```text
+显示秒数
+= 服务端快照中的 elapsed_seconds
++ floor((当前 Date.now - 收到快照时的 Date.now) / 1000)
+```
+
+例如 B 在会议第 90 秒收到快照：
+
+```text
+快照刚到达：90 + 0 = 90 秒
+本地再过 2.45 秒：90 + floor(2.45) = 92 秒
+```
+
+不能只用：
+
+```text
+Date.now() / 1000 - started_at
+```
+
+因为浏览器和服务端的墙上时钟可能不一致。服务端直接给出 `elapsed_seconds`，客户端只累计收到快照后的本地时间，可以避免客户端时钟快慢造成大幅跳变。
+
+每次 WebSocket 重连都会重新收到 `meeting_state`，计时器也会重新校准。这样长时间运行后的浏览器定时器漂移不会无限累积。
+
+### 17.6 解决方案三：最终转录先持久化，再携带游标广播
+
+#### 17.6.1 ASR 回调提供会议相对时间
+
+VAD 检测到说话开始时记录：
+
+```text
+started_elapsed_seconds = speech_started_time - room.started_at
+```
+
+最终识别完成时记录：
+
+```text
+elapsed_seconds = completed_time - room.started_at
+```
+
+`MeetingCallback` 把开始和结束秒数传给 `MeetingManager.broadcast_transcript()`。
+
+#### 17.6.2 最终结果与中间结果采用不同策略
+
+中间结果：
+
+```text
+is_final=false → 只广播，不写历史
+```
+
+最终结果：
+
+```text
+is_final=true
+→ 先追加到 TranscriptHistory
+→ 获得稳定 cursor
+→ 再向所有在线参与者广播
+```
+
+最终广播消息示例：
+
+```json
+{
+  "type": "transcript",
+  "cursor": "1258-0",
+  "speaker_id": 12,
+  "speaker_name": "A",
+  "text": "已经讨论过的内容",
+  "elapsed_seconds": 90,
+  "is_final": true
+}
+```
+
+先持久化再广播非常重要。如果先广播后落库，进程可能在两步之间退出，在线用户看过这条内容，但重新加入后数据库中找不到它。
+
+#### 17.6.3 MySQL 是完整历史的事实来源
+
+新增表 `meeting_transcript_segment`：
+
+| 字段 | 用途 |
+|---|---|
+| `id` | 自增主键，同时作为全局有序游标的数值部分 |
+| `meeting_id` | 隔离不同会议的历史 |
+| `speaker_id` / `speaker_name` | 说话人信息 |
+| `transcript_text` | 最终转录文本 |
+| `started_elapsed_seconds` | 该句话相对会议开始的起点 |
+| `elapsed_seconds` | 该句话完成时相对会议开始的时间 |
+| `create_time` | 数据库写入时间 |
+
+索引为：
+
+```sql
+INDEX ix_meeting_transcript_segment_meeting_id_id (meeting_id, id)
+```
+
+该索引支持某会议按 ID 向前或向后翻页。游标使用 Redis Stream 兼容格式：
+
+```text
+<数据库自增 ID>-0
+```
+
+例如 `1258-0`。服务端会校验游标对应记录是否属于当前会议，不能拿会议 B 的游标读取会议 A。
+
+#### 17.6.4 Redis 只保存近期热窗口
+
+应用启动时装配：
+
+```text
+TranscriptHistory
+└─ CachedTranscriptBackend
+   ├─ DatabaseTranscriptBackend  ← 完整、持久
+   └─ RedisTranscriptCache       ← 有界、加速近期和重连查询
+```
+
+当前 Redis 热缓存参数：
+
+```text
+每个会议最多约 5000 条
+TTL 86400 秒（24 小时）
+```
+
+Redis key：
+
+```text
+meeting:{<meeting_id>}:transcripts
+```
+
+Compose 使用独立的 `meeting-redis`，配置为 `noeviction`、AOF `everysec`，并挂载 `meeting_redis_data`。它与 Celery broker 和通用缓存隔离，避免其他缓存压力驱逐活跃会议热历史。
+
+Redis 不是完整历史的唯一来源：
+
+- Redis miss、连接异常或游标已被裁剪时回退 MySQL；
+- Redis 写入失败时最终记录已经在 MySQL 中；
+- Redis 重启后只出现部分新记录时，不能把这部分误判成完整最近页，仍回退 MySQL。
+
+### 17.7 解决方案四：使用游标恢复加入、重连和分页历史
+
+#### 17.7.1 第一次加入或页面重新创建
+
+前端没有 `last_cursor` 时建立：
+
+```text
+/ws/realtime?meeting_id=...&token=...
+```
+
+服务端返回 `history_mode=recent` 和最近 200 条最终转录。页面立即显示近期上下文；如果 `has_more=true`，用户向上滚动时再加载更早内容。
+
+#### 17.7.2 同一页面 WebSocket 自动重连
+
+前端保存最后一段连续历史的 `resumeTranscriptCursor`，重连 URL 增加：
+
+```text
+&last_cursor=1258-0
+```
+
+服务端调用：
+
+```text
+history.after(meeting_id, last_cursor)
+```
+
+并返回 `history_mode=delta`。这样只补发断线期间缺失的记录，不必重复传输完整历史。
+
+WebSocket 初始 delta 最多返回 500 条；如果 `has_more=true`，前端继续通过 HTTP 分页接口按 200 条拉取，直到追到最新位置。
+
+#### 17.7.3 游标失效时回退
+
+以下情况会让 `last_cursor` 无法直接用于热缓存：
+
+- Redis Stream 已裁剪该游标；
+- 前端保存了旧版本或错误格式的游标；
+- 游标属于另一场会议；
+- 缓存刚重启，热窗口不完整。
+
+服务端优先回退 MySQL。若游标本身无效，则记录警告并返回最近历史：
+
+```text
+history_mode=recent
+```
+
+前端把它作为新的权威恢复页，而不是让重连永久失败。
+
+#### 17.7.4 历史 HTTP 接口
+
+接口：
+
+```http
+GET /api/v1/meeting/{meeting_id}/transcripts
+```
+
+参数：
+
+| 参数 | 含义 |
+|---|---|
+| `before_cursor` | 读取该游标之前的更早记录 |
+| `after_cursor` | 读取该游标之后的更新记录 |
+| `limit` | 1–200，默认 200 |
+
+`before_cursor` 和 `after_cursor` 互斥。接口先校验当前用户属于该会议，再读取历史，避免通过猜测 `meeting_id` 越权查看转录。
+
+### 17.8 解决方案五：前端按游标幂等合并，关闭快照竞态
+
+`mergeTranscriptPage()` 把服务端 `cursor` 当作最终转录的身份：
+
+1. `recent` 快照按“较早页”合入当前实时数组。
+2. `delta` 和实时广播按“较新页”合入。
+3. 同一 `cursor` 只保留一条。
+4. 以游标数值部分排序，而不是按字符串排序。
+
+不能直接按字符串排序：
+
+```text
+"10-0" < "2-0"   // 字符串比较可能得到错误顺序
+```
+
+正确顺序必须是：
+
+```text
+1-0, 2-0, 10-0
+```
+
+游标合并同时覆盖两种竞态：
+
+- 实时消息先到、快照后到：快照不会删除已显示的实时记录。
+- 快照含有某记录、随后又收到同一记录广播：相同游标会被去重。
+
+前端在处理 `meeting_state` 时清除旧的 `interimTranscripts`。断线前未完成的中间结果可能已经失效，不能继续悬挂在页面上；后续最终结果或新的中间结果会重新建立正确状态。
+
+恢复多页 delta 期间，前端不会提前把续传游标跳到后来到达的实时消息。只有缺口补齐后才更新连续游标，否则下一次重连可能越过尚未恢复的历史。
+
+### 17.9 长会议的分页和虚拟渲染
+
+最近 200 条只负责快速打开页面。用户滚动到转录区域顶部时，前端使用 `before_cursor` 加载更早的 200 条，并补到数组前面。
+
+补入旧内容后需要保持用户视口不跳动：
+
+```text
+新 scrollTop
+= 旧 scrollTop
++ (新 scrollHeight - 旧 scrollHeight)
+```
+
+仅有分页还不够。用户最终可能向上加载数千条记录，如果全部生成 DOM，页面仍会变慢。因此转录区域使用虚拟窗口：
+
+- 默认估算行高 `104px`；
+- 上下各保留 `6` 行 overscan；
+- 只渲染可视区附近的记录；
+- 使用 `ResizeObserver` 记录换行文本的实际高度；
+- 用顶部和底部 padding 保持完整滚动条尺寸。
+
+虚拟渲染只改变 DOM 数量，不改变 `finalTranscripts` 中的完整已加载顺序。
+
+### 17.10 为什么没有采用这些简单修复
+
+1. **把 `meeting.create_time` 直接当作计时起点。** 创建会议和第一位用户真正进入实时房间之间可能相隔很久，会把等待时间算入会议。
+2. **让 B 从 HTTP join 响应读取一个本地起点。** HTTP join 与 WebSocket 建立之间仍有延迟和竞态，重连也需要另一套逻辑；统一由 WebSocket `meeting_state` 初始化更可靠。
+3. **只把 `elapsedSeconds` 存进 Pinia/localStorage。** 这只能恢复单个浏览器自己的状态，不能让所有参会者共享，也无法信任客户端时间。
+4. **新加入时广播一遍房间内存字符串。** 没有游标，无法去重、分页、增量恢复或跨进程重启恢复。
+5. **把所有历史永久放 Redis。** Redis 应承担热数据和快速增量查询，完整历史应由 MySQL 持久化；无限 Stream 会持续占用内存。
+6. **每次重连发送全量历史。** 会议越长，重连越慢，最终会拖垮 WebSocket 初始化和前端 DOM。
+7. **持久化 ASR 中间结果。** 中间结果会被 provider 反复修订，恢复后容易显示过期碎片；历史只保存最终结果。
+8. **按文本内容去重。** 同一个人可能连续说两句完全相同的话，文本相同不等于同一记录，必须使用服务端游标。
+
+### 17.11 数据库与部署步骤
+
+这是前后端共同升级的消息协议，并新增 MySQL 表和独立 Redis 服务。建议按以下顺序发布：
+
+1. 备份 MySQL。
+2. 创建 `meeting_transcript_segment` 表；当前应用启动时也会以 `checkfirst=True` 检查并创建，但生产环境仍应显式确认表和索引。
+3. 启动 `meeting-redis`，确认 `meeting_redis_data` 卷已经挂载。
+4. 确认 backend 使用 `meeting_redis_url: redis://meeting-redis:6379/0`。
+5. 发布 backend，确认它能发送新增的 `meeting_state`，并且旧前端忽略未知消息时仍能继续会议。
+6. 发布 frontend，使共享计时、游标恢复、分页和虚拟渲染生效。
+7. 新建会议完成双浏览器验收，不要只复用升级前已经打开的页面。
+
+检查服务：
+
+```bash
+docker compose ps mysql meeting-redis backend frontend
+docker compose logs --tail=100 meeting-redis backend
+```
+
+检查 MySQL 表：
+
+```sql
+SHOW CREATE TABLE meeting_transcript_segment;
+
+SELECT id, meeting_id, speaker_id, speaker_name,
+       started_elapsed_seconds, elapsed_seconds, transcript_text
+FROM meeting_transcript_segment
+WHERE meeting_id = '<MEETING_ID>'
+ORDER BY id ASC
+LIMIT 20;
+```
+
+检查 Redis 热窗口时不要在文档或日志中输出密码。进入受控 Redis CLI 后可检查：
+
+```text
+XLEN meeting:{<MEETING_ID>}:transcripts
+XRANGE meeting:{<MEETING_ID>}:transcripts - + COUNT 5
+TTL meeting:{<MEETING_ID>}:transcripts
+```
+
+预期 TTL 在每次追加最终转录时刷新，MySQL 中的记录数不依赖 Redis TTL。
+
+### 17.12 排障方法
+
+#### 17.12.1 B 的计时仍从 `00:00` 开始
+
+浏览器 DevTools → Network → WS → Messages，检查新连接最初是否收到：
+
+```json
+{"type":"meeting_state","elapsed_seconds":90}
+```
+
+按证据分类：
+
+- 没有 `meeting_state`：backend 仍是旧版本，或 WebSocket 进入了错误路由。
+- 有消息但 `elapsed_seconds=0`：服务端创建了新房间，检查是否多进程/多实例把同一会议分配到不同内存房间。
+- 有正确的 `elapsed_seconds`，页面仍为零：frontend 仍是旧 bundle，或 `handleMeetingState()` 没有执行。
+- 时间先正确后重新从零：检查组件是否又调用了旧的自增初始化逻辑，或重连状态被本地默认值覆盖。
+
+#### 17.12.2 `meeting_state` 中没有历史
+
+依次检查：
+
+1. 之前的 ASR 消息是否为 `is_final=true`；中间结果不会进入历史。
+2. MySQL 的 `meeting_transcript_segment` 是否有当前 `meeting_id` 记录。
+3. `meeting_id` 是否完全一致，不能混用任务 ID、转录任务 ID 和会议 ID。
+4. backend 日志是否出现数据库写入异常。
+5. Redis 没有 key 时仍应回退 MySQL；如果没有回退，检查 backend 是否正确装配 `DatabaseTranscriptBackend`。
+
+#### 17.12.3 重连后重复一条或顺序错误
+
+检查 WS 消息中的 `cursor`：
+
+- 同一条快照和广播必须使用同一个 cursor。
+- 前端不能按 `text` 去重。
+- cursor 应按数值部分排序，不能直接做字符串排序。
+- 查看 `frontend/test/transcript-timeline.mjs` 是否通过。
+
+#### 17.12.4 重连后仍缺少断线期间的一段
+
+检查重连 URL 是否携带：
+
+```text
+last_cursor=<最后连续游标>
+```
+
+再检查 `meeting_state.history_mode`：
+
+- `delta`：服务端认可该游标，`transcripts` 应从下一条开始。
+- `recent`：游标失效或没有提供游标，服务端回退最近页。
+
+如果 delta 的 `has_more=true`，前端必须继续调用 `/transcripts?after_cursor=...`。失败时不能把恢复游标越过缺口，否则下次重连仍会永久漏掉这段。
+
+#### 17.12.5 历史很多时页面卡顿或向上加载跳动
+
+检查：
+
+- DOM 中是否只存在可视窗口附近的 `.transcript-line`，而不是全部记录。
+- `ResizeObserver` 是否正常工作。
+- prepend 旧页后是否按 `scrollHeight` 增量修正 `scrollTop`。
+- `calculateVirtualWindow()` 是否使用实际测量行高和 prefix offsets。
+
+### 17.13 回归测试
+
+#### 后端共享状态和重连
+
+`backend/test/test_realtime_meeting_repro.py` 覆盖：
+
+- B 在会议第 90 秒加入时收到同一个 `started_at` 和约 90 秒的 `elapsed_seconds`。
+- B 离开后重新加入仍收到已有最终转录。
+- 提供 `last_cursor` 时只返回其后的 delta。
+- 游标失效时回退最近历史。
+
+#### 后端历史存储契约
+
+`backend/test/test_transcript_history.py` 覆盖：
+
+- 最近页保持时间顺序；
+- `before` / `after` 排除边界记录；
+- 数据库适配器重建后仍能恢复历史；
+- 外部会议游标被拒绝；
+- Redis miss、裁剪、重启后部分热缓存会回退完整历史；
+- Redis TTL 会刷新；
+- 会后格式化文本可以从持久记录重建。
+
+Windows PowerShell：
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m unittest discover -s test -p 'test_transcript_history.py' -v
+.\.venv\Scripts\python.exe -m unittest discover -s test -p 'test_realtime_meeting_repro.py' -v
+```
+
+Linux/macOS：
+
+```bash
+cd backend
+./.venv/bin/python -m unittest discover -s test -p 'test_transcript_history.py' -v
+./.venv/bin/python -m unittest discover -s test -p 'test_realtime_meeting_repro.py' -v
+```
+
+#### 前端时间线
+
+`frontend/test/meeting-shared-state.mjs` 验证共享计时基线与快照幂等恢复。
+
+`frontend/test/transcript-timeline.mjs` 验证：
+
+- recent、delta 和实时消息按 cursor 去重并保持顺序；
+- HTTP 恢复与同时到达的实时消息不会乱序；
+- 10000 条记录时只计算可视窗口；
+- 换行导致不同行高时 padding 仍正确。
+
+运行：
+
+```powershell
+cd frontend
+npm.cmd run test:realtime-meeting
+npm.cmd run type-check
+```
+
+### 17.14 生产验收矩阵
+
+至少使用 A、B 两个独立浏览器；为验证真正的重新进入，可让 B 刷新页面或返回 Dashboard 后再进入。
+
+| 场景 | 预期计时 | 预期转录 |
+|---|---|---|
+| A 第一个进入 | 从约 `00:00` 开始 | 实时显示 A 的内容 |
+| B 在第 90 秒加入 | 首屏约 `01:30` | 立即显示最近历史 |
+| B 页面刷新 | 与 A 的时间基本一致 | 刷新前最终转录恢复 |
+| B 短暂断网后自动重连 | 重连后重新校准，不归零 | 按 last_cursor 补齐缺失 delta |
+| 快照边界上 A 正好完成一句话 | 不受影响 | 该句话只显示一次 |
+| 历史超过 200 条 | 时间继续一致 | 先显示最近 200 条，向上滚动加载更早页 |
+| Redis 暂时无缓存 | 时间继续一致 | 从 MySQL 恢复完整历史 |
+
+允许不同浏览器显示相差约 1 秒，因为消息传输和整秒取整存在边界；不允许 B 从零开始或持续与 A 相差 90 秒。
+
+### 17.15 已知边界和后续加固
+
+- **会议共享时钟当前仍是活跃房间的进程内状态。** `MeetingRoom.started_at` 没有持久化到 Meeting 表。backend 进程重启后，已有 WebSocket 会断开，重新建立的房间会产生新起点；如果要求进程重启后仍保留原会议时钟，需要把首次实时开会时间持久化，并用原子“仅首次写入”语义恢复。
+- **当前部署按单 worker 设计。** `participants`、WebSocket 和 `started_at` 都在 `MeetingManager` 内存中。不能仅增加 Uvicorn worker 数量就认为会议状态会自动共享；多 worker/多 backend 实例需要粘性路由或把房间时钟和信令所有权外置。
+- **最终转录可跨进程恢复，但中间转录不会恢复。** 这是有意设计；中间结果会被后续 ASR 内容替换。
+- **Redis 是有界热缓存。** 5000 条和 24 小时 TTL 不是数据保留策略，完整历史以 MySQL 为准。
+- **首次页面只加载最近 200 条。** 更早内容需要向上滚动触发分页；这避免长会议阻塞首屏。
+- **MySQL 写入位于最终广播关键路径。** 这样保证“看见的最终内容可以恢复”，但数据库高延迟也会延迟最终广播。后续如果改成异步 outbox，必须保留可恢复和严格顺序语义。
+- **数据库自增 ID 是全局递增而非每会议从 1 开始。** cursor 只要求稳定、有序和可验证，不要求连续，也不应暴露为用户可理解的会议序号。
+- **共享计时是 UI 会议时钟，不是媒体逐样本时钟。** 录音的精确时间线仍由第 16 章的 `MPC1 startSample` 协议负责。
 
 ---
 
