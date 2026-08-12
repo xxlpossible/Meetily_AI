@@ -16,7 +16,13 @@ const bundled = await build({
 })
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`
 const {
+  calculatePrependScrollOffset,
   calculateMeetingElapsedSeconds,
+  estimateTranscriptItemHeight,
+  findFirstTranscriptGap,
+  findTranscriptItemsBeforeFirst,
+  getLastTranscriptSequence,
+  mergeTranscriptHistoryAvailability,
   mergeTranscriptHistory,
 } = await import(moduleUrl)
 
@@ -60,6 +66,47 @@ assert.deepEqual(
   mergeTranscriptHistory(merged, [snapshotEntry]).map((entry) => entry.sequence),
   [1, 2],
   'reconnect hydration must be idempotent',
+)
+
+assert.equal(getLastTranscriptSequence(merged), 2)
+assert.equal(
+  calculatePrependScrollOffset(320, [80, 96, 112]),
+  608,
+  'prepending older rows must preserve the visible transcript anchor',
+)
+assert.equal(estimateTranscriptItemHeight('short'), 96)
+assert.ok(
+  estimateTranscriptItemHeight('很长的转录文本'.repeat(30)) > 96,
+  'virtual rows must reserve enough height for wrapped transcript text',
+)
+assert.equal(
+  findFirstTranscriptGap([
+    { sequence: 1 },
+    { sequence: 2 },
+    { sequence: 205 },
+    { sequence: 206 },
+  ]),
+  205,
+  'a long reconnect must page backward from the first missing range',
+)
+assert.equal(findFirstTranscriptGap([{ sequence: 1 }, { sequence: 2 }]), null)
+assert.deepEqual(
+  findTranscriptItemsBeforeFirst(
+    [{ sequence: 100 }, { sequence: 251 }],
+    [{ sequence: 51 }, { sequence: 99 }, { sequence: 111 }, { sequence: 250 }],
+  ).map((entry) => entry.sequence),
+  [51, 99],
+  'gap recovery must shift the viewport only for rows inserted before its old first row',
+)
+assert.equal(
+  mergeTranscriptHistoryAvailability(true, false, [{ sequence: 201 }]),
+  true,
+  'a reconnect with no missed live rows must preserve an unfinished older-history cursor',
+)
+assert.equal(
+  mergeTranscriptHistoryAvailability(false, true, [{ sequence: 1 }, { sequence: 2 }]),
+  false,
+  'server history availability is exhausted once the client is contiguous from sequence one',
 )
 
 console.log('PASS shared meeting clock and transcript history hydration')

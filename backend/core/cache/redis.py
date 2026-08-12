@@ -113,10 +113,11 @@ class RedisClient:
         finally:
             self.close()
 
-    def delete(self, key):
+    def delete(self, *keys):
         try:
-            self.cluster_nodes(key)
-            return self.connection.delete(key)
+            for key in keys:
+                self.cluster_nodes(key)
+            return self.connection.delete(*keys)
         finally:
             self.close()
 
@@ -203,6 +204,38 @@ class RedisClient:
         try:
             self.cluster_nodes(key)
             return self.connection.lrange(key, 0, -1)
+        finally:
+            self.close()
+
+    def eval(self, script: str, numkeys: int, *keys_and_args):
+        try:
+            for key in keys_and_args[:numkeys]:
+                self.cluster_nodes(key)
+            return self.connection.eval(script, numkeys, *keys_and_args)
+        finally:
+            self.close()
+
+    def zrange(self, key: str, start: int, end: int):
+        try:
+            self.cluster_nodes(key)
+            return self.connection.zrange(key, start, end)
+        finally:
+            self.close()
+
+    def zrevrangebyscore(
+        self,
+        key: str,
+        maximum,
+        minimum,
+        *,
+        start: int,
+        num: int,
+    ):
+        try:
+            self.cluster_nodes(key)
+            return self.connection.zrevrangebyscore(
+                key, maximum, minimum, start=start, num=num
+            )
         finally:
             self.close()
 

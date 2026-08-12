@@ -36,6 +36,19 @@ class _WebSocket:
         self.sent.append(_message)
 
 
+class _DurableTranscriptHistory:
+    def __init__(self):
+        self.messages = []
+
+    def append_final(self, _meeting_id, message):
+        stored = {**message, "sequence": len(self.messages) + 1}
+        self.messages.append(stored)
+        return stored
+
+    def latest(self, _meeting_id):
+        return list(self.messages[-200:])
+
+
 class MeetingManagerReconnectTests(unittest.TestCase):
     def setUp(self):
         self.manager = MeetingManager()
@@ -92,6 +105,66 @@ class MeetingManagerReconnectTests(unittest.TestCase):
 
         self.assertTrue(old_conversation.closed)
         self.assertTrue(new_conversation.closed)
+
+    def test_completed_transcript_memory_window_keeps_only_latest_200(self):
+        durable_history = _DurableTranscriptHistory()
+        self.manager.set_transcript_history_store(durable_history)
+        self.manager.create_room("meeting-long")
+
+        for number in range(1, 202):
+            self.manager.broadcast_transcript(
+                "meeting-long",
+                1,
+                "A",
+                f"line-{number}",
+                is_final=True,
+            )
+
+        snapshot = self.manager.get_state_snapshot("meeting-long")
+
+        self.assertEqual(201, len(durable_history.messages))
+        self.assertEqual(200, len(snapshot["transcripts"]))
+        self.assertEqual(
+            (2, 201),
+            (
+                snapshot["transcripts"][0]["sequence"],
+                snapshot["transcripts"][-1]["sequence"],
+            ),
+        )
+
+    def test_completed_transcript_window_is_ordered_by_redis_sequence(self):
+        class ReorderedCompletionHistory:
+            def __init__(self):
+                self.sequences = iter((2, 1))
+
+            def append_final(self, _meeting_id, message):
+                return {**message, "sequence": next(self.sequences)}
+
+        self.manager.set_transcript_history_store(ReorderedCompletionHistory())
+        self.manager.create_room("meeting-concurrent")
+
+        self.manager.broadcast_transcript(
+            "meeting-concurrent", 1, "A", "second completion", is_final=True
+        )
+        self.manager.broadcast_transcript(
+            "meeting-concurrent", 2, "B", "first completion", is_final=True
+        )
+
+        snapshot = self.manager.get_state_snapshot("meeting-concurrent")
+        self.assertEqual([1, 2], [item["sequence"] for item in snapshot["transcripts"]])
+
+    def test_new_process_snapshot_recovers_latest_window_from_redis(self):
+        class ExistingRedisHistory:
+            def latest(self, _meeting_id):
+                return [{"sequence": 201}, {"sequence": 202}]
+
+        self.manager.set_transcript_history_store(ExistingRedisHistory())
+        self.manager.create_room("meeting-restarted")
+
+        snapshot = self.manager.get_state_snapshot("meeting-restarted")
+
+        self.assertEqual([201, 202], [item["sequence"] for item in snapshot["transcripts"]])
+        self.assertTrue(snapshot["has_more_transcripts"])
 
     def test_recording_preserves_a_gap_between_positioned_pcm_frames(self):
         websocket = _WebSocket()

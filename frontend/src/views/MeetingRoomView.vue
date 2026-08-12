@@ -6,6 +6,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { DynamicSizeList } from 'element-plus'
 import { useMeetingStore } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
 import { meetingApi } from '@/api'
@@ -15,9 +16,15 @@ import { useMeetingWebSocket } from '@/composables/useMeetingWebSocket'
 import { useWebRTC } from '@/composables/useWebRTC'
 import {
   calculateMeetingElapsedSeconds,
+  calculatePrependScrollOffset,
   createMeetingLifecycleGuard,
+  estimateTranscriptItemHeight,
+  findFirstTranscriptGap,
+  findTranscriptItemsBeforeFirst,
+  getLastTranscriptSequence,
   getTerminalMeetingCloseAction,
   loadMeetingRtcConfiguration,
+  mergeTranscriptHistoryAvailability,
   mergeTranscriptHistory,
   reconcileParticipantSnapshot,
 } from '@/utils/meetingRealtime'
@@ -38,6 +45,11 @@ const isHost = ref(false)
 const micEnabled = ref(true)
 const elapsedSeconds = ref(0)
 const transcriptArea = ref<HTMLElement | null>(null)
+const transcriptList = ref<any>(null)
+const transcriptViewportHeight = ref(0)
+const transcriptViewportWidth = ref(0)
+const hasMoreTranscripts = ref(false)
+const loadingOlderTranscripts = ref(false)
 const copyIdDone = ref(false)  // 复制 ID 成功反馈
 
 // ---- 参与者 ----
@@ -57,6 +69,10 @@ interface TranscriptEntry {
 
 const finalTranscripts = reactive<TranscriptEntry[]>([])
 const interimTranscripts = reactive<Map<number, TranscriptEntry>>(new Map())
+const virtualListVersion = ref(0)
+let transcriptResizeObserver: ResizeObserver | null = null
+let hasHydratedTranscriptState = false
+let transcriptPinnedToBottom = true
 
 // ---- 视频停靠区 ----
 interface DockedVideo {
@@ -94,6 +110,11 @@ const timerDisplay = computed(() => {
 const participantList = computed(() => {
   return Array.from(participants.values())
 })
+
+const virtualTranscripts = computed(() => [
+  ...finalTranscripts,
+  ...interimTranscripts.values(),
+])
 
 /** 当前用户是否为会议室内最后一人 */
 const isLastParticipant = computed(() => {
@@ -166,6 +187,20 @@ onMounted(async () => {
 
     // 5. 启动参与者轮询（每 30s）
     pollParticipantsTimer = setInterval(pollParticipants, PARTICIPANT_POLL_INTERVAL_MS)
+
+    if (transcriptArea.value) {
+      transcriptResizeObserver = new ResizeObserver(([entry]) => {
+        const previousWidth = transcriptViewportWidth.value
+        transcriptViewportHeight.value = Math.max(1, Math.floor(entry.contentRect.height))
+        transcriptViewportWidth.value = Math.max(1, Math.floor(entry.contentRect.width))
+        if (previousWidth > 0 && Math.abs(previousWidth - transcriptViewportWidth.value) > 20) {
+          virtualListVersion.value += 1
+        }
+      })
+      transcriptResizeObserver.observe(transcriptArea.value)
+      transcriptViewportHeight.value = Math.max(1, transcriptArea.value.clientHeight)
+      transcriptViewportWidth.value = Math.max(1, transcriptArea.value.clientWidth)
+    }
   } catch (e: any) {
     cleanup()
     if (lifecycleGuard.isDisposed()) return
@@ -185,7 +220,9 @@ function connectWebSocket() {
   connectWS(() => {
     const token = getAccessToken()
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${proto}//${location.host}/api/v1/meeting/ws/realtime?meeting_id=${encodeURIComponent(meetingId)}&token=${encodeURIComponent(token || '')}`
+    const lastSequence = getLastTranscriptSequence(finalTranscripts)
+    const resumeQuery = lastSequence === null ? '' : `&last_sequence=${lastSequence}`
+    return `${proto}//${location.host}/api/v1/meeting/ws/realtime?meeting_id=${encodeURIComponent(meetingId)}&token=${encodeURIComponent(token || '')}${resumeQuery}`
   }, handleWsMessage, handleWsClose)
 }
 
@@ -256,8 +293,16 @@ function handleMeetingState(msg: MeetingStateMessage) {
     .map(toTranscriptEntry)
   const merged = mergeTranscriptHistory(finalTranscripts, history)
   finalTranscripts.splice(0, finalTranscripts.length, ...merged)
+  hasMoreTranscripts.value = mergeTranscriptHistoryAvailability(
+    hasMoreTranscripts.value,
+    Boolean(msg.has_more_transcripts),
+    finalTranscripts,
+  )
   interimTranscripts.clear()
-  scrollTranscriptToBottom()
+  if (!hasHydratedTranscriptState || transcriptPinnedToBottom) {
+    scrollTranscriptToBottom(true)
+  }
+  hasHydratedTranscriptState = true
 }
 
 function handleWsClose(code: number) {
@@ -287,15 +332,90 @@ function handleTranscript(msg: any) {
     interimTranscripts.set(speaker_id, entry)
   }
 
-  scrollTranscriptToBottom()
+  if (transcriptPinnedToBottom) scrollTranscriptToBottom()
 }
 
-function scrollTranscriptToBottom() {
+function transcriptItemSize(index: number): number {
+  return estimateTranscriptItemHeight(
+    virtualTranscripts.value[index]?.text || '',
+    transcriptCharactersPerLine(),
+  ) + 16
+}
+
+function transcriptCharactersPerLine(): number {
+  return Math.max(12, Math.floor((transcriptViewportWidth.value * 0.85 - 120) / 14))
+}
+
+function scrollTranscriptToBottom(force = false) {
+  if (!force && !transcriptPinnedToBottom) return
   nextTick(() => {
-    if (transcriptArea.value) {
-      transcriptArea.value.scrollTop = transcriptArea.value.scrollHeight
+    const lastIndex = virtualTranscripts.value.length - 1
+    if (lastIndex >= 0) {
+      transcriptList.value?.scrollToItem(lastIndex, 'end')
+      transcriptPinnedToBottom = true
     }
   })
+}
+
+function handleTranscriptScroll(
+  _direction: string,
+  scrollOffset: number,
+) {
+  const totalHeight = virtualTranscripts.value.reduce(
+    (total, _entry, index) => total + transcriptItemSize(index),
+    0,
+  )
+  transcriptPinnedToBottom = (
+    totalHeight - scrollOffset - transcriptViewportHeight.value <= 120
+  )
+  if (scrollOffset <= 80) void loadOlderTranscripts()
+}
+
+async function loadOlderTranscripts() {
+  if (loadingOlderTranscripts.value || !hasMoreTranscripts.value) return
+  const beforeSequence = (
+    findFirstTranscriptGap(finalTranscripts)
+    ?? finalTranscripts[0]?.sequence
+  )
+  if (!beforeSequence) return
+  loadingOlderTranscripts.value = true
+  const listStates = transcriptList.value?.states
+  const currentOffset = Number(
+    listStates?.value?.scrollOffset ?? listStates?.scrollOffset ?? 0,
+  )
+  try {
+    const page = await meetingApi.getTranscriptHistory(meetingId, beforeSequence, 200)
+    const older = page.items.filter((entry) => entry.is_final).map(toTranscriptEntry)
+    const newlyPrepended = findTranscriptItemsBeforeFirst(finalTranscripts, older)
+    const merged = mergeTranscriptHistory(finalTranscripts, older)
+    finalTranscripts.splice(0, finalTranscripts.length, ...merged)
+    const earliestSequence = finalTranscripts[0]?.sequence
+    hasMoreTranscripts.value = Boolean(
+      page.has_more
+      && (
+        findFirstTranscriptGap(finalTranscripts) !== null
+        || (earliestSequence !== undefined && earliestSequence > 1)
+      ),
+    )
+    if (newlyPrepended.length > 0) {
+      const preservedOffset = calculatePrependScrollOffset(
+        currentOffset,
+        newlyPrepended.map(
+          (entry) => estimateTranscriptItemHeight(
+            entry.text,
+            transcriptCharactersPerLine(),
+          ) + 16,
+        ),
+      )
+      virtualListVersion.value += 1
+      await nextTick()
+      transcriptList.value?.scrollTo(preservedOffset)
+    }
+  } catch (error) {
+    console.warn('[Meeting] 加载更早转录失败:', error)
+  } finally {
+    loadingOlderTranscripts.value = false
+  }
 }
 
 // ---- 参与者 ----
@@ -401,6 +521,8 @@ function cleanup() {
   stopAudio()
   disconnectWS()
   closeAllWebRTC()
+  transcriptResizeObserver?.disconnect()
+  transcriptResizeObserver = null
   if (timerInterval) {
     clearInterval(timerInterval)
     timerInterval = null
@@ -510,47 +632,56 @@ function toggleSidebar() {
 
       <!-- 转写内容区 -->
       <div ref="transcriptArea" class="transcript-area">
-        <!-- 最终转写 -->
-        <div
-          v-for="(t, idx) in finalTranscripts"
-          :key="'f' + idx"
-          class="transcript-line"
-        >
-          <div class="tl-speaker">
-            <img v-if="getAvatar(t.speaker_id)" :src="getAvatar(t.speaker_id) || undefined" class="tl-avatar-img" alt="" />
-            <div v-else class="tl-avatar" :class="`tl-avatar-${t.speaker_id % 4}`">
-              {{ t.speaker_name?.charAt(0) || '?' }}
-            </div>
-            <span class="tl-speaker-name">{{ t.speaker_name }}</span>
-          </div>
-          <div class="tl-content">
-            <div class="tl-time">{{ t.time }}</div>
-            <div class="tl-text">{{ t.text }}</div>
-          </div>
+        <div v-if="loadingOlderTranscripts" class="transcript-loading">
+          正在加载更早的转录…
         </div>
-
-        <!-- 临时转写 -->
-        <div
-          v-for="[tid, t] in interimTranscripts"
-          :key="'i' + tid"
-          class="transcript-line interim"
+        <DynamicSizeList
+          v-if="virtualTranscripts.length > 0 && transcriptViewportHeight > 0"
+          :key="virtualListVersion"
+          ref="transcriptList"
+          class-name="transcript-virtual-list"
+          :data="virtualTranscripts"
+          :total="virtualTranscripts.length"
+          :height="transcriptViewportHeight"
+          width="100%"
+          :item-size="transcriptItemSize"
+          :estimated-item-size="112"
+          :cache="5"
+          @scroll="handleTranscriptScroll"
         >
-          <div class="tl-speaker">
-            <img v-if="getAvatar(t.speaker_id)" :src="getAvatar(t.speaker_id) || undefined" class="tl-avatar-img" alt="" />
-            <div v-else class="tl-avatar" :class="`tl-avatar-${t.speaker_id % 4}`">
-              {{ t.speaker_name?.charAt(0) || '?' }}
+          <template #default="{ data, index, style }">
+            <div :style="style" class="transcript-row-shell">
+              <div
+                class="transcript-line"
+                :class="{ interim: !data[index].is_final }"
+              >
+                <div class="tl-speaker">
+                  <img
+                    v-if="getAvatar(data[index].speaker_id)"
+                    :src="getAvatar(data[index].speaker_id) || undefined"
+                    class="tl-avatar-img"
+                    alt=""
+                  />
+                  <div
+                    v-else
+                    class="tl-avatar"
+                    :class="`tl-avatar-${data[index].speaker_id % 4}`"
+                  >
+                    {{ data[index].speaker_name?.charAt(0) || '?' }}
+                  </div>
+                  <span class="tl-speaker-name">{{ data[index].speaker_name }}</span>
+                </div>
+                <div class="tl-content">
+                  <div class="tl-time">{{ data[index].time }}</div>
+                  <div class="tl-text">{{ data[index].text }}</div>
+                </div>
+              </div>
             </div>
-            <span class="tl-speaker-name">{{ t.speaker_name }}</span>
-          </div>
-          <div class="tl-content">
-            <div class="tl-time">{{ t.time }}</div>
-            <div class="tl-text">{{ t.text }}</div>
-          </div>
-        </div>
+          </template>
+        </DynamicSizeList>
 
-        <!-- 空状态 -->
         <div
-          v-if="finalTranscripts.length === 0 && interimTranscripts.size === 0"
+          v-else-if="virtualTranscripts.length === 0"
           class="transcript-empty"
         >
           <p>等待参会者发言...</p>
@@ -960,12 +1091,32 @@ function toggleSidebar() {
 // ---- 转写内容区 ----
 .transcript-area {
   flex: 1;
-  overflow-y: auto;
-  padding: 24px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  align-items: flex-start;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.transcript-virtual-list {
+  scrollbar-gutter: stable;
+}
+
+.transcript-row-shell {
+  box-sizing: border-box;
+  padding: 8px 24px;
+}
+
+.transcript-loading {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 92%);
+  box-shadow: var(--shadow-sm);
+  color: var(--color-stone-500);
+  font-size: 12px;
 }
 
 .transcript-empty {
@@ -973,6 +1124,7 @@ function toggleSidebar() {
   color: var(--color-stone-400);
   padding: 60px 20px;
   font-size: 14px;
+  width: 100%;
 }
 
 .transcript-line {
@@ -1460,8 +1612,11 @@ function toggleSidebar() {
   }
 
   .transcript-area {
-    padding: 16px;
-    gap: 12px;
+    padding: 0;
+  }
+
+  .transcript-row-shell {
+    padding: 6px 16px;
   }
 
   .transcript-line {
@@ -1540,8 +1695,11 @@ function toggleSidebar() {
   }
 
   .transcript-area {
-    padding: 12px;
-    gap: 10px;
+    padding: 0;
+  }
+
+  .transcript-row-shell {
+    padding: 5px 12px;
   }
 
   .transcript-line {

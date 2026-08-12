@@ -13,6 +13,7 @@ import type {
   Participant,
   MeetingStatusItem,
   MeetingResultData,
+  TranscriptHistoryPage,
 } from '../types'
 
 export const meetingApi = {
@@ -50,6 +51,20 @@ export const meetingApi = {
       `/meeting/${meetingId}/participants`,
     )
     if (resp.data.status_code === 200) return resp.data.data.participants
+    throw new Error(resp.data.status_message)
+  },
+
+  /** 按序号向前获取更早的实时转录，每页最多 200 条。 */
+  async getTranscriptHistory(
+    meetingId: string,
+    beforeSequence: number,
+    limit = 200,
+  ): Promise<TranscriptHistoryPage> {
+    const resp = await request.get<ApiResponse<TranscriptHistoryPage>>(
+      `/meeting/${meetingId}/transcripts`,
+      { params: { before_sequence: beforeSequence, limit } },
+    )
+    if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
   },
 

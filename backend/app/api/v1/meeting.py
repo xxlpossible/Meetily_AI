@@ -31,6 +31,7 @@ from pydantic import BaseModel
 
 from app.api.schemas import resp_200
 from core.database.models.meeting import Meeting, MeetingDao, MeetingDelete, MeetingStatus
+from core.cache.redis import redis_client
 from core.database.models.transcription import (
     Delete,
     Status,
@@ -43,6 +44,7 @@ from services.audio_frame_protocol import decode_meeting_pcm_frame
 from services.meeting_callback import MeetingCallback
 from services.meeting_service import meeting_manager
 from services.resilient_realtime_asr import ResilientRealtimeASRSession
+from services.transcript_history_store import TranscriptHistoryStore
 from settings import settings
 from task.tasks import transcription
 from app.api.deps import get_current_user
@@ -54,6 +56,7 @@ from rag.embedding import db_manager
 from rag.splitter import Splitter
 
 router = APIRouter(prefix="/meeting", tags=["会议"])
+meeting_manager.set_transcript_history_store(TranscriptHistoryStore(redis_client))
 
 # A transient browser/network loss must not immediately finalize the meeting:
 # the frontend reconnects after one second. Twelve seconds is long enough for
@@ -226,6 +229,25 @@ async def get_participants(
     return resp_200(data={"participants": active})
 
 
+@router.get("/{meeting_id}/transcripts", summary="分页获取更早的实时转录")
+async def get_meeting_transcript_history(
+        meeting_id: str,
+        before_sequence: int = Query(..., ge=1),
+        limit: int = Query(200, ge=1, le=200),
+        current_user: User = Depends(get_current_user),
+):
+    meeting = MeetingDao.get_by_id(m_id=meeting_id, user_id=current_user.id)
+    if not meeting or meeting.status != MeetingStatus.ACTIVE.value:
+        raise HTTPException(status_code=403, detail="无权访问或会议已结束")
+    page = await asyncio.to_thread(
+        meeting_manager.get_transcript_page,
+        meeting_id,
+        before_sequence=before_sequence,
+        limit=limit,
+    )
+    return resp_200(data={"items": page.items, "has_more": page.has_more})
+
+
 @router.post("/status", summary="批量查询会议状态（轮询）")
 async def get_meeting_status(
         body: MeetingStatusRequest,
@@ -340,11 +362,7 @@ async def end_meeting(
     t_id = uuid.uuid4().hex
     meeting_manager.broadcast_meeting_ended(meeting_id, t_id)
 
-    # 1. 读取实时转录文本（必须在 end_meeting 之前，因为 end_meeting 会 pop 掉房间）
-    realtime_lines = meeting_manager.get_transcript_lines(meeting_id)
-    logger.info(f"会议 {meeting_id} 读取到 {len(realtime_lines)} 行实时转录文本")
-
-    # 2. 关闭所有连接，收集录音信息（从内存房间）
+    # 1. 关闭所有连接，收集录音信息（完整转录仍保存在 Redis）
     participants_info = meeting_manager.end_meeting(
         meeting_id, claim_generation=claim_generation
     )
@@ -355,7 +373,9 @@ async def end_meeting(
         raise HTTPException(status_code=400, detail="会议无录音数据")
 
     # 执行共享的结束会议逻辑（使用预生成的 t_id）
-    task_id = await _execute_end_meeting(meeting_id, participants_info, meeting, realtime_lines, t_id)
+    task_id = await _execute_end_meeting(
+        meeting_id, participants_info, meeting, task_id=t_id
+    )
 
     if task_id:
         if meeting.need_summary:
@@ -475,6 +495,7 @@ async def websocket_endpoint(
         websocket: WebSocket,
         token: str | None = Query(None),
         meeting_id: str | None = Query(None),
+        last_sequence: int | None = Query(None, ge=0),
 ):
     """
     实时语音转写 WebSocket（会议模式）。
@@ -501,10 +522,18 @@ async def websocket_endpoint(
         logger.warning("🔒 WebSocket 连接因未提供 meeting_id 被拒绝（仅支持会议模式）")
         return
 
-    await _meeting_websocket_loop(websocket, meeting_id, payload)
+    await _meeting_websocket_loop(
+        websocket, meeting_id, payload, last_sequence=last_sequence
+    )
 
 
-async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_payload: dict):
+async def _meeting_websocket_loop(
+    websocket: WebSocket,
+    meeting_id: str,
+    token_payload: dict,
+    *,
+    last_sequence: int | None = None,
+):
     """会议模式实时转写：加入房间、广播带说话人标签的转写、录制 PCM、路由 WebRTC 信令。"""
     # 1. 从 token 解析用户身份
     user_id = token_payload.get("user_id")
@@ -612,7 +641,9 @@ async def _meeting_websocket_loop(websocket: WebSocket, meeting_id: str, token_p
 
         # 用一次快照同时初始化共享会议时钟和已完成转录。该连接已经注册，
         # 因此快照边界之后的新转录仍会通过实时广播送达客户端。
-        state_snapshot = meeting_manager.get_state_snapshot(meeting_id)
+        state_snapshot = meeting_manager.get_state_snapshot(
+            meeting_id, last_sequence=last_sequence
+        )
         if state_snapshot is not None:
             await websocket.send_json(state_snapshot)
 
@@ -791,10 +822,6 @@ async def auto_end_meeting(
         )
         return False
     
-    # 读取实时转录文本（必须在 end_meeting 之前，因为 end_meeting 会 pop 掉房间）
-    realtime_lines = meeting_manager.get_transcript_lines(meeting_id)
-    logger.info(f"[AutoEnd] 会议 {meeting_id} 读取到 {len(realtime_lines)} 行实时转录文本")
-
     # 收集录音信息（如果房间还存在，end_meeting 会清理房间录音）
     participants_info = meeting_manager.end_meeting(
         meeting_id, claim_generation=claim_generation
@@ -807,7 +834,7 @@ async def auto_end_meeting(
         return False
     
     # 复用 _execute_end_meeting 的合并+上传+任务逻辑
-    task_id = await _execute_end_meeting(meeting_id, participants_info, meeting, realtime_lines)
+    task_id = await _execute_end_meeting(meeting_id, participants_info, meeting)
     logger.info(f"[AutoEnd] 会议 {meeting_id} 自动结束成功，task_id={task_id}, need_summary={meeting.need_summary}")
     return True
 
@@ -824,9 +851,11 @@ async def _execute_end_meeting(
     供房主主动结束（end_meeting）和最后一人自动结束（auto_end）复用。
     返回 task_id（无需生成纪要时也返回 task_id，但不执行后台任务）。
     """
-    # 如果调用方没有传入 realtime_lines（向后兼容），再从内存中读取
+    # 如果调用方没有传入 realtime_lines（向后兼容），从 Redis 读取完整历史。
     if realtime_lines is None:
-        realtime_lines = _get_realtime_transcript(meeting_id)
+        realtime_lines = await asyncio.to_thread(
+            _get_realtime_transcript, meeting_id
+        )
 
     # 检查是否需要生成纪要
     if not meeting.need_summary:
@@ -846,6 +875,10 @@ async def _execute_end_meeting(
             is_delete=Delete.NOT.value,
             realtime_asr_text=realtime_lines,
         ))
+        # 数据库成功接管完整历史后再删除 Redis，失败时保留以便重试。
+        await asyncio.to_thread(
+            meeting_manager.delete_transcript_history, meeting_id
+        )
         # 将实时转录文本存入向量数据库
         if realtime_lines:
             _store_realtime_vectors(meeting_id, realtime_lines)
@@ -886,6 +919,10 @@ async def _execute_end_meeting(
         file_url=public_url,
         realtime_asr_text=realtime_lines,
     ))
+    # 数据库成功接管完整历史后再删除 Redis，失败时保留以便重试。
+    await asyncio.to_thread(
+        meeting_manager.delete_transcript_history, meeting_id
+    )
 
     # 更新 Meeting 状态为 END_AND_ANALYZE，关联 task_id
     MeetingDao.update_status(meeting_id, MeetingStatus.END_AND_ANALYZE.value)
@@ -899,12 +936,10 @@ async def _execute_end_meeting(
 
 
 def _get_realtime_transcript(meeting_id: str) -> list:
-    """从内存中读取实时转录文本行列表。"""
-    try:
-        return meeting_manager.get_transcript_lines(meeting_id)
-    except Exception as e:
-        logger.warning(f"读取实时转录文本失败: {e}")
-        return []
+    """从 Redis 中读取并格式化完整实时转录历史。"""
+    # 读取失败必须向上传播：只有完整历史读取成功并写入 MySQL 后，
+    # 才能删除 Redis 数据，否则会把临时故障误判成“无转录”。
+    return meeting_manager.get_all_transcript_lines(meeting_id)
 
 
 def _cleanup_pcm_files(meeting_id: str, participants_info: list):

@@ -20,6 +20,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 MEETING_MODULE = Path(__file__).parents[1] / "app" / "api" / "v1" / "meeting.py"
@@ -97,12 +98,13 @@ class _FakeManager:
     def create_room(self, meeting_id):
         return self.get_room(meeting_id)
 
-    def get_state_snapshot(self, _meeting_id):
+    def get_state_snapshot(self, _meeting_id, **_kwargs):
         return {
             "type": "meeting_state",
             "started_at": time.time(),
             "elapsed_seconds": 0,
             "transcripts": [],
+            "has_more_transcripts": False,
         }
 
     def add_participant(self, **kwargs):
@@ -128,6 +130,26 @@ class _FakeManager:
         if self.conversation is not None:
             self.conversation.close()
         return object(), False
+
+
+class _TranscriptHistory:
+    def __init__(self):
+        self.messages = []
+
+    def append_final(self, _meeting_id, message):
+        stored = {**message, "sequence": len(self.messages) + 1}
+        self.messages.append(stored)
+        return stored
+
+    def latest(self, _meeting_id):
+        return list(self.messages[-200:])
+
+    def since(self, _meeting_id, *, after_sequence):
+        items = [
+            message for message in self.messages
+            if message["sequence"] > after_sequence
+        ]
+        return SimpleNamespace(items=items[-200:], has_more=len(items) > 200)
 
 
 def _load_loop(conversation_factory, manager, *, user_id=1, username="A"):
@@ -171,7 +193,186 @@ def _load_loop(conversation_factory, manager, *, user_id=1, username="A"):
     return namespace["_meeting_websocket_loop"]
 
 
+def _load_transcript_history_endpoint(manager):
+    source = MEETING_MODULE.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(MEETING_MODULE))
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name == "get_meeting_transcript_history"
+    )
+    function.decorator_list = []
+    isolated_module = ast.Module(body=[function], type_ignores=[])
+    ast.fix_missing_locations(isolated_module)
+    active_meeting = SimpleNamespace(status=1)
+    namespace = {
+        "asyncio": asyncio,
+        "MeetingDao": SimpleNamespace(get_by_id=lambda **_kwargs: active_meeting),
+        "MeetingStatus": SimpleNamespace(ACTIVE=SimpleNamespace(value=1)),
+        "meeting_manager": manager,
+        "HTTPException": RuntimeError,
+        "Query": lambda default, **_kwargs: default,
+        "Depends": lambda dependency: dependency,
+        "get_current_user": object(),
+        "User": object,
+        "resp_200": lambda data: {"data": data},
+    }
+    exec(compile(isolated_module, str(MEETING_MODULE), "exec"), namespace)
+    return namespace["get_meeting_transcript_history"]
+
+
+def _load_end_meeting_executor(manager, transcription_dao):
+    source = MEETING_MODULE.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(MEETING_MODULE))
+    names = {"_execute_end_meeting", "_get_realtime_transcript"}
+    functions = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+        and node.name in names
+    ]
+    isolated_module = ast.Module(body=functions, type_ignores=[])
+    ast.fix_missing_locations(isolated_module)
+    namespace = {
+        "asyncio": asyncio,
+        "uuid": SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="task-id")),
+        "logger": _Logger(),
+        "meeting_manager": manager,
+        "TranscriptionDao": transcription_dao,
+        "Transcription": lambda **kwargs: SimpleNamespace(**kwargs),
+        "Status": SimpleNamespace(COMPLETE=SimpleNamespace(value=1)),
+        "Delete": SimpleNamespace(NOT=SimpleNamespace(value=0)),
+        "MeetingDao": SimpleNamespace(
+            update_status=lambda *_args: None,
+            update_task_id=lambda *_args: None,
+        ),
+        "MeetingStatus": SimpleNamespace(FINISH=SimpleNamespace(value=2)),
+        "_cleanup_pcm_files": lambda *_args: None,
+        "_store_realtime_vectors": lambda *_args: None,
+    }
+    exec(compile(isolated_module, str(MEETING_MODULE), "exec"), namespace)
+    return namespace["_execute_end_meeting"]
+
+
 class RealtimeMeetingReproTests(unittest.IsolatedAsyncioTestCase):
+    async def test_end_persists_complete_redis_history_then_deletes_it(self):
+        events = []
+
+        class Manager:
+            def get_all_transcript_lines(self, meeting_id):
+                events.append(("read", meeting_id))
+                return ["line-1", "line-2", "line-3"]
+
+            def delete_transcript_history(self, meeting_id):
+                events.append(("delete", meeting_id))
+
+        class Dao:
+            @staticmethod
+            def add(transcription):
+                events.append(("db", transcription.realtime_asr_text))
+
+        executor = _load_end_meeting_executor(Manager(), Dao)
+        meeting = SimpleNamespace(
+            need_summary=False,
+            meeting_name="long meeting",
+            user_ids=[1, 2],
+        )
+
+        task_id = await executor("meeting-end", [], meeting)
+
+        self.assertEqual("task-id", task_id)
+        self.assertEqual(
+            [
+                ("read", "meeting-end"),
+                ("db", ["line-1", "line-2", "line-3"]),
+                ("delete", "meeting-end"),
+            ],
+            events,
+        )
+
+    async def test_end_keeps_redis_history_when_mysql_insert_fails(self):
+        events = []
+
+        class Manager:
+            def get_all_transcript_lines(self, _meeting_id):
+                return ["line-1"]
+
+            def delete_transcript_history(self, meeting_id):
+                events.append(("delete", meeting_id))
+
+        class Dao:
+            @staticmethod
+            def add(_transcription):
+                raise RuntimeError("mysql unavailable")
+
+        executor = _load_end_meeting_executor(Manager(), Dao)
+        meeting = SimpleNamespace(
+            need_summary=False,
+            meeting_name="long meeting",
+            user_ids=[1],
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "mysql unavailable"):
+            await executor("meeting-end", [], meeting)
+
+        self.assertEqual([], events)
+
+    async def test_end_aborts_before_mysql_when_redis_history_read_fails(self):
+        events = []
+
+        class Manager:
+            def get_all_transcript_lines(self, _meeting_id):
+                raise ConnectionError("redis unavailable")
+
+            def delete_transcript_history(self, meeting_id):
+                events.append(("delete", meeting_id))
+
+        class Dao:
+            @staticmethod
+            def add(_transcription):
+                events.append(("db", None))
+
+        executor = _load_end_meeting_executor(Manager(), Dao)
+        meeting = SimpleNamespace(
+            need_summary=False,
+            meeting_name="long meeting",
+            user_ids=[1],
+        )
+
+        with self.assertRaisesRegex(ConnectionError, "redis unavailable"):
+            await executor("meeting-end", [], meeting)
+
+        self.assertEqual([], events)
+
+    async def test_history_endpoint_returns_the_requested_older_page(self):
+        class Manager:
+            def get_transcript_page(self, meeting_id, *, before_sequence, limit):
+                self.request = (meeting_id, before_sequence, limit)
+                return SimpleNamespace(
+                    items=[{"sequence": 51}, {"sequence": 250}],
+                    has_more=True,
+                )
+
+        manager = Manager()
+        endpoint = _load_transcript_history_endpoint(manager)
+
+        response = await endpoint(
+            "meeting-pages",
+            before_sequence=251,
+            limit=200,
+            current_user=SimpleNamespace(id=7),
+        )
+
+        self.assertEqual(("meeting-pages", 251, 200), manager.request)
+        self.assertEqual(
+            {
+                "items": [{"sequence": 51}, {"sequence": 250}],
+                "has_more": True,
+            },
+            response["data"],
+        )
+
     async def test_join_and_rejoin_receive_shared_clock_and_completed_transcripts(self):
         class RecordingConversation:
             def __init__(self, **_kwargs):
@@ -194,6 +395,7 @@ class RealtimeMeetingReproTests(unittest.IsolatedAsyncioTestCase):
 
         manager = MEETING_SERVICE_RUNTIME.MeetingManager()
         manager._rooms.clear()
+        manager.set_transcript_history_store(_TranscriptHistory())
         with tempfile.TemporaryDirectory() as temp_dir:
             original_audio_dir = MEETING_SERVICE_RUNTIME.AUDIO_DIR
             MEETING_SERVICE_RUNTIME.AUDIO_DIR = temp_dir
@@ -254,6 +456,64 @@ class RealtimeMeetingReproTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("已经讨论过的内容", transcript["text"])
             self.assertTrue(transcript["is_final"])
             self.assertIn(transcript["elapsed_seconds"], range(89, 92))
+
+    async def test_rejoin_after_sequence_receives_only_missed_final_transcripts(self):
+        class RecordingConversation:
+            def __init__(self, **_kwargs):
+                pass
+
+            def connect(self):
+                pass
+
+            def update_session(self, **_kwargs):
+                pass
+
+            def end_session(self):
+                pass
+
+            def close(self):
+                pass
+
+        manager = MEETING_SERVICE_RUNTIME.MeetingManager()
+        manager._rooms.clear()
+        manager.set_transcript_history_store(_TranscriptHistory())
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_audio_dir = MEETING_SERVICE_RUNTIME.AUDIO_DIR
+            MEETING_SERVICE_RUNTIME.AUDIO_DIR = temp_dir
+            try:
+                manager.create_room("meeting-incremental")
+                for number in range(1, 4):
+                    manager.broadcast_transcript(
+                        "meeting-incremental",
+                        1,
+                        "A",
+                        f"line-{number}",
+                        is_final=True,
+                    )
+                loop = _load_loop(
+                    RecordingConversation,
+                    manager,
+                    user_id=2,
+                    username="B",
+                )
+                websocket = _FakeWebSocket(
+                    [{"type": "websocket.disconnect"}], receive_delay=0.02
+                )
+
+                await loop(
+                    websocket,
+                    "meeting-incremental",
+                    {"user_id": 2},
+                    last_sequence=2,
+                )
+            finally:
+                manager.end_meeting("meeting-incremental")
+                manager._rooms.clear()
+                MEETING_SERVICE_RUNTIME.AUDIO_DIR = original_audio_dir
+
+        state = next(message for message in websocket.sent if message["type"] == "meeting_state")
+        self.assertEqual([3], [item["sequence"] for item in state["transcripts"]])
+        self.assertFalse(state["has_more_transcripts"])
 
     async def test_websocket_frames_produce_a_positioned_pcm_recording(self):
         class RecordingConversation:
@@ -500,7 +760,6 @@ class MeetingCallbackIdentityTests(unittest.TestCase):
                 self.current_websocket = new_websocket
                 self.transcripts = []
                 self.speech_events = []
-                self.persisted = []
 
             def is_current_connection(self, _meeting_id, _user_id, websocket):
                 return websocket is self.current_websocket
@@ -511,10 +770,6 @@ class MeetingCallbackIdentityTests(unittest.TestCase):
 
             def broadcast_speech_event(self, *args, **kwargs):
                 self.speech_events.append((args, kwargs))
-                return True
-
-            def add_transcript_line(self, *args, **kwargs):
-                self.persisted.append((args, kwargs))
                 return True
 
         callback_class = _load_meeting_callback_class()
@@ -544,17 +799,49 @@ class MeetingCallbackIdentityTests(unittest.TestCase):
         old_callback.on_event({"type": "input_audio_buffer.speech_started"})
         self.assertEqual([], manager.transcripts)
         self.assertEqual([], manager.speech_events)
-        self.assertEqual([], manager.persisted)
 
         new_callback.on_event({"type": "input_audio_buffer.speech_started"})
         new_callback.on_event(completed)
         self.assertEqual(1, len(manager.transcripts))
         self.assertEqual(1, len(manager.speech_events))
-        self.assertEqual(1, len(manager.persisted))
         self.assertIs(
             new_websocket,
             manager.transcripts[0][1]["source_websocket"],
         )
+
+    def test_completed_transcript_carries_speech_start_for_redis_history(self):
+        websocket = object()
+
+        class Manager:
+            def __init__(self):
+                self.transcripts = []
+
+            def is_current_connection(self, *_args):
+                return True
+
+            def broadcast_speech_event(self, *_args, **_kwargs):
+                return True
+
+            def broadcast_transcript(self, *args, **kwargs):
+                self.transcripts.append((args, kwargs))
+                return True
+
+        callback_class = _load_meeting_callback_class()
+        manager = Manager()
+        callback = callback_class(manager, "meeting-1", 1, "A", 100.0, websocket)
+
+        with patch.object(
+            time,
+            "time",
+            side_effect=[161.0, 165.0],
+        ):
+            callback.on_event({"type": "input_audio_buffer.speech_started"})
+            callback.on_event({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "结论",
+            })
+
+        self.assertEqual(61.0, manager.transcripts[0][1]["speech_start_seconds"])
 
 
 if __name__ == "__main__":

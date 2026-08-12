@@ -23,6 +23,7 @@
 - [15. MeetingRoom TURN 生产部署与跨网络无声排障](#15-meetingroom-turn-生产部署与跨网络无声排障)
 - [16. MeetingRoom 结束会议后合并音频发言顺序错乱](#16-meetingroom-结束会议后合并音频发言顺序错乱)
 - [17. MeetingRoom 会议时间不共享、加入或重进后实时转录为空](#17-meetingroom-会议时间不共享加入或重进后实时转录为空)
+- [18. MeetingRoom 长会议实时转录的增量恢复、Redis 分页与虚拟列表优化](#18-meetingroom-长会议实时转录的增量恢复redis-分页与虚拟列表优化)
 
 ---
 
@@ -2644,6 +2645,853 @@ npm.cmd run type-check
 - **MySQL 写入位于最终广播关键路径。** 这样保证“看见的最终内容可以恢复”，但数据库高延迟也会延迟最终广播。后续如果改成异步 outbox，必须保留可恢复和严格顺序语义。
 - **数据库自增 ID 是全局递增而非每会议从 1 开始。** cursor 只要求稳定、有序和可验证，不要求连续，也不应暴露为用户可理解的会议序号。
 - **共享计时是 UI 会议时钟，不是媒体逐样本时钟。** 录音的精确时间线仍由第 16 章的 `MPC1 startSample` 协议负责。
+
+---
+
+## 18. MeetingRoom 长会议实时转录的增量恢复、Redis 分页与虚拟列表优化
+
+> 本章记录第 17 章问题修复之后进行的长期性能优化。当前实现采用本章描述的数据边界：**会议进行期间最终转录完整保存在 Redis，Python 内存只保留最新 200 条，不逐条写入 MySQL；会议结束时才把 Redis 完整历史一次性写入 `Transcription.realtime_asr_text`。** 因此，本章方案取代第 17 章中“每条最终转录实时写 MySQL、Redis 只做热缓存”的旧方案。
+
+### 18.1 优化起因
+
+第 17 章首先解决了两个直接影响使用的问题：
+
+1. 后加入用户的会议计时从 `00:00` 重新开始，没有使用同一场会议的共享起点。
+2. 新加入或重新进入会议时，加入前已经产生的最终转录没有恢复。
+
+初步恢复历史后，又出现了长会议场景下的性能风险。如果简单地在每次加入或重连时发送完整转录快照，会同时产生以下问题。
+
+#### 18.1.1 服务端内存无限增长
+
+原来的活跃会议房间使用普通 `list` 保存全部转录：
+
+```python
+transcript_history: list[dict]
+```
+
+会议持续数小时、多人持续发言时，这个列表会一直增长。每个会议都保留完整历史会增加 Python 进程内存占用，并延长复制快照和锁占用时间。
+
+#### 18.1.2 新加入和重连传输压力持续增加
+
+如果一场会议已经有数千条最终转录，新用户加入时发送完整数组，会导致：
+
+- WebSocket 初始消息过大；
+- JSON 序列化和反序列化耗时增加；
+- 弱网用户入会明显变慢；
+- 短暂断线也要重复下载已经拥有的内容；
+- 快照传输期间更容易与新到达的实时消息发生竞态。
+
+#### 18.1.3 前端一次渲染全部 DOM
+
+即使服务端能够快速返回数千条消息，前端如果使用普通 `v-for` 一次创建全部转录节点，也会产生较高的布局、绘制和内存成本。文本长度不固定，换行后的节点高度也不同，长列表滚动会逐渐变卡。
+
+#### 18.1.4 离开后内存历史不可依赖
+
+用户离开后重新进入，甚至 backend 进程重启后，当前进程的会议内存都不能被当作完整历史来源。完整历史必须放在共享存储中，内存只能作为近期快速窗口。
+
+### 18.2 最终确认的数据边界
+
+本次优化明确了以下规则：
+
+1. 只持久化 `is_final=true` 的最终转录；ASR 中间结果只实时广播。
+2. 每条最终转录先写 Redis，Redis 成功后才广播给在线成员。
+3. Redis 保存会议进行期间的完整最终转录。
+4. Python 活跃房间内存使用有界队列，只保存最新 200 条。
+5. 新加入用户只收到最近 200 条，并从列表底部开始阅读。
+6. WebSocket 重连携带最后一个 `sequence`，优先只补断线期间的增量。
+7. 更早历史通过 HTTP 按 `before_sequence` 每页最多读取 200 条。
+8. 前端使用虚拟列表，只渲染视口附近的转录行。
+9. 会议进行期间不把每条消息写入 MySQL。
+10. 会议结束时从 Redis 读取完整历史，一次性写入 `Transcription.realtime_asr_text`。
+11. 只有 MySQL 写入成功后才删除 Redis；读取或写入失败时保留 Redis。
+12. Redis Key 默认保留 7 天并在每次最终转录写入时刷新 TTL，作为异常结束情况下的兜底清理机制。
+
+整体数据流为：
+
+```text
+DashScope 最终转录
+        │
+        ▼
+Redis Lua 原子追加并生成 sequence
+        │
+        ├── 写入失败：重试，最终失败则不广播
+        │
+        ▼
+Python deque 保存最新 200 条
+        │
+        ▼
+向在线成员实时广播
+        │
+        ├── 首次加入：Redis latest 200
+        ├── 自动重连：Redis since(last_sequence)
+        └── 上滑翻页：Redis before(before_sequence, 200)
+
+会议结束
+        │
+        ▼
+Redis all → 格式化完整历史 → MySQL realtime_asr_text
+        │
+        ├── MySQL 失败：保留 Redis
+        └── MySQL 成功：删除 Redis
+```
+
+#### 18.2.1 新旧版本总体对比
+
+为了避免把“最初故障版本”“第 17 章过渡设计”和“第 18 章当前实现”混为一谈，可以把演进过程分成三个阶段：
+
+```text
+最初故障版本
+  Python 内存保存完整历史
+  → 新加入/重进依赖当前进程内存
+  → 会议结束后一次性写 MySQL
+
+第 17 章过渡设计
+  每条最终转录实时写 MySQL
+  → Redis 只保存近期热窗口
+  → MySQL 在会议进行期间就是完整事实来源
+
+第 18 章当前实现
+  每条最终转录实时写 Redis
+  → Python 内存只保存最新 200 条
+  → 会议结束时一次性写 MySQL
+```
+
+当前代码采用第三种方案。详细对比如下：
+
+| 对比维度 | 最初故障版本 | 第 17 章过渡设计 | 第 18 章当前实现 |
+|---|---|---|---|
+| 会议进行期间的完整历史 | Python 房间内存 | MySQL 分段记录 | Redis Sorted Set |
+| Python 内存 | 普通 `list`，随会议无限增长 | 仍需要近期窗口 | `deque(maxlen=200)`，固定上限 |
+| Redis 定位 | 没有完整历史能力 | 最多约 5000 条的热缓存 | 保存会议进行期间全部最终转录 |
+| MySQL 写入时机 | 会议结束时一次性写入 | 每条最终转录实时写入 | 会议结束时一次性写入 |
+| 新用户加入 | 依赖当前进程已有内存，容易为空或全量发送 | 从 MySQL/Redis 查询最近页 | Redis 只返回最近 200 条 |
+| 短断线重连 | 重新获取完整快照 | 根据 cursor 查询数据库或缓存 | 根据 `last_sequence` 只返回缺失增量 |
+| 长断线恢复 | 快照越来越大 | cursor 前后分页 | 最新增量最多 200 条，sequence 缺口继续分页 |
+| 更早历史 | 没有稳定分页边界 | `before_cursor` / `after_cursor` | `before_sequence`，每页最多 200 条 |
+| 最终转录顺序 | Python 本地计数或到达顺序 | MySQL 自增 ID / cursor | Redis Lua 原子 `INCR` 生成 sequence |
+| 多线程回调乱序 | 容易受线程完成顺序影响 | 数据库 ID 提供顺序 | 按 Redis sequence 重新排序内存窗口 |
+| 重试幂等 | 没有可靠身份 | 依赖数据库写入设计 | UUID token + Redis Lua 去重 |
+| 持久化与广播顺序 | 可能先广播、后保存 | MySQL 成功后广播 | Redis 成功后广播 |
+| Redis 写入失败 | 不适用或只影响缓存 | 可回退 MySQL | 重试后仍失败则不广播最终消息 |
+| MySQL 压力 | 会中低、结束时集中 | 每句都产生数据库写入 | 会中无逐句写入，结束时集中一次写入 |
+| backend 重启后的转录恢复 | 当前进程内存丢失 | 可从 MySQL 恢复 | 活跃历史可从 Redis 恢复 |
+| 首屏前端数据量 | 可能是全部 N 条 | 最近页 | 最多 200 条 |
+| 前端 DOM | 普通列表可能创建全部节点 | 取决于页面实现 | 动态虚拟列表只渲染视口附近节点 |
+| 会议结束后的最终存储 | `realtime_asr_text` | 分段表及后续聚合 | `Transcription.realtime_asr_text` |
+| 主要代价 | 内存、传输和 DOM 随 N 增长 | MySQL 持续写压力、链路更复杂 | Redis 必须具备可靠持久化和足够容量 |
+
+#### 18.2.2 关键复杂度变化
+
+设一场会议已经产生 `N` 条最终转录，客户端断线期间新增 `D` 条，虚拟列表视口附近需要渲染 `V` 条，则关键开销变化为：
+
+| 操作 | 旧版本 | 当前版本 |
+|---|---:|---:|
+| Python 单会议转录内存 | `O(N)` | `O(200)` |
+| 新用户首屏传输 | `O(N)` | `O(min(N, 200))` |
+| 短断线第一次增量传输 | `O(N)` | `O(min(D, 200))` |
+| 单次向前分页 | 不支持或全量 | `O(min(剩余历史, 200))` |
+| 首屏转录 DOM 数量 | `O(N)` | `O(V)` |
+| Redis 会议中历史占用 | 无完整历史 | `O(N)` |
+| MySQL 会议中写入次数 | 0 或每句一次，取决于过渡方案 | 0 |
+| MySQL 会议结束写入次数 | 1 | 1 |
+
+例如一场会议已经有 10000 条最终转录，某客户端只断线漏掉 20 条：
+
+```text
+旧全量恢复：
+  重新传输约 10000 条
+  页面可能重新处理或渲染大量已有内容
+
+当前增量恢复：
+  last_sequence 指向断线前最后一条
+  首次只返回新增的约 20 条
+  Python 房间内存始终最多 200 条
+  Redis 继续保存完整 10000 条，供分页和会后落库
+```
+
+如果是第一次加入，同样的 10000 条历史只发送最近 200 条。用户确实上滑时，才继续按 200 条一页读取，因此成本从“进入会议时一次性支付”改为“按用户实际阅读需求分摊”。
+
+#### 18.2.3 新版本没有消除的成本
+
+当前方案不是把完整历史凭空消除，而是把不同成本放到了更适合的位置：
+
+- 完整历史从 Python 进程内存转移到 Redis；
+- 首屏全量传输改为按需分页；
+- 全量 DOM 改为虚拟 DOM 窗口；
+- 会中逐句 MySQL 写入改为会议结束时一次性迁移；
+- 本地 sequence 改为 Redis 原子 sequence；
+- Redis 成为会中事实来源，因此必须配置持久化、高可用和容量监控；
+- 会议结束时仍需要读取完整历史，极端超长会议未来可能需要流式读取或分块归档。
+
+也就是说，新版本优化的是**活跃会议关键路径、首屏延迟和浏览器渲染成本**，并通过明确的 Redis → MySQL 交接边界保证数据一致性，而不是简单删除完整历史。
+
+### 18.3 Redis 完整历史设计
+
+实现文件：
+
+```text
+backend/services/transcript_history_store.py
+```
+
+`TranscriptHistoryStore` 是会议业务与 Redis 之间的存储边界。会议管理器不直接拼接 Redis Key，也不直接编写 ZSET 查询。
+
+#### 18.3.1 Redis Key
+
+每场会议使用三个 Key：
+
+```text
+meeting:transcripts:{<meeting_id>}:sequence
+meeting:transcripts:{<meeting_id>}:history
+meeting:transcripts:{<meeting_id>}:dedupe
+```
+
+| Key | 类型 | 作用 |
+|---|---|---|
+| `sequence` | String | 为会议内最终转录生成单调递增序号 |
+| `history` | Sorted Set | 保存完整结构化转录，score 等于 sequence |
+| `dedupe` | Hash | 保存一次逻辑追加的幂等令牌及其 sequence |
+
+Key 中的 `{<meeting_id>}` 是 Redis Cluster Hash Tag。三个 Key 会落到同一个 cluster slot，使 Lua 脚本可以原子操作它们。
+
+#### 18.3.2 结构化消息
+
+Redis 保存 JSON，而不是已经格式化的显示字符串：
+
+```json
+{
+  "type": "transcript",
+  "sequence": 125,
+  "speaker_id": 8,
+  "speaker_name": "张三",
+  "text": "这是最终识别文本",
+  "is_final": true,
+  "speech_start_seconds": 90.5,
+  "elapsed_seconds": 94
+}
+```
+
+保留结构化字段的原因是：
+
+- `sequence` 可用于排序、去重和分页；
+- 前端不需要解析字符串；
+- 会议结束时仍能生成原有的 `realtime_asr_text` 格式；
+- 后续如果增加检索、导出或按说话人过滤，不需要迁移字符串协议。
+
+#### 18.3.3 Lua 原子追加
+
+一次最终转录追加在 Lua 中完成：
+
+```text
+HGET dedupe <append_token>
+    ├── 已存在：按原 sequence 返回之前的 ZSET 记录
+    └── 不存在：
+          INCR sequence
+          → 把 sequence 写入消息 JSON
+          → ZADD history <sequence> <json>
+          → HSET dedupe <append_token> <sequence>
+          → 刷新三个 Key 的 TTL
+          → 返回保存后的 JSON
+```
+
+这保证了“分配 sequence”和“保存历史”不可被其他线程或进程插入，所有客户端看到的顺序都以 Redis 返回的 sequence 为准。
+
+#### 18.3.4 模糊超时下的幂等重试
+
+Redis 调用失败不一定表示命令没有执行。例如：
+
+```text
+Redis 已提交成功
+→ 网络在返回响应前中断
+→ backend 收到 TimeoutError
+→ backend 重试
+```
+
+如果重试直接再次执行 `INCR + ZADD`，同一句话会保存两次。为此，`append_final()` 在进入重试循环前生成一次 UUID `append_token`，同一次逻辑追加的所有重试复用该令牌。
+
+默认重试参数：
+
+```python
+retry_attempts = 3
+retry_delays = (0.05, 0.2)
+```
+
+即第一次失败后等待 50ms，第二次失败后等待 200ms，第三次仍失败时向上传播异常。
+
+`dedupe` Hash 只保存 token 到 sequence 的映射，不复制正文，避免为幂等性额外保存一份完整转录文本。
+
+#### 18.3.5 读取方法
+
+存储层提供以下查询：
+
+| 方法 | 用途 | 最大返回量 |
+|---|---|---|
+| `latest(meeting_id)` | 新加入时读取最近历史 | 200 |
+| `since(meeting_id, after_sequence)` | 重连后读取缺失增量 | 200 |
+| `before(meeting_id, before_sequence)` | 上滑读取更早历史 | 200 |
+| `all(meeting_id)` | 会议结束时读取完整历史 | 不限制 |
+| `all_formatted(meeting_id)` | 生成 MySQL 原有文本行 | 不限制 |
+
+`before()` 和 `since()` 内部多读取一条，用于计算 `has_more`，对外仍只返回配置的页大小。
+
+例如会议已有 450 条：
+
+```text
+before_sequence=251, limit=200
+→ 返回 sequence 51～250
+→ has_more=true
+```
+
+如果重连客户端最后拥有 sequence 248：
+
+```text
+since(after_sequence=248)
+→ 需要恢复 202 条
+→ 单次只返回最新的 sequence 251～450
+→ has_more=true
+```
+
+前端由 sequence 检测到 `249～250` 的缺口后，再通过向前分页补齐。
+
+#### 18.3.6 TTL 和删除
+
+默认 TTL：
+
+```text
+7 × 24 × 3600 秒
+```
+
+每次写入最终转录时刷新三个 Key 的 TTL。读取不会刷新 TTL。正常会议结束后会主动删除三个 Key；TTL 用于异常退出或结束流程未完成时的最终兜底清理。
+
+### 18.4 Python 内存窗口改为有界队列
+
+实现文件：
+
+```text
+backend/services/meeting_service.py
+```
+
+活跃房间增加统一常量：
+
+```python
+TRANSCRIPT_MEMORY_WINDOW = 200
+```
+
+历史容器改为：
+
+```python
+transcript_history: deque[dict] = field(
+    default_factory=lambda: deque(maxlen=TRANSCRIPT_MEMORY_WINDOW)
+)
+```
+
+当第 201 条进入时，`deque` 自动移除最旧的一条。因此：
+
+- Redis 中仍然有完整 201 条；
+- Python 内存中只保留 sequence 2～201；
+- 无需使用代价较高的 `list.pop(0)`；
+- 单个活跃会议的转录内存有明确上限。
+
+旧的以下字段和方法已经删除：
+
+```text
+MeetingRoom.transcript_lines
+MeetingRoom.next_transcript_sequence
+MeetingManager.add_transcript_line()
+MeetingManager.get_transcript_lines()
+```
+
+sequence 不再由某个 Python 进程生成，而由 Redis 生成，所以 backend 重启或多个回调线程并发时仍有统一顺序。
+
+### 18.5 最终转录先持久化再广播
+
+涉及文件：
+
+```text
+backend/services/meeting_callback.py
+backend/services/meeting_service.py
+```
+
+DashScope 最终识别事件为：
+
+```text
+conversation.item.input_audio_transcription.completed
+```
+
+回调先计算：
+
+```python
+end_elapsed = time.time() - room_started_at
+start_elapsed = speech_start_elapsed or end_elapsed
+```
+
+然后把起止时间传给 `MeetingManager.broadcast_transcript()`。
+
+最终消息的执行顺序是：
+
+1. 在会议锁内确认消息来自该用户当前有效的 WebSocket，拒绝旧连接迟到回调。
+2. 计算 `elapsed_seconds` 和 `speech_start_seconds`。
+3. 释放会议锁，避免 Redis 网络 I/O 长时间阻塞房间操作。
+4. 调用 `TranscriptHistoryStore.append_final()`。
+5. Redis 返回包含 sequence 的权威消息。
+6. 重新取得会议锁，确认房间仍存在且没有进入 ending 状态。
+7. 把消息加入 `deque(maxlen=200)`。
+8. 向当前在线参与者广播。
+
+如果 Redis 经过重试仍写入失败，最终消息不会广播：
+
+```text
+Redis 写入失败
+→ 记录异常日志
+→ return False
+→ 不进入内存历史
+→ 不向前端广播最终结果
+```
+
+这是“一致性优先”的选择。否则在线用户可能看见一条消息，但重进后 Redis 无法恢复它。
+
+ASR 中间结果继续直接广播，但不会进入 Redis、内存历史或 MySQL。中间结果可能被识别服务反复修改，不适合作为可恢复历史。
+
+#### 18.5.1 并发回调顺序
+
+不同用户的 ASR 回调可能在不同线程中运行。Redis 分配 sequence 后，线程重新取得 Python 会议锁的顺序不一定和 sequence 一致。
+
+因此每次加入最终消息后，内存窗口按 sequence 排序，并再次截取最新 200 条：
+
+```python
+ordered = sorted(
+    room.transcript_history,
+    key=lambda item: item.get("sequence", 0),
+)
+```
+
+最终顺序以 Redis sequence 为准，而不是以线程完成顺序为准。
+
+### 18.6 新加入和重连恢复
+
+实现文件：
+
+```text
+backend/services/meeting_service.py
+backend/app/api/v1/meeting.py
+```
+
+#### 18.6.1 首次加入
+
+客户端第一次建立 WebSocket 时没有 `last_sequence`。服务端调用：
+
+```python
+history_store.latest(meeting_id)
+```
+
+`meeting_state` 示例：
+
+```json
+{
+  "type": "meeting_state",
+  "started_at": 1723456789.0,
+  "elapsed_seconds": 5400,
+  "transcripts": [
+    {"sequence": 801, "text": "..."},
+    {"sequence": 802, "text": "..."}
+  ],
+  "has_more_transcripts": true
+}
+```
+
+`elapsed_seconds` 使用会议房间统一的 `started_at` 计算，所以后加入用户不会从零开始计时。
+
+如果返回的第一条 sequence 大于 1，则 `has_more_transcripts=true`，表示前面还有历史页。
+
+#### 18.6.2 WebSocket 自动重连
+
+WebSocket 接口增加可选参数：
+
+```text
+last_sequence >= 0
+```
+
+例如：
+
+```text
+/api/v1/meeting/ws/realtime
+  ?meeting_id=<MEETING_ID>
+  &token=<TOKEN>
+  &last_sequence=350
+```
+
+服务端调用：
+
+```python
+history_store.since(
+    meeting_id,
+    after_sequence=350,
+)
+```
+
+如果 Redis 最新为 370，只发送 sequence 351～370。客户端已经拥有的 1～350 不会重复传输。
+
+如果断线期间超过 200 条，只返回缺失范围中最新的 200 条并设置 `has_more_transcripts=true`。前端通过 sequence 检测中间缺口，再使用 HTTP 历史接口继续向前补齐。
+
+#### 18.6.3 快照与实时广播竞态
+
+WebSocket 连接先注册到会议房间，再读取 `meeting_state`。快照边界上新产生的最终转录可能：
+
+- 出现在快照中；
+- 通过实时广播到达；
+- 极端情况下在两个通道中都到达。
+
+服务端 sequence 和前端按 sequence 幂等合并共同解决这一竞态，不能再按文本内容去重，因为两句合法发言可能拥有完全相同的文本。
+
+#### 18.6.4 Redis 读取失败回退
+
+加入或重连读取 Redis 失败时，服务端记录异常并回退当前进程内存中的最新 200 条，使一次临时 Redis 故障不直接阻止用户进入会议。
+
+这个回退只能提供近期窗口，不能代替 Redis 完整历史。Redis 恢复后，后续分页和重连仍以 Redis 为准。
+
+### 18.7 更早历史分页接口
+
+接口：
+
+```http
+GET /api/v1/meeting/{meeting_id}/transcripts
+    ?before_sequence=<SEQUENCE>
+    &limit=200
+```
+
+参数限制：
+
+| 参数 | 限制 | 含义 |
+|---|---|---|
+| `before_sequence` | `>= 1`，必填 | 读取该序号之前的内容 |
+| `limit` | `1～200`，默认 200 | 单页大小 |
+
+响应：
+
+```json
+{
+  "status_code": 200,
+  "data": {
+    "items": [
+      {"sequence": 51, "text": "..."},
+      {"sequence": 250, "text": "..."}
+    ],
+    "has_more": true
+  }
+}
+```
+
+接口先通过 `MeetingDao.get_by_id()` 验证当前用户属于该会议，并要求会议仍为 `ACTIVE`，避免通过猜测 meeting ID 越权读取实时会议内容。
+
+当前 Redis 客户端是同步接口，因此 FastAPI 路由使用：
+
+```python
+await asyncio.to_thread(...)
+```
+
+避免同步 Redis I/O 阻塞事件循环。
+
+### 18.8 前端默认置底和虚拟列表
+
+涉及文件：
+
+```text
+frontend/src/views/MeetingRoomView.vue
+frontend/src/utils/meetingRealtime.ts
+frontend/src/api/modules/meeting.ts
+frontend/src/api/types.ts
+```
+
+#### 18.8.1 第一次恢复后置底
+
+第一次收到 `meeting_state` 后，前端合并最终转录，并在下一次 DOM 更新后执行：
+
+```text
+scrollToItem(lastIndex, "end")
+```
+
+用户进入会议时首先看到时间最近的消息，而不是历史窗口中最旧的一条。
+
+如果用户仍在底部，新到达的实时消息会继续自动跟随。如果用户已经上滑阅读历史，则不强制拉回底部。
+
+#### 18.8.2 上滑分页
+
+当虚拟列表的 `scrollOffset <= 80` 时触发加载：
+
+```text
+优先找到当前 sequence 的第一个中间缺口
+→ 否则使用当前最早 sequence
+→ 请求 before_sequence 之前的 200 条
+→ 按 sequence 合并和去重
+```
+
+这既支持普通的“从最近页逐步向前翻”，也支持长时间断线后补齐中间缺口。
+
+#### 18.8.3 保持阅读位置
+
+向数组头部插入旧消息会改变滚动内容总高度。如果不修正 offset，用户看到的内容会突然跳走。
+
+当前实现只统计真正插入在原第一条消息之前的新行，并计算：
+
+```text
+新 offset = 旧 offset + 新增前置行的估算高度总和
+```
+
+补“中间缺口”时，不会把插入到列表中部的行错误计入前置高度，避免视口被推得过远。
+
+#### 18.8.4 虚拟渲染
+
+转录区使用 Element Plus `DynamicSizeList`：
+
+- `total` 等于当前已加载的最终转录加实时中间转录数量；
+- `cache=5`，只渲染视口附近少量额外行；
+- 根据文本长度和可用宽度估算动态行高；
+- `ResizeObserver` 监听转录视口大小，宽度显著变化时重建尺寸缓存；
+- 完整消息仍保留在前端数组中，但不会全部变成 DOM 节点。
+
+分页降低网络和单次合并压力，虚拟列表降低 DOM、布局和绘制压力，两者需要同时存在。
+
+### 18.9 会议结束时一次性写 MySQL
+
+实现文件：
+
+```text
+backend/app/api/v1/meeting.py
+```
+
+旧流程依赖内存完整列表，必须在 `end_meeting()` 移除房间之前读取历史。现在完整历史位于 Redis，所以结束流程调整为：
+
+```text
+广播 meeting_ended
+→ 关闭 WebSocket、收集录音并移除内存房间
+→ 从 Redis 读取完整最终转录
+→ 转换为 realtime_asr_text 原有格式
+→ TranscriptionDao.add() 写入 MySQL
+→ MySQL 成功后删除 Redis
+```
+
+格式化结果保持现有字段兼容性：
+
+```text
+[01:01 ~ 01:05] [A]: 第一项结论
+[61:01 ~ 61:05] [B]: 第二项结论
+```
+
+无论会议是否需要生成纪要，`Transcription` 都会接收完整的 `realtime_asr_text`：
+
+- 不生成纪要时，状态直接设为 `COMPLETE`；
+- 生成纪要时，状态设为 `PENDING`，随后提交 Celery 任务。
+
+会议进行期间不会为每条实时转录写 MySQL，避免长会议产生持续数据库写压力。
+
+#### 18.9.1 Redis 读取失败
+
+```text
+Redis all 读取失败
+→ 异常向上传播
+→ 不写入空的 MySQL 记录
+→ 不删除 Redis
+```
+
+不能捕获异常后返回空列表，否则会把一次临时 Redis 故障误判为“本场会议没有转录”。
+
+#### 18.9.2 MySQL 写入失败
+
+```text
+Redis 读取成功
+→ TranscriptionDao.add() 失败
+→ 不执行 Redis delete
+```
+
+完整历史继续保留在 Redis 中，方便后续重试或人工恢复。
+
+#### 18.9.3 MySQL 写入成功
+
+```text
+Redis 读取成功
+→ MySQL 写入成功
+→ 删除 sequence、history、dedupe 三个 Key
+```
+
+删除时机体现“数据库接管成功后再清理临时存储”的原则。
+
+### 18.10 性能变化
+
+| 场景 | 优化前风险 | 优化后行为 |
+|---|---|---|
+| Python 活跃房间内存 | 随会议历史无限增长 | 每个会议最多缓存 200 条最终转录 |
+| 新用户加入 | 发送全量历史 | 只发送最近 200 条 |
+| 短暂断线 | 重发全部历史 | 只发送 `last_sequence` 之后的增量 |
+| 长时间断线 | 可能一次发送巨大消息 | 单次最多 200 条，缺口按页补齐 |
+| 查看更早内容 | 首屏携带全部历史 | 用户上滑时每页读取 200 条 |
+| 浏览器 DOM | 已加载多少就渲染多少 | 只渲染虚拟列表视口附近节点 |
+| 活跃会议 MySQL 写入 | 每句一次写入 | 会议结束时一次写入完整数组 |
+
+需要注意，前端已加载数组本身会随着用户不断上翻而增长；虚拟列表限制的是 DOM 数量和渲染成本，不是把已经加载的 JavaScript 数据再次裁剪到 200 条。这样用户上翻后仍能在当前页面中顺畅返回刚看过的内容。
+
+### 18.11 排障方法
+
+#### 18.11.1 新加入仍然没有最近 200 条
+
+依次检查：
+
+1. ASR 返回的是否为 `conversation.item.input_audio_transcription.completed`；中间结果不会保存。
+2. backend 日志是否出现“最终转录写入 Redis 失败”。
+3. WebSocket 第一批消息中是否有 `type=meeting_state`。
+4. `meeting_state.transcripts` 是否为空。
+5. Redis 中当前会议的 `history` ZSET 是否存在。
+6. backend 是否已经装配 `TranscriptHistoryStore(redis_client)`。
+
+受控环境中可检查：
+
+```text
+ZCARD meeting:transcripts:{<MEETING_ID>}:history
+ZRANGE meeting:transcripts:{<MEETING_ID>}:history -3 -1
+TTL meeting:transcripts:{<MEETING_ID>}:history
+```
+
+不要把 Redis 密码、完整敏感转录或 token 输出到公共日志。
+
+#### 18.11.2 重连后重复消息
+
+检查：
+
+- 重连 URL 是否携带当前最大的 `last_sequence`；
+- 快照和实时广播中的同一条记录是否拥有相同 sequence；
+- 前端是否通过 `mergeTranscriptHistory()` 按 sequence 去重；
+- Redis 是否发生过模糊超时，幂等 token 测试是否仍通过。
+
+不能按 `text` 去重，因为用户可能合法地重复说相同内容。
+
+#### 18.11.3 重连后缺少中间一段历史
+
+如果本地最后一条是 100，恢复页从 301 开始，说明断线期间超过 200 条。检查：
+
+1. `meeting_state.has_more_transcripts` 是否为 `true`。
+2. 前端 `findFirstTranscriptGap()` 是否识别到 sequence 301 前的缺口。
+3. 是否调用 `/transcripts?before_sequence=301&limit=200`。
+4. 返回页合并后是否继续检查剩余缺口。
+5. 没有补齐前，不要因为一次空增量快照错误清除已有的 `hasMoreTranscripts` 状态。
+
+#### 18.11.4 上滑加载后视口跳动
+
+检查：
+
+- 保存的是否为加载前虚拟列表 `scrollOffset`；
+- 只统计插入在原第一条之前的新行；
+- 中间缺口中的新行不能全部计入 prepend 高度；
+- 列表宽度变化后是否刷新虚拟列表尺寸缓存；
+- 行高估算是否和当前 CSS 文本宽度、字号接近。
+
+#### 18.11.5 会议结束后 MySQL 没有完整历史
+
+检查结束顺序：
+
+```text
+Redis read
+→ TranscriptionDao.add
+→ Redis delete
+```
+
+再检查：
+
+1. Redis 读取是否抛出异常；
+2. `TranscriptionDao.add()` 是否成功；
+3. `realtime_asr_text` 是否是完整列表；
+4. 是否在 MySQL 成功前错误删除了 Redis；
+5. Redis Key 是否因会议超过 7 天且长时间没有最终转录而过期。
+
+### 18.12 测试与验证
+
+#### 18.12.1 Redis 存储契约
+
+测试文件：
+
+```text
+backend/test/test_transcript_history_store.py
+```
+
+覆盖：
+
+- 临时 Redis 故障重试；
+- Redis 已提交但响应丢失时不重复追加；
+- Redis 保存完整历史，latest 只返回最近 200 条；
+- `before` 向前分页顺序和 `has_more`；
+- `since` 的短断线和长断线恢复；
+- 会议结束格式化完整 MySQL 内容；
+- 成功落库后的 Key 清理。
+
+#### 18.12.2 MeetingManager 内存和顺序
+
+测试文件：
+
+```text
+backend/test/test_meeting_manager_reconnect.py
+```
+
+覆盖：
+
+- 第 201 条进入后内存窗口只保留 sequence 2～201；
+- Redis 仍保留完整 201 条；
+- 并发回调按 Redis sequence 排序；
+- 新进程内存为空时从 Redis 恢复最新窗口。
+
+#### 18.12.3 加入、重连、分页和结束会议
+
+测试文件：
+
+```text
+backend/test/test_realtime_meeting_repro.py
+```
+
+覆盖：
+
+- 后加入用户收到共享会议时间和已有最终转录；
+- 重新加入后恢复历史；
+- 携带 `last_sequence` 时只返回缺失增量；
+- HTTP 分页正确传递 `before_sequence` 和 `limit`；
+- 结束会议先读取 Redis、再写 MySQL、最后删除 Redis；
+- MySQL 失败时保留 Redis；
+- Redis 读取失败时不写空 MySQL；
+- 最终转录保存正确的发言开始时间。
+
+Windows PowerShell：
+
+```powershell
+backend\.venv\Scripts\python.exe -m unittest `
+  backend.test.test_transcript_history_store `
+  backend.test.test_meeting_manager_reconnect `
+  backend.test.test_realtime_meeting_repro
+
+cd frontend
+npm.cmd run test:realtime-meeting
+npm.cmd run type-check
+npm.cmd run build
+```
+
+### 18.13 生产验收矩阵
+
+| 场景 | 预期结果 |
+|---|---|
+| A 第一个进入会议 | 会议时间从约 `00:00` 开始，最终转录写入 Redis |
+| B 在第 90 秒进入 | 时间约为 `01:30`，显示最近最多 200 条并自动置底 |
+| B 短暂断网后重连 | URL 带 `last_sequence`，只补断线期间的增量 |
+| B 长时间断网且缺失超过 200 条 | 先收到最新 200 条，随后上滑补齐中间缺口 |
+| 历史超过 200 条 | Python 内存仍为 200 条，Redis ZSET 数量继续增长 |
+| 用户上滑查看历史 | 每次加载最多 200 条，当前阅读位置不明显跳动 |
+| 新实时消息到达且用户在底部 | 列表自动跟随到最新消息 |
+| 新实时消息到达且用户在阅读旧历史 | 不强制把用户拉回底部 |
+| Redis 短暂写入失败后恢复 | 同一最终转录只保存一次、只分配一个 sequence |
+| MySQL 结束落库失败 | Redis 完整历史仍然存在 |
+| MySQL 结束落库成功 | `realtime_asr_text` 完整，Redis 三个 Key 被删除 |
+
+### 18.14 已知边界和后续加固
+
+- **Redis 是会议进行期间完整最终转录的事实来源。** 生产 Redis 应配置合适的 AOF/RDB、备份和高可用。如果 Redis 发生不可恢复的数据丢失，会议结束前 MySQL 还没有逐条副本。
+- **7 天 TTL 是异常数据清理上限，不是永久保留策略。** 正常会议会在结束落库成功后立即清理 Redis。
+- **共享会议时钟仍在 `MeetingManager` 进程内。** 转录可以从 Redis 跨进程恢复，但 `started_at`、WebSocket、参与者连接和录音句柄仍需要单 worker、粘性路由或后续外置房间状态。
+- **只恢复最终转录。** 断线前的中间转录有意丢弃，后续最终结果或新中间结果会重新建立正确显示。
+- **前端虚拟列表使用估算动态行高。** 极端长文本或特殊字体下如果出现轻微滚动偏差，可进一步接入实际行高测量缓存。
+- **会议结束是 Redis 到 MySQL 的一次性迁移。** 如果未来转录规模大到单次 `ZRANGE 0 -1` 和单字段写入也成为瓶颈，应改为流式读取、压缩归档或分段表，但必须保留“成功接管后再删除 Redis”的事务边界。
 
 ---
 

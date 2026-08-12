@@ -314,6 +314,12 @@ export interface MeetingStateMessage {
   started_at: number
   elapsed_seconds: number
   transcripts: TranscriptMessage[]
+  has_more_transcripts: boolean
+}
+
+export interface TranscriptHistoryPage {
+  items: TranscriptMessage[]
+  has_more: boolean
 }
 
 export interface SignalMessage {

@@ -65,6 +65,83 @@ export function mergeTranscriptHistory<T extends SequencedTranscript>(
   ]
 }
 
+export function getLastTranscriptSequence(
+  entries: readonly SequencedTranscript[],
+): number | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const sequence = entries[index].sequence
+    if (Number.isInteger(sequence)) return sequence as number
+  }
+  return null
+}
+
+/** Return the right-hand sequence of the first missing range, if any. */
+export function findFirstTranscriptGap(
+  entries: readonly SequencedTranscript[],
+): number | null {
+  let previous: number | null = null
+  for (const entry of entries) {
+    if (!Number.isInteger(entry.sequence)) continue
+    const sequence = entry.sequence as number
+    if (previous !== null && sequence > previous + 1) return sequence
+    previous = sequence
+  }
+  return null
+}
+
+/** Return only new rows that will be inserted before the current first row. */
+export function findTranscriptItemsBeforeFirst<T extends SequencedTranscript>(
+  current: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const firstSequence = current.find((entry) => Number.isInteger(entry.sequence))
+    ?.sequence
+  const knownSequences = new Set(
+    current
+      .map((entry) => entry.sequence)
+      .filter((sequence): sequence is number => Number.isInteger(sequence)),
+  )
+  return incoming.filter((entry) => {
+    if (!Number.isInteger(entry.sequence)) return firstSequence === undefined
+    const sequence = entry.sequence as number
+    return !knownSequences.has(sequence)
+      && (firstSequence === undefined || sequence < firstSequence)
+  })
+}
+
+/** Preserve an unfinished backward cursor when a reconnect has no new live rows. */
+export function mergeTranscriptHistoryAvailability(
+  currentHasMore: boolean,
+  serverHasMore: boolean,
+  entries: readonly SequencedTranscript[],
+): boolean {
+  if (currentHasMore) return true
+  if (!serverHasMore) return false
+  const earliestSequence = entries.find((entry) => Number.isInteger(entry.sequence))
+    ?.sequence
+  return findFirstTranscriptGap(entries) !== null
+    || (earliestSequence !== undefined && earliestSequence > 1)
+}
+
+/** Estimate a dynamic virtual row while keeping the full wrapped text visible. */
+export function estimateTranscriptItemHeight(
+  text: string,
+  charactersPerLine = 48,
+): number {
+  const lines = Math.max(1, Math.ceil((text || '').length / charactersPerLine))
+  return 76 + lines * 20
+}
+
+export function calculatePrependScrollOffset(
+  currentOffset: number,
+  prependedItemHeights: readonly number[],
+): number {
+  return Math.max(0, currentOffset) + prependedItemHeights.reduce(
+    (total, height) => total + Math.max(0, height),
+    0,
+  )
+}
+
 function wait(delayMs: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, delayMs))
 }

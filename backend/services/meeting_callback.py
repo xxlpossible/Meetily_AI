@@ -83,19 +83,29 @@ class MeetingCallback(OmniRealtimeCallback):
                 logger.info(f"[Meeting] Session created: {self.session_id} user={self.username}")
                 return
 
-            # 最终识别结果 → 广播 is_final=True，同时存入内存
+            # 最终识别结果 → Redis 持久化成功后广播 is_final=True
             if event_type == "conversation.item.input_audio_transcription.completed":
                 transcript = event.get("transcript", "")
-                self.manager.broadcast_transcript(
+                # 当前正在识别的句子的识别结束时间
+                end_elapsed = time.time() - self._room_started_at
+                # 当前正在识别的句子的识别开始时间
+                start_elapsed = (
+                    self._speech_start_elapsed
+                    if self._speech_start_elapsed is not None
+                    else end_elapsed
+                )
+                stored = self.manager.broadcast_transcript(
                     self.meeting_id,
                     self.user_id,
                     self.username,
                     transcript,
                     is_final=True,
+                    speech_start_seconds=start_elapsed,
+                    elapsed_seconds=end_elapsed,
                     source_websocket=self.websocket,
                 )
-                # 持久化完整文本到内存
-                self._persist_transcript(transcript)
+                if stored:
+                    self._speech_start_elapsed = None
                 return
 
             # 中间识别结果 → 广播 is_final=False
@@ -139,35 +149,3 @@ class MeetingCallback(OmniRealtimeCallback):
             logger.error(f"[Meeting] Failed to parse event: {str(message)[:200]}")
         except Exception as e:
             logger.error(f"[Meeting] Exception in on_event: {e}")
-
-    def _persist_transcript(self, transcript: str) -> None:
-        """将完整转录文本以 [MM:SS ~ MM:SS] [username]: text 格式存入内存。"""
-        try:
-            end_elapsed = time.time() - self._room_started_at
-            start_elapsed = self._speech_start_elapsed if self._speech_start_elapsed else end_elapsed
-            # 格式化为 [MM:SS]（从会议开始计算的经过时间）
-            start_str = self._format_elapsed(start_elapsed)
-            end_str = self._format_elapsed(end_elapsed)
-            # 组装文本
-            formatted = f"[{start_str} ~ {end_str}] [{self.username}]: {transcript}"
-            # 存入 MeetingManager 的内存
-            self.manager.add_transcript_line(
-                self.meeting_id,
-                formatted,
-                source_user_id=self.user_id,
-                source_websocket=self.websocket,
-            )
-            # logger.debug(f"[Meeting] 转录已持久化: {formatted[:80]}...")
-        except Exception as e:
-            logger.warning(f"[Meeting] 持久化转录失败: {e}")
-        finally:
-            # 重置句子开始时间
-            self._speech_start_elapsed = None
-
-    @staticmethod
-    def _format_elapsed(seconds: float) -> str:
-        """将秒数格式化为 MM:SS（从会议开始计算）。"""
-        total = int(seconds)
-        minutes = total // 60
-        secs = total % 60
-        return f"{minutes:02d}:{secs:02d}"

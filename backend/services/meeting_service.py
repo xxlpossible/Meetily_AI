@@ -15,11 +15,13 @@ import asyncio
 import os
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from fastapi import WebSocket
 from loguru import logger
+
 
 # 录音文件存放目录
 AUDIO_DIR = os.path.join(
@@ -28,6 +30,7 @@ AUDIO_DIR = os.path.join(
 )
 PCM_SAMPLE_WIDTH_BYTES = 2
 PCM_SAMPLE_RATE = 16000
+TRANSCRIPT_MEMORY_WINDOW = 200
 
 
 @dataclass
@@ -54,11 +57,10 @@ class MeetingRoom:
     # 录音信息注册表：user_id -> {user_id, username, audio_file_path, join_offset_seconds}
     # 即使参会者离开（从 participants 移除），录音记录仍保留，供会议结束时合并使用
     recordings: dict[int, dict] = field(default_factory=dict)
-    # 实时转录文本行（会议结束后持久化到 DB，内存临时存储）
-    transcript_lines: list[str] = field(default_factory=list)
     # 已完成的结构化实时转录，用于新加入者与重连客户端恢复会议现场。
-    transcript_history: list[dict] = field(default_factory=list)
-    next_transcript_sequence: int = 1
+    transcript_history: deque[dict] = field(
+        default_factory=lambda: deque(maxlen=TRANSCRIPT_MEMORY_WINDOW)
+    )
     # 每次参与者映射变化都会递增。延迟结束任务必须携带创建时的
     # generation，防止旧任务结束一次重连后已经变化的房间。
     generation: int = 0
@@ -83,6 +85,7 @@ class MeetingManager:
                     obj = super().__new__(cls)
                     obj._rooms: dict[str, MeetingRoom] = {}
                     obj._rooms_lock = threading.Lock()
+                    obj._transcript_history_store = None
                     obj._ensure_audio_dir()
                     cls._instance = obj
         return cls._instance
@@ -115,18 +118,81 @@ class MeetingManager:
         with self._rooms_lock:
             return self._rooms.get(meeting_id)
 
-    def get_state_snapshot(self, meeting_id: str) -> dict | None:
+    def set_transcript_history_store(self, store) -> None:
+        """Configure the durable final-transcript boundary."""
+        self._transcript_history_store = store
+
+    def get_transcript_page(
+        self, meeting_id: str, *, before_sequence: int, limit: int = 200
+    ):
+        store = self._transcript_history_store
+        if store is None:
+            raise RuntimeError("transcript history store is not configured")
+        return store.before(
+            meeting_id,
+            before_sequence=before_sequence,
+            limit=limit,
+        )
+
+    def get_all_transcript_lines(self, meeting_id: str) -> list[str]:
+        store = self._transcript_history_store
+        if store is None:
+            raise RuntimeError("transcript history store is not configured")
+        return store.all_formatted(meeting_id)
+
+    def delete_transcript_history(self, meeting_id: str) -> None:
+        store = self._transcript_history_store
+        if store is None:
+            raise RuntimeError("transcript history store is not configured")
+        store.delete(meeting_id)
+
+    def get_state_snapshot(
+        self, meeting_id: str, *, last_sequence: int | None = None
+    ) -> dict | None:
         """返回同一锁时刻下的会议时钟与已完成转录快照。"""
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
             if room is None or room.ending:
                 return None
-            return {
-                "type": "meeting_state",
-                "started_at": room.started_at,
-                "elapsed_seconds": max(0, int(time.time() - room.started_at)),
-                "transcripts": [dict(item) for item in room.transcript_history],
-            }
+            started_at = room.started_at
+            memory_history = [dict(item) for item in room.transcript_history]
+            history_store = self._transcript_history_store
+
+        if last_sequence is not None and history_store is not None:
+            try:
+                page = history_store.since(
+                    meeting_id, after_sequence=max(0, last_sequence)
+                )
+                transcripts = page.items
+                has_more = page.has_more
+            except Exception:
+                logger.exception(
+                    f"Redis 增量转录读取失败，回退内存窗口: meeting={meeting_id}"
+                )
+                transcripts = [
+                    item for item in memory_history
+                    if item.get("sequence", 0) > last_sequence
+                ]
+                has_more = False
+        elif history_store is not None:
+            try:
+                transcripts = history_store.latest(meeting_id)
+            except Exception:
+                logger.exception(
+                    f"Redis 最新转录读取失败，回退内存窗口: meeting={meeting_id}"
+                )
+                transcripts = memory_history
+            has_more = bool(transcripts and transcripts[0].get("sequence", 1) > 1)
+        else:
+            transcripts = memory_history
+            has_more = bool(transcripts and transcripts[0].get("sequence", 1) > 1)
+        return {
+            "type": "meeting_state",
+            "started_at": started_at,
+            "elapsed_seconds": max(0, int(time.time() - started_at)),
+            "transcripts": transcripts,
+            "has_more_transcripts": has_more,
+        }
 
     def add_participant(
         self,
@@ -487,37 +553,6 @@ class MeetingManager:
             conn.audio_file.write(data)
             return True
 
-    def add_transcript_line(
-        self,
-        meeting_id: str,
-        text: str,
-        *,
-        source_user_id: int | None = None,
-        source_websocket: WebSocket | None = None,
-    ) -> bool:
-        """向会议追加文本，并可拒绝旧 provider 的迟到结果。"""
-        with self._rooms_lock:
-            room = self._rooms.get(meeting_id)
-            if source_websocket is not None and (
-                source_user_id is None
-                or not self._is_current_connection_locked(
-                    room, source_user_id, source_websocket
-                )
-            ):
-                return False
-            if room and not room.ending:
-                room.transcript_lines.append(text)
-                return True
-        return False
-
-    def get_transcript_lines(self, meeting_id: str) -> list[str]:
-        """获取转录文本行列表（原始列表，不拼接）。"""
-        with self._rooms_lock:
-            room = self._rooms.get(meeting_id)
-            if room:
-                return list(room.transcript_lines)
-        return []
-
     # ------------------------------------------------------------------ #
     #  广播 / 信令路由（可被子线程回调调用）
     # ------------------------------------------------------------------ #
@@ -540,6 +575,8 @@ class MeetingManager:
         text: str,
         is_final: bool,
         *,
+        speech_start_seconds: float | None = None,
+        elapsed_seconds: float | None = None,
         source_websocket: WebSocket | None = None,
     ) -> bool:
         """向房间内所有参会者广播转写结果（带说话人标签）。"""
@@ -558,13 +595,51 @@ class MeetingManager:
                 return False
             if room is not None:
                 message["elapsed_seconds"] = max(
-                    0, int(time.time() - room.started_at)
+                    0,
+                    int(
+                        elapsed_seconds
+                        if elapsed_seconds is not None
+                        else time.time() - room.started_at
+                    ),
                 )
                 if is_final:
-                    message["sequence"] = room.next_transcript_sequence
-                    room.next_transcript_sequence += 1
-                    room.transcript_history.append(dict(message))
-            participants = list(room.participants.values()) if room else []
+                    message["speech_start_seconds"] = max(
+                        0,
+                        float(
+                            speech_start_seconds
+                            if speech_start_seconds is not None
+                            else message["elapsed_seconds"]
+                        ),
+                    )
+            history_store = self._transcript_history_store
+
+        if is_final:
+            if room is None or history_store is None:
+                logger.error(
+                    f"最终转录未持久化，拒绝广播: meeting={meeting_id} "
+                    f"history_store_configured={history_store is not None}"
+                )
+                return False
+            try:
+                message = history_store.append_final(meeting_id, message)
+            except Exception:
+                logger.exception(f"最终转录写入 Redis 失败: meeting={meeting_id}")
+                return False
+
+        with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if room is None or room.ending:
+                return False
+            if is_final:
+                room.transcript_history.append(dict(message))
+                if len(room.transcript_history) > 1:
+                    ordered = sorted(
+                        room.transcript_history,
+                        key=lambda item: item.get("sequence", 0),
+                    )
+                    room.transcript_history.clear()
+                    room.transcript_history.extend(ordered[-TRANSCRIPT_MEMORY_WINDOW:])
+            participants = list(room.participants.values())
         for conn in participants:
             self._send_to_participant(conn, message)
         return bool(participants)
