@@ -95,18 +95,9 @@
 **Step 5：配置安全组**
 
 在「网络和安全组」中，确保安全组规则包含以下入方向规则：
-
-| 端口 | 协议 | 来源 | 说明 |
-|------|------|------|------|
-| 22 | TCP | 0.0.0.0/0 | SSH 远程登录 |
-| 80 | TCP | 0.0.0.0/0 | HTTP（Nginx） |
-| 443 | TCP | 0.0.0.0/0 | HTTPS（如需） |
+![alt text](image.png)
 
 > ⚠️ **安全提示**：生产环境建议将 SSH（22）的源 IP 限制为你的办公/家庭 IP，避免被暴力破解。
-
-**Step 6：确认并创建**
-
-检查配置无误后，点击「确认下单」创建实例。约 1-2 分钟后实例进入「运行中」状态。
 
 ---
 
@@ -136,7 +127,7 @@ apt install -y curl wget git vim htop net-tools
 # 设置时区为中国标准时间
 timedatectl set-timezone Asia/Shanghai
 
-# 配置 swap（2核4G 建议 2GB swap，防止内存峰值 OOM）
+# 配置 swap（2核2G和2核4G都可以使用 2GB swap，防止内存峰值 OOM）
 fallocate -l 2G /swapfile
 chmod 600 /swapfile
 mkswap /swapfile
@@ -364,7 +355,7 @@ docker compose up -d --build
 
 ## 4. 安装 Docker 环境
 
-### 4.1 安装 Docker Engine
+### 4.1 安装 Docker Engine（购买服务器时已经预装，可以跳过）
 
 使用阿里云镜像加速安装（国内服务器推荐）：
 
@@ -463,6 +454,14 @@ cp .env.production .env
 vim .env
 ```
 
+如果还没有 Coturn 密钥，在项目目录执行：
+
+```bash
+mkdir -p .secrets
+openssl rand -hex 32 > .secrets/coturn_shared_secret
+chmod 600 .secrets/coturn_shared_secret
+```
+
 ### 5.2 必填配置项
 
 以下是**必须填写**的配置项（在 `.env` 中找到并替换）：
@@ -486,6 +485,20 @@ vim .env
 
 ```bash
 CORS_ORIGINS=http://meetily.example.com,https://meetily.example.com
+```
+
+将示例 IP 替换为真实 ECS 公网 IPv4：
+
+```ini
+# IP 测试阶段 Coturn realm 和 external-ip 均使用公网 IPv4。
+COTURN_REALM=<ECS公网IPv4>
+COTURN_EXTERNAL_IP=<ECS公网IPv4>
+WEBRTC_STUN_URLS=stun:<ECS公网IPv4>:3478
+WEBRTC_TURN_URLS=turn:<ECS公网IPv4>:3478?transport=udp,turn:<ECS公网IPv4>:3478?transport=tcp
+WEBRTC_REQUIRE_TURN=true
+COTURN_CREDENTIAL_TTL_SECONDS=86400
+COTURN_MIN_PORT=49152
+COTURN_MAX_PORT=50175
 ```
 
 ### 5.4 config.yaml 说明
