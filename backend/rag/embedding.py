@@ -110,6 +110,28 @@ class ChromaDBManager:
         )
         logger.info(f"成功往向量库中存入 {len(documents)} 条文档")
 
+    def upsert_documents(
+            self,
+            collection_name: str,
+            documents: list[str],
+            metadatas: list[dict] | None = None,
+            ids: list[str] | None = None,
+    ):
+        """Idempotently embed and store a batch of documents."""
+        if not documents:
+            return
+        if ids is None:
+            raise ValueError("upsert_documents requires stable ids")
+        embeddings = self.embedding_tool.get_embeddings(documents)
+        collection = self.get_or_create_collection(collection_name)
+        collection.upsert(
+            ids=ids,
+            embeddings=embeddings,
+            documents=documents,
+            metadatas=metadatas,
+        )
+        logger.info(f"成功向量 upsert {len(documents)} 条文档")
+
     def search(
         self,
         collection_name: str,

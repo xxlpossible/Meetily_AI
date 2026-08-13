@@ -22,6 +22,7 @@ _SECTION_META: dict[str, tuple] = {
     'dashscope':          ('DASHSCOPE',    ['api_key', 'workspace_id', 'base_url']),
     'rerank':             ('RERANK',       ['model', 'base_url', 'api_key']),
     'chat_model':         ('CHAT_MODEL',    ['model', 'base_url', 'api_key']),
+    'meeting_model':      ('MEETING_MODEL', ['model', 'base_url', 'api_key']),
     'rewrite_model':      ('REWRITE_MODEL', ['model', 'base_url', 'api_key']),
     'router_model':       ('ROUTER_MODEL',  ['model', 'base_url', 'api_key']),
     'embeddings':         ('EMBEDDINGS',    ['model', 'base_url', 'api_key']),
@@ -39,6 +40,8 @@ class Settings(BaseSettings):
     coturn_shared_secret: SecretStr | None = None
     coturn_shared_secret_file: str | None = None
     webrtc_require_turn: bool = False
+    meeting_chunk_character_limit: int = Field(default=12_000, ge=1_000)
+    meeting_chunk_overlap_segments: int = Field(default=1, ge=0, le=20)
     coturn_credential_ttl_seconds: int = Field(default=3600, ge=60, le=86_400)
 
     @staticmethod
@@ -122,6 +125,13 @@ class Settings(BaseSettings):
     def get_chat_model_config(self):
         prefix, fields = _SECTION_META['chat_model']
         return self._merge_env(self._get_section('chat_model'), prefix, fields)
+
+    def get_meeting_model_config(self):
+        """Meeting analysis model, falling back field-by-field to chat_model."""
+        prefix, fields = _SECTION_META['meeting_model']
+        meeting = self._merge_env(self._get_section('meeting_model'), prefix, fields)
+        chat = self.get_chat_model_config()
+        return {field: meeting.get(field) or chat.get(field) for field in fields}
 
     def get_rewrite_model_config(self):
         prefix, fields = _SECTION_META['rewrite_model']

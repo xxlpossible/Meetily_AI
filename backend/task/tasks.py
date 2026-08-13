@@ -1,8 +1,5 @@
 # task/tasks.py
 import os
-import re
-import uuid
-from typing import Any
 
 from langchain_core.documents import Document
 from loguru import logger
@@ -14,138 +11,219 @@ from core.database.models.knowledge_file import (
 )
 from core.database.models.transcription import Status, TranscriptionDao
 from agent.meeting.agent import MeetingAgent
+from agent.meeting.models import MeetingAnalysisRequest
+from agent.meeting.tools.asr import format_asr_output
 from utils.file_loader import FileLoader
 from services.document_service import get_knowledge_type
+from services import audio_service as audio_merger
+from services.meeting_indexing_service import MeetingIndexingService
+from services.meeting_processing_service import MeetingProcessingService
+from services.dashscope_file_asr import DashScopeASRService
 from rag.embedding import db_manager
 from rag.splitter import Splitter
+from core.storage.uploader import TmpFilesUploader
 
 from .celery_app import celery_app
 
 
-# ---------------------------------------------------------------------------
-# 辅助函数：解析主题分段文本
-# ---------------------------------------------------------------------------
-def _parse_theme_segmentation(theme_text: str) -> list[dict[str, str]]:
-    """
-    将 MeetingAgent 生成的主题分段文本按【主题名称】边界解析为列表。
-
-    输入格式示例：
-        【产品发布计划】
-        讨论了Q3发布计划...
-        【预算评审】
-        张三提出预算需要...
-
-    输出：
-        [
-            {"theme": "产品发布计划", "content": "讨论了Q3发布计划..."},
-            {"theme": "预算评审", "content": "张三提出预算需要..."},
-        ]
-    """
-    if not theme_text or not theme_text.strip():
+def _split_meeting_text(text: str) -> list[str]:
+    if not text.strip():
         return []
+    chunks = Splitter.split_documents([Document(page_content=text)])
+    return [chunk.page_content for chunk in chunks]
 
-    # 按【】边界拆分
-    segments = re.split(r'(?=【)', theme_text.strip())
-    result: list[dict[str, str]] = []
 
-    for seg in segments:
-        seg = seg.strip()
-        if not seg:
-            continue
-        # 提取主题名称：第一个【...】之间的内容
-        match = re.match(r'【(.+?)】\s*(.*)', seg, re.DOTALL)
-        if match:
-            theme_name = match.group(1).strip()
-            content = match.group(2).strip()
-            if theme_name and content:
-                result.append({"theme": theme_name, "content": content})
+@celery_app.task(
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 3},
+)
+def index_meeting_vectors(self, task_id: str):
+    """Index a completed meeting independently from analysis completion."""
+    from core.database.models.meeting import MeetingDao
 
+    meeting = MeetingDao.get_by_task_id(task_id)
+    if meeting is None:
+        raise ValueError(f"meeting not found for transcription task: {task_id}")
+    service = MeetingIndexingService(
+        meeting_repository=MeetingDao,
+        transcription_repository=TranscriptionDao,
+        vector_store=db_manager,
+        split_text=_split_meeting_text,
+    )
+    result = service.index(meeting.id)
+    logger.info(
+        "会议向量索引完成: meeting_id={} documents={}",
+        meeting.id,
+        result["document_count"],
+    )
     return result
 
 
-# ---------------------------------------------------------------------------
-# 辅助函数：会议内容向量入库
-# ---------------------------------------------------------------------------
-def _store_meeting_vectors(
-    result: dict[str, Any],
-    meeting_id: str | None,
-    sentences: list[str],
-) -> None:
-    """将会议转录结果（句子/分块/摘要/行动项/主题）写入向量数据库。"""
-    collection_name = f"collection_meeting_{meeting_id}"
-    db_manager.get_or_create_collection(name=collection_name)
-    logger.info(f"会议内容向量集合创建成功，集合名称：{collection_name}")
+@celery_app.task(
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 3},
+)
+def archive_meeting_audio(
+    self,
+    task_id: str,
+    meeting_id: str,
+    participants_info: list[dict],
+):
+    """Merge and upload realtime audio without blocking meeting analysis."""
+    existing_task = TranscriptionDao.get_by_id(task_id)
+    if existing_task is None:
+        raise ValueError(f"transcription task not found: {task_id}")
+    if existing_task.file_url:
+        return {
+            "status": "complete",
+            "meeting_id": meeting_id,
+            "file_url": existing_task.file_url,
+        }
 
-    # —— 1. 细粒度内容 ——
-    complete_text = result.get('complete_text', "")
-    chunks = Splitter.split_documents([Document(page_content=complete_text)])
-    chunk_page_contents = [chunk.page_content for chunk in chunks]
+    merged_path = None
+    try:
+        merged_path = audio_merger.merge(participants_info)
+        public_url = TmpFilesUploader.upload_from_temp_path(temp_path=merged_path)
+        task = TranscriptionDao.get_by_id(task_id)
+        if task is None:
+            raise ValueError(f"transcription task not found: {task_id}")
+        task.file_url = public_url
+        TranscriptionDao.update(task)
 
-    # 1.1 带时间戳的原始句子
-    if sentences:
-        prefixed_sentences = [f"[带时间戳的会议记录]{s}" for s in sentences]
-        db_manager.add_documents(
-            collection_name=collection_name,
-            documents=prefixed_sentences,
-            metadatas=[{"doc_type": "sentence"} for _ in sentences],
-            ids=[uuid.uuid4().hex for _ in sentences],
+        for participant in participants_info:
+            pcm_path = participant.get("audio_file_path")
+            if pcm_path and os.path.exists(pcm_path):
+                try:
+                    os.remove(pcm_path)
+                except OSError as exc:
+                    logger.warning("PCM 归档后清理失败: path={} error={}", pcm_path, exc)
+        logger.info("会议音频归档完成: meeting_id={}", meeting_id)
+        return {"status": "complete", "meeting_id": meeting_id, "file_url": public_url}
+    finally:
+        if merged_path and os.path.exists(merged_path):
+            os.remove(merged_path)
+
+
+def _mark_transcription_error(task_id: str, message: str) -> None:
+    from core.database.models.meeting import MeetingDao, MeetingStatus
+
+    task = TranscriptionDao.get_by_id(task_id)
+    if task is not None:
+        task.status = Status.ERROR.value
+        task.task_result = {"status": "complete_with_errors", "error_message": message}
+        TranscriptionDao.update(task)
+    meeting = MeetingDao.get_by_task_id(task_id)
+    if meeting is not None:
+        MeetingDao.update_status(meeting.id, MeetingStatus.ERROR.value)
+
+
+@celery_app.task(
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 3},
+)
+def submit_meeting_file_asr(self, task_id: str, public_url: str):
+    """Submit uploaded audio to ASR without occupying a worker while it runs."""
+    task = TranscriptionDao.get_by_id(task_id)
+    if task is None:
+        raise ValueError(f"transcription task not found: {task_id}")
+    existing_result = task.task_result or {}
+    existing_provider_task_id = existing_result.get("provider_task_id")
+    if existing_result.get("status") == "asr_waiting" and existing_provider_task_id:
+        poll_meeting_file_asr.apply_async(
+            args=[task_id, existing_provider_task_id, 0],
+            countdown=5,
         )
-        logger.info(f"sentence入库: {len(sentences)} 条")
+        return {
+            "status": "submitted",
+            "provider_task_id": existing_provider_task_id,
+        }
 
-    # 1.2 会议原文 chunk
-    if chunk_page_contents:
-        fine_metadatas: list[dict[str, Any]] = []
-        for i in range(len(chunk_page_contents)):
-            meta: dict[str, Any] = {"doc_type": "fine_chunk", "chunk_index": i}
-            if meeting_id:
-                meta["meeting_id"] = meeting_id
-            fine_metadatas.append(meta)
-        db_manager.add_documents(
-            collection_name=collection_name,
-            documents=chunk_page_contents,
-            metadatas=fine_metadatas,
-            ids=[uuid.uuid4().hex for _ in chunk_page_contents],
-        )
-        logger.info(f"会议原文 chunk 入库: {len(chunk_page_contents)} 条 (doc_type=fine_chunk)")
+    provider_task_id = DashScopeASRService().submit(
+        file_urls=[public_url],
+        language_hints=["zh", "en"],
+        diarization_enabled=True,
+    )
+    task.task_result = {
+        "status": "asr_waiting",
+        "provider_task_id": provider_task_id,
+    }
+    TranscriptionDao.update(task)
+    poll_meeting_file_asr.apply_async(
+        args=[task_id, provider_task_id, 0],
+        countdown=5,
+    )
+    return {"status": "submitted", "provider_task_id": provider_task_id}
 
-    # —— 2. 摘要级内容 ——
-    # 2.1 会议摘要
-    summary_text = result.get('summary', '')
-    if summary_text and summary_text.strip():
-        db_manager.add_documents(
-            collection_name=collection_name,
-            documents=[f"[会议总结 Summary]{summary_text.strip()}"],
-            metadatas=[{"doc_type": "summary"}],
-            ids=[uuid.uuid4().hex],
-        )
-        logger.info("会议摘要入库 (doc_type=summary)")
 
-    # 2.2 行动项
-    action_text = result.get('action', '')
-    if action_text and action_text.strip():
-        db_manager.add_documents(
-            collection_name=collection_name,
-            documents=[f"[会议待办事项、行动项 Action Items]{action_text.strip()}"],
-            metadatas=[{"doc_type": "action_items"}],
-            ids=[uuid.uuid4().hex],
-        )
-        logger.info("待办事项、行动项入库 (doc_type=action_items)")
+@celery_app.task(bind=True)
+def poll_meeting_file_asr(
+    self,
+    task_id: str,
+    provider_task_id: str,
+    attempt: int = 0,
+):
+    """Poll once and reschedule, freeing the worker between provider checks."""
+    task = TranscriptionDao.get_by_id(task_id)
+    if task is None:
+        raise ValueError(f"transcription task not found: {task_id}")
+    if task.status == Status.COMPLETE.value and (task.task_result or {}).get(
+        "status"
+    ) == "complete":
+        return task.task_result
 
-    # 2.3 主题分段
-    themes = _parse_theme_segmentation(result.get('theme_segmentation', ''))
-    if themes:
-        theme_docs: list[str] = []
-        theme_metas: list[dict[str, Any]] = []
-        for t in themes:
-            theme_docs.append(t["content"])
-            theme_metas.append({"doc_type": "theme_seg", "theme": t["theme"]})
-        db_manager.add_documents(
-            collection_name=collection_name,
-            documents=theme_docs,
-            metadatas=theme_metas,
-            ids=[uuid.uuid4().hex for _ in theme_docs],
+    try:
+        output = DashScopeASRService().fetch(provider_task_id)
+    except Exception as exc:
+        if attempt >= 239:
+            message = f"ASR polling failed until timeout: {exc}"
+            _mark_transcription_error(task_id, message)
+            return {"status": "complete_with_errors", "error_message": message}
+        poll_meeting_file_asr.apply_async(
+            args=[task_id, provider_task_id, attempt + 1],
+            countdown=5,
         )
-        logger.info(f"主题分段入库: {len(themes)} 个主题 (doc_type=theme_seg)")
+        logger.warning("ASR 查询暂时失败，将重试: task_id={} error={}", task_id, exc)
+        return {"status": "waiting", "provider_status": "FETCH_ERROR"}
+    provider_status = str(output.get("task_status", "")).upper()
+    if provider_status == "SUCCEEDED":
+        transcript = format_asr_output(output)
+        from core.database.models.meeting import MeetingDao
+
+        service = MeetingProcessingService(
+            transcription_repository=TranscriptionDao,
+            meeting_repository=MeetingDao,
+            agent_factory=MeetingAgent,
+            enqueue_indexing=lambda finished_task_id: index_meeting_vectors.delay(
+                finished_task_id
+            ),
+        )
+        return service.process(
+            task_id,
+            request=MeetingAnalysisRequest.from_transcript(
+                sentences_with_time=transcript["sentences_with_time"],
+                complete_text=transcript["complete_text"],
+            ),
+        )
+    if provider_status in {"FAILED", "CANCELED", "UNKNOWN"}:
+        message = f"ASR provider task ended with status {provider_status}"
+        _mark_transcription_error(task_id, message)
+        return {"status": "complete_with_errors", "error_message": message}
+    if attempt >= 239:
+        message = "ASR provider task timed out after 20 minutes"
+        _mark_transcription_error(task_id, message)
+        return {"status": "complete_with_errors", "error_message": message}
+
+    poll_meeting_file_asr.apply_async(
+        args=[task_id, provider_task_id, attempt + 1],
+        countdown=5,
+    )
+    return {"status": "waiting", "provider_status": provider_status}
 
 
 @celery_app.task
@@ -154,43 +232,35 @@ def transcription(
         t_id: str | None = None
 ):
     """语音转录后台任务"""
-    from core.database.models.meeting import MeetingDao, MeetingStatus
+    from core.database.models.meeting import MeetingDao
     logger.info("START 后台任务开始")
 
     try:
         task = TranscriptionDao.get_by_id(t_id=t_id)
+        if task is None:
+            raise ValueError(f"transcription task not found: {t_id}")
+        if not task.realtime_asr_text:
+            audio_url = public_url or task.file_url
+            if not audio_url:
+                raise ValueError("uploaded-file transcription requires a public audio URL")
+            submit_meeting_file_asr.delay(t_id, audio_url)
+            logger.info("文件 ASR 已异步提交: task_id={}", t_id)
+            return {"status": "asr_submitted"}
 
-        agent = MeetingAgent()
-        result = agent.run(public_url=public_url)
-
-        # 更新转录任务 Transcription 状态
-        is_complete = result.get('status') == 'complete'
-        if is_complete:
-            logger.info("会议解析Agent执行成功")
-            task.status = Status.COMPLETE.value
-            task.task_result = result
+        service = MeetingProcessingService(
+            transcription_repository=TranscriptionDao,
+            meeting_repository=MeetingDao,
+            agent_factory=MeetingAgent,
+            enqueue_indexing=lambda task_id: index_meeting_vectors.delay(task_id),
+        )
+        result = service.process(t_id, public_url=public_url)
+        if result.get("status") == "complete":
+            logger.info("会议解析Agent执行成功，向量索引已异步提交")
         else:
-            logger.error(f"会议解析Agent执行失败，报错信息：{result.get('error_message', 'ERROR')}")
-            task.status = Status.ERROR.value
-        TranscriptionDao.update(task)
-
-        # 同步更新关联的 Meeting 状态
-        meeting = MeetingDao.get_by_task_id(t_id)
-        if meeting:
-            new_status = MeetingStatus.FINISH.value if is_complete else MeetingStatus.ERROR.value
-            MeetingDao.update_status(meeting.id, new_status)
-            logger.info(f"会议 {meeting.id} 状态更新为 {'FINISH' if is_complete else 'ERROR'}")
-        else:
-            logger.warning(f"根据 task_id={t_id} 未找到关联的 Meeting 记录，跳过状态更新")
-
-        # 会议解析Agent成功后，将会议内容存入向量库
-        if is_complete:
-            meeting_id = meeting.id if meeting else None
-            if task.realtime_asr_text is None or len(task.realtime_asr_text) == 0:
-                sentences = result.get("sentences_with_time", [])
-            else:
-                sentences = task.realtime_asr_text
-            _store_meeting_vectors(result, meeting_id, sentences)
+            logger.error(
+                "会议解析Agent执行失败，报错信息：{}",
+                result.get("error_message", "ERROR"),
+            )
 
     except Exception as e:
         logger.error(f"后台任务执行过程发生错误，请检查：{e}")

@@ -55,7 +55,7 @@
                           └──────────────────┘
 ```
 
-**核心数据流**：浏览器麦克风 → WebSocket → DashScope ASR 实时转写 → PCM 录音 → 会议结束 ffmpeg 合并 → OSS 上传 → Celery 异步转写任务 → MeetingAgent (LangGraph) 生成结构化纪要
+**核心数据流**：浏览器麦克风 → WebSocket → DashScope ASR 实时转写并持久化 → 会议结束后 MeetingAgent (LangGraph) 直接生成结构化纪要；PCM 合并/OSS 归档和向量索引作为独立 Celery 任务后台完成。上传音频则使用“异步提交文件 ASR → 非阻塞轮询 → MeetingAgent 分析”。
 
 ## 技术栈
 
@@ -387,9 +387,9 @@ npm run build
 | Agent | 图文件 | 节点数 | 说明 |
 |---|---|---|---|
 | **ChatAgent** | `agent/chat/agent.py` | 6 (router → 三路检索 → builder → llm) | RAG 对话，支持四级降级兜底，流式 SSE 输出 |
-| **MeetingAgent** | `agent/meeting/agent.py` | 5 (llm → tool → llm → 并行三节点) | 语音→ASR识别→纠错润色→并行输出纪要/行动项/主题分段 |
+| **MeetingAgent** | `agent/meeting/agent.py` | 确定性 LangGraph（短会单次分析 / 长会并行 Map–Reduce） | 复用实时转录或直接文件 ASR，结构化输出纪要/行动项/主题范围 |
 
-每个 Agent 内部按 **state / nodes / prompts / tools** 独立拆分，节点通过闭包注入模型，提示词集中管理。
+ChatAgent 按 **state / nodes / prompts / tools** 拆分；MeetingAgent 通过类型化 request/result、可替换的 ASR/LLM adapter 和 LangGraph 节点保持可测试、可扩展。
 
 ### RAG 检索层 (rag/)
 
@@ -488,46 +488,17 @@ npm run build
 ### MeetingAgent —— 会议纪要生成图
 
 ```
-                        ┌──────────────────────────┐
-                        │          START            │
-                        └────────────┬─────────────┘
-                                     │
-                                     ▼
-                        ┌──────────────────────────┐
-                        │        llm_call           │  ←──────┐
-                        │  纠错润色 (with tools)     │         │
-                        │  model.bind_tools([asr])  │         │
-                        └────────────┬─────────────┘         │
-                                     │ _should_continue      │
-                          ┌──────────┴──────────┐            │
-                          │ tool_calls?          │            │
-                          └──────────┬──────────┘            │
-                     Yes              │              No       │
-                          ▼           │              ▼        │
-          ┌──────────────────┐        │   ┌──────────────────┐│
-          │    tool_node      │────────┘   │ [summary,        ││
-          │  ASR 语音识别     │             │  get_action,     ││
-          │  返回转录文本      │             │  theme_seg]      ││
-          └──────────────────┘             │  并行三节点        ││
-                                           └────────┬─────────┘│
-                                                    │          │
-                                     ┌──────────────┼──────┐   │
-                                     ▼              ▼      ▼   │
-                           ┌──────────┐  ┌──────────┐ ┌──────────┐
-                           │ summary  │  │get_action│ │  theme   │
-                           │ 会议总结  │  │ 行动项   │ │_seg      │
-                           │          │  │ 提取     │ │ 主题分段 │
-                           └────┬─────┘  └────┬─────┘ └────┬─────┘
-                                │             │            │
-                                └─────────────┼────────────┘
-                                              │
-                                              ▼
-                                ┌──────────────────────────┐
-                                │           END             │
-                                └──────────────────────────┘
+START → acquire_transcript
+              │
+              ├─ 短/中会议 → analyse_transcript ─────────────→ END
+              │
+              └─ 长会议 → [map_chunk × N，并行]
+                                      │ operator.add 合并证据
+                                      ▼
+                               reduce_analysis ───────────────→ END
 ```
 
-**State: `MeetingState`** (4 字段，`messages` 和 `result` 均用 `operator.add` 保证并行节点结果合并)
+`acquire_transcript` 对实时会议直接使用已经持久化的最终转录；上传文件兼容入口直接调用 ASR，不再通过一次 LLM 工具选择。短/中会议只调用一次结构化分析模型；长会议 Map 结果携带 `chunk_index` 和证据 segment ID，按会议时间顺序进入 Reduce。
 
 | 节点 | 功能 |
 |---|---|

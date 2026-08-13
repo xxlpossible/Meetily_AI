@@ -40,7 +40,7 @@ class Formatter:
             解析后的JSON数据，失败时返回None
         """
         try:
-            response = requests.get(json_url)
+            response = requests.get(json_url, timeout=30)
             response.raise_for_status()
             return response.json()
         except Exception as e:

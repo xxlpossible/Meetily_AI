@@ -46,7 +46,7 @@ from services.meeting_service import meeting_manager
 from services.resilient_realtime_asr import ResilientRealtimeASRSession
 from services.transcript_history_store import TranscriptHistoryStore
 from settings import settings
-from task.tasks import transcription
+from task.tasks import archive_meeting_audio, transcription
 from app.api.deps import get_current_user
 from utils.security import TOKEN_TYPE_ACCESS, decode_token
 from utils.webrtc_ice import IceServerConfigurationError, get_ice_servers
@@ -886,28 +886,8 @@ async def _execute_end_meeting(
         MeetingDao.update_task_id(meeting_id, t_id)
         return t_id
 
-    # 2-3. ffmpeg 合并 + OSS 上传（耗时操作，放线程池避免阻塞事件循环）
-    def _merge_and_upload():
-        merged_path = audio_merger.merge(participants_info)
-        public_url = TmpFilesUploader.upload_from_temp_path(temp_path=merged_path)
-        # 清理合并后的 mp3（PCM 原始文件保留排查）
-        try:
-            os.remove(merged_path)
-        except Exception:
-            pass
-        return public_url
-
-    try:
-        public_url = await asyncio.to_thread(_merge_and_upload)
-    except Exception as e:
-        logger.exception("音频合并/上传失败")
-        MeetingDao.update_status(meeting_id, MeetingStatus.ERROR.value)
-        raise HTTPException(status_code=500, detail=f"音频处理失败: {e}")
-
-    # 上传成功后，删除所有 PCM 原始音频文件（mp3 已上传到 OSS 并保存 URL）
-    _cleanup_pcm_files(meeting_id, participants_info)
-
-    # 4. 创建 Transcription 记录（全体参会者有权访问）
+    # 实时转录已经是会议分析主数据。先创建任务并立即分析，耗时的音频
+    # 合并/上传作为独立归档任务执行，不再阻塞会议纪要生成。
     t_id = task_id or uuid.uuid4().hex
     TranscriptionDao.add(Transcription(
         id=t_id,
@@ -916,7 +896,7 @@ async def _execute_end_meeting(
         status=Status.PENDING.value,
         task_result=None,
         is_delete=Delete.NOT.value,
-        file_url=public_url,
+        file_url=None,
         realtime_asr_text=realtime_lines,
     ))
     # 数据库成功接管完整历史后再删除 Redis，失败时保留以便重试。
@@ -928,9 +908,10 @@ async def _execute_end_meeting(
     MeetingDao.update_status(meeting_id, MeetingStatus.END_AND_ANALYZE.value)
     MeetingDao.update_task_id(meeting_id, t_id)
 
-    # 5. 触发 Celery 转录任务
-    transcription.delay(public_url, t_id)
-    logger.info(f"会议 {meeting_id} 转录任务已提交: task_id={t_id}")
+    # 先投递分析，再投递归档；当前单 worker 部署下也会优先生成纪要。
+    transcription.delay(None, t_id)
+    archive_meeting_audio.delay(t_id, meeting_id, participants_info)
+    logger.info(f"会议 {meeting_id} 分析与音频归档任务已提交: task_id={t_id}")
 
     return t_id
 

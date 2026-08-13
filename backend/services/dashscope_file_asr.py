@@ -41,27 +41,50 @@ class DashScopeASRService:
         :param model: 语音识别模型
         :return: 识别结果 dict
         """
-        # Step 1. 提交任务
-        logger.info("语音转译开始！")
-        task_response = Transcription.async_call(
+        task_id = self.submit(
+            file_urls=file_urls,
+            language_hints=language_hints,
+            diarization_enabled=diarization_enabled,
+            timestamp_alignment_enabled=timestamp_alignment_enabled,
+            model=model,
+        )
+
+        transcribe_response = Transcription.wait(task=task_id, wait_timeout=600)
+        if transcribe_response.status_code == HTTPStatus.OK:
+            logger.info("✅ 转录完成！")
+            return transcribe_response.output
+        raise Exception(
+            f"❌ 转录失败: {transcribe_response.status_code}, {transcribe_response.message}"
+        )
+
+    def submit(
+        self,
+        *,
+        file_urls: list[str],
+        language_hints: list[str] | None = None,
+        diarization_enabled: bool = True,
+        timestamp_alignment_enabled: bool = False,
+        model: str = "paraformer-v2",
+    ) -> str:
+        """Submit file ASR and return immediately with the provider task id."""
+        logger.info("语音转译任务提交！")
+        response = Transcription.async_call(
             model=model,
             file_urls=file_urls,
             language_hints=language_hints,
             timestamp_alignment_enabled=timestamp_alignment_enabled,
             diarization_enabled=diarization_enabled,
         )
+        if response.status_code != HTTPStatus.OK:
+            raise Exception(f"❌ 转录提交失败: {response.status_code}, {response.message}")
+        return response.output.task_id
 
-        # Step 2. 等待任务完成
-        transcribe_response = Transcription.wait(task=task_response.output.task_id)
-
-        # Step 3. 结果处理
-        if transcribe_response.status_code == HTTPStatus.OK:
-            logger.info("✅ 转录完成！")
-            return transcribe_response.output
-        else:
-            raise Exception(
-                f"❌ 转录失败: {transcribe_response.status_code}, {transcribe_response.message}"
-            )
+    def fetch(self, task_id: str):
+        """Fetch one ASR status snapshot without waiting for completion."""
+        response = Transcription.fetch(task=task_id)
+        if response.status_code != HTTPStatus.OK:
+            raise Exception(f"❌ 转录查询失败: {response.status_code}, {response.message}")
+        return response.output
 
 
 # if __name__ == "__main__":
