@@ -24,7 +24,7 @@ class MeetingRepository(Protocol):
 
 
 class MeetingProcessingService:
-    """Make analysis completion independent from optional indexing work."""
+    """Analyze an existing transcript and persist it independently from indexing."""
 
     def __init__(
         self,
@@ -42,21 +42,20 @@ class MeetingProcessingService:
     def process(
         self,
         task_id: str,
-        public_url: str | None = None,
         request: MeetingAnalysisRequest | None = None,
     ) -> dict:
+        """Process realtime text or an explicitly prepared file-ASR transcript."""
         task = self._transcriptions.get_by_id(task_id)
         if task is None:
             raise ValueError(f"transcription task not found: {task_id}")
 
         if request is None:
             realtime_lines = task.realtime_asr_text or []
-            if realtime_lines:
-                request = MeetingAnalysisRequest.from_realtime(realtime_lines)
-            else:
-                request = MeetingAnalysisRequest.from_file(
-                    public_url or getattr(task, "file_url", None) or ""
+            if not realtime_lines:
+                raise ValueError(
+                    "meeting analysis requires a realtime or prepared transcript"
                 )
+            request = MeetingAnalysisRequest.from_realtime(realtime_lines)
 
         result = self._agent_factory().analyze(request)
         succeeded = result.get("status") == "complete"

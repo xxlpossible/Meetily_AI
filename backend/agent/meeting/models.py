@@ -1,5 +1,7 @@
 """Typed public inputs and outputs for meeting analysis."""
 
+import re
+
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -52,15 +54,35 @@ class MeetingAnalysisRequest(BaseModel):
         return self
 
     @classmethod
-    def from_realtime(cls, sentences_with_time: list[str]):
+    def from_realtime(
+        cls,
+        sentences_with_time: list[str],
+        *,
+        complete_text: str | None = None,
+    ):
+        if complete_text is None:
+            complete_text = "\n".join(
+                cls._extract_realtime_spoken_text(line)
+                for line in sentences_with_time
+            )
         return cls(
             source="realtime",
             sentences_with_time=sentences_with_time,
-            complete_text="\n".join(sentences_with_time),
+            complete_text=complete_text,
         )
+
+    @staticmethod
+    def _extract_realtime_spoken_text(line: str) -> str:
+        """Remove realtime timestamp/speaker display metadata from one line."""
+        match = re.match(
+            r"^\[[^\]]+\]\s*\[[^\]]+\]:\s*(?P<text>.*)$",
+            line,
+        )
+        return match.group("text") if match else line
 
     @classmethod
     def from_file(cls, public_url: str):
+        """Compatibility entrypoint for direct, synchronous file analysis."""
         return cls(source="file", public_url=public_url)
 
     @classmethod

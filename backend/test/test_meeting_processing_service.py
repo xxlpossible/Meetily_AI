@@ -57,6 +57,27 @@ class RecordingAgent:
 
 
 class MeetingProcessingServiceTests(unittest.TestCase):
+    def test_missing_transcript_does_not_fall_back_to_audio_file(self):
+        task = SimpleNamespace(
+            id="task-file",
+            status=Status.PENDING.value,
+            task_result=None,
+            realtime_asr_text=None,
+            file_url="https://audio.example/upload.mp3",
+        )
+        agent = RecordingAgent()
+        service = MeetingProcessingService(
+            transcription_repository=FakeTranscriptionRepository(task),
+            meeting_repository=FakeMeetingRepository(SimpleNamespace(id="meeting-file")),
+            agent_factory=lambda: agent,
+            enqueue_indexing=lambda task_id: None,
+        )
+
+        with self.assertRaisesRegex(ValueError, "prepared transcript"):
+            service.process("task-file")
+
+        self.assertEqual([], agent.requests)
+
     def test_realtime_task_is_analyzed_without_file_asr_then_indexing_is_enqueued(self):
         task = SimpleNamespace(
             id="task-1",

@@ -91,6 +91,25 @@ class StubMapReduceModel(StubAnalysisModel):
 
 
 class MeetingAgentWorkflowTests(unittest.TestCase):
+    def test_realtime_complete_text_contains_only_spoken_text(self):
+        agent = MeetingAgent(
+            transcriber=FailingFileTranscriber(),
+            analysis_model=StubAnalysisModel(),
+        )
+        request = MeetingAnalysisRequest.from_realtime(
+            [
+                "[00:00 ~ 00:05] [张三]: 我建议周五发布。",
+                "[00:05 ~ 00:08] [李四]: 同意，准备检查清单。",
+            ]
+        )
+
+        result = agent.analyze(request)
+
+        self.assertEqual(
+            "我建议周五发布。\n同意，准备检查清单。",
+            result["complete_text"],
+        )
+
     def test_realtime_transcript_skips_file_asr_and_is_analyzed_by_graph(self):
         transcriber = FailingFileTranscriber()
         agent = MeetingAgent(

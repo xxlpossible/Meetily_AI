@@ -253,7 +253,7 @@ def transcription(
             agent_factory=MeetingAgent,
             enqueue_indexing=lambda task_id: index_meeting_vectors.delay(task_id),
         )
-        result = service.process(t_id, public_url=public_url)
+        result = service.process(t_id)
         if result.get("status") == "complete":
             logger.info("会议解析Agent执行成功，向量索引已异步提交")
         else:
