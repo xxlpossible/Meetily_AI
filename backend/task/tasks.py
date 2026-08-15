@@ -2,6 +2,7 @@
 import os
 
 from langchain_core.documents import Document
+from dashscope.common.constants import TaskStatus
 from loguru import logger
 
 from core.database.models.knowledge_file import (
@@ -26,6 +27,27 @@ from core.storage.uploader import TmpFilesUploader
 from .celery_app import celery_app
 
 
+ASR_POLL_INTERVAL_SECONDS = 5
+ASR_MAX_POLL_ATTEMPTS = 240
+ASR_ACTIVE_PROVIDER_STATUSES = frozenset(
+    {TaskStatus.PENDING, TaskStatus.RUNNING}
+)
+ASR_FAILED_PROVIDER_STATUSES = frozenset(
+    {TaskStatus.FAILED, TaskStatus.CANCELED, TaskStatus.UNKNOWN}
+)
+
+
+def _schedule_meeting_file_asr_poll(
+    task_id: str,
+    provider_task_id: str,
+    attempt: int,
+) -> None:
+    poll_meeting_file_asr.apply_async(
+        args=[task_id, provider_task_id, attempt],
+        countdown=ASR_POLL_INTERVAL_SECONDS,
+    )
+
+
 def _split_meeting_text(text: str) -> list[str]:
     if not text.strip():
         return []
@@ -40,7 +62,10 @@ def _split_meeting_text(text: str) -> list[str]:
     retry_kwargs={"max_retries": 3},
 )
 def index_meeting_vectors(self, task_id: str):
-    """Index a completed meeting independently from analysis completion."""
+    """
+    Index a completed meeting independently from analysis completion.
+    将经过Agent处理的解析内容进行向量化
+    """
     from core.database.models.meeting import MeetingDao
 
     meeting = MeetingDao.get_by_task_id(task_id)
@@ -73,7 +98,10 @@ def archive_meeting_audio(
     meeting_id: str,
     participants_info: list[dict],
 ):
-    """Merge and upload realtime audio without blocking meeting analysis."""
+    """
+    Merge and upload realtime audio without blocking meeting analysis.
+    将会议的PCM音频使用ffmpeg进行合并
+    """
     existing_task = TranscriptionDao.get_by_id(task_id)
     if existing_task is None:
         raise ValueError(f"transcription task not found: {task_id}")
@@ -128,22 +156,35 @@ def _mark_transcription_error(task_id: str, message: str) -> None:
     retry_kwargs={"max_retries": 3},
 )
 def submit_meeting_file_asr(self, task_id: str, public_url: str):
-    """Submit uploaded audio to ASR without occupying a worker while it runs."""
+    """
+    Start uploaded-file ASR once and ensure provider polling is scheduled.
+
+    Celery retries after provider acceptance reuse the persisted provider task ID,
+    avoiding a second ASR submission while still recovering a missed poll schedule.
+    """
     task = TranscriptionDao.get_by_id(task_id)
     if task is None:
         raise ValueError(f"transcription task not found: {task_id}")
     existing_result = task.task_result or {}
     existing_provider_task_id = existing_result.get("provider_task_id")
     if existing_result.get("status") == "asr_waiting" and existing_provider_task_id:
-        poll_meeting_file_asr.apply_async(
-            args=[task_id, existing_provider_task_id, 0],
-            countdown=5,
+        # Celery may redeliver/retry this starter after DashScope accepted the
+        # request. Resume polling instead of creating a duplicate provider job.
+        _schedule_meeting_file_asr_poll(
+            task_id,
+            existing_provider_task_id,
+            attempt=0,
+        )
+        logger.info(
+            "文件 ASR 已存在，恢复状态轮询: task_id={} provider_task_id={}",
+            task_id,
+            existing_provider_task_id,
         )
         return {
-            "status": "submitted",
+            "status": "already_submitted",
             "provider_task_id": existing_provider_task_id,
         }
-
+    # 这是提交至ASR后，返回的ASR任务ID
     provider_task_id = DashScopeASRService().submit(
         file_urls=[public_url],
         language_hints=["zh", "en"],
@@ -154,10 +195,7 @@ def submit_meeting_file_asr(self, task_id: str, public_url: str):
         "provider_task_id": provider_task_id,
     }
     TranscriptionDao.update(task)
-    poll_meeting_file_asr.apply_async(
-        args=[task_id, provider_task_id, 0],
-        countdown=5,
-    )
+    _schedule_meeting_file_asr_poll(task_id, provider_task_id, attempt=0)
     return {"status": "submitted", "provider_task_id": provider_task_id}
 
 
@@ -169,6 +207,7 @@ def poll_meeting_file_asr(
     attempt: int = 0,
 ):
     """Poll once and reschedule, freeing the worker between provider checks."""
+    # 判断任务是否存在、是否已经提前完成
     task = TranscriptionDao.get_by_id(task_id)
     if task is None:
         raise ValueError(f"transcription task not found: {task_id}")
@@ -177,21 +216,24 @@ def poll_meeting_file_asr(
     ) == "complete":
         return task.task_result
 
+    # 如果没有完成，则等待
     try:
         output = DashScopeASRService().fetch(provider_task_id)
     except Exception as exc:
-        if attempt >= 239:
+        if attempt >= ASR_MAX_POLL_ATTEMPTS - 1:
             message = f"ASR polling failed until timeout: {exc}"
             _mark_transcription_error(task_id, message)
             return {"status": "complete_with_errors", "error_message": message}
-        poll_meeting_file_asr.apply_async(
-            args=[task_id, provider_task_id, attempt + 1],
-            countdown=5,
+        _schedule_meeting_file_asr_poll(
+            task_id,
+            provider_task_id,
+            attempt=attempt + 1,
         )
         logger.warning("ASR 查询暂时失败，将重试: task_id={} error={}", task_id, exc)
         return {"status": "waiting", "provider_status": "FETCH_ERROR"}
-    provider_status = str(output.get("task_status", "")).upper()
-    if provider_status == "SUCCEEDED":
+    provider_status = str(output.get("task_status") or "").upper()
+    # 查询到任务完成且成功
+    if provider_status == TaskStatus.SUCCEEDED:
         transcript = format_asr_output(output)
         from core.database.models.meeting import MeetingDao
 
@@ -203,6 +245,7 @@ def poll_meeting_file_asr(
                 finished_task_id
             ),
         )
+        # 启动Agent进行文本解析
         return service.process(
             task_id,
             request=MeetingAnalysisRequest.from_transcript(
@@ -210,18 +253,23 @@ def poll_meeting_file_asr(
                 complete_text=transcript["complete_text"],
             ),
         )
-    if provider_status in {"FAILED", "CANCELED", "UNKNOWN"}:
+    if provider_status in ASR_FAILED_PROVIDER_STATUSES:
         message = f"ASR provider task ended with status {provider_status}"
         _mark_transcription_error(task_id, message)
         return {"status": "complete_with_errors", "error_message": message}
-    if attempt >= 239:
+    if provider_status not in ASR_ACTIVE_PROVIDER_STATUSES:
+        message = f"ASR provider returned unsupported status {provider_status or '<missing>'}"
+        _mark_transcription_error(task_id, message)
+        return {"status": "complete_with_errors", "error_message": message}
+    if attempt >= ASR_MAX_POLL_ATTEMPTS - 1:
         message = "ASR provider task timed out after 20 minutes"
         _mark_transcription_error(task_id, message)
         return {"status": "complete_with_errors", "error_message": message}
 
-    poll_meeting_file_asr.apply_async(
-        args=[task_id, provider_task_id, attempt + 1],
-        countdown=5,
+    _schedule_meeting_file_asr_poll(
+        task_id,
+        provider_task_id,
+        attempt=attempt + 1,
     )
     return {"status": "waiting", "provider_status": provider_status}
 
@@ -239,10 +287,12 @@ def transcription(
         task = TranscriptionDao.get_by_id(t_id=t_id)
         if task is None:
             raise ValueError(f"transcription task not found: {t_id}")
+        # 如果realtime_asr_text为空，就说明是上传的语音文件，需要使用ASR进行语音文件转文字
         if not task.realtime_asr_text:
             audio_url = public_url or task.file_url
             if not audio_url:
                 raise ValueError("uploaded-file transcription requires a public audio URL")
+            # 提交语音文件转文字的后台任务，语音文件已经提前上传至OSS生成public_url
             submit_meeting_file_asr.delay(t_id, audio_url)
             logger.info("文件 ASR 已异步提交: task_id={}", t_id)
             return {"status": "asr_submitted"}
@@ -253,7 +303,12 @@ def transcription(
             agent_factory=MeetingAgent,
             enqueue_indexing=lambda task_id: index_meeting_vectors.delay(task_id),
         )
-        result = service.process(t_id)
+        result = service.process(
+            t_id,
+            request=MeetingAnalysisRequest.from_realtime(
+                task.realtime_asr_text
+            )
+        )
         if result.get("status") == "complete":
             logger.info("会议解析Agent执行成功，向量索引已异步提交")
         else:

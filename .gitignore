@@ -34,15 +34,7 @@ backend/database/migrations/
 backend/checkpoints.db
 backend/*.db
 backend/*.sqlite3
-backend/test
-!backend/test/
-backend/test/*
-!backend/test/test_realtime_meeting_repro.py
-!backend/test/test_meeting_manager_reconnect.py
-!backend/test/test_resilient_realtime_asr.py
-!backend/test/test_audio_frame_protocol.py
-!backend/test/test_audio_merge_timeline.py
-!backend/test/test_transcript_history_store.py
+backend/test/
 
 # ===== Node.js (frontend) =====
 node_modules/

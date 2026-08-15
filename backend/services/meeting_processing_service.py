@@ -42,20 +42,12 @@ class MeetingProcessingService:
     def process(
         self,
         task_id: str,
-        request: MeetingAnalysisRequest | None = None,
+        request: MeetingAnalysisRequest,
     ) -> dict:
-        """Process realtime text or an explicitly prepared file-ASR transcript."""
+        """Analyze the explicitly prepared transcript request and persist it."""
         task = self._transcriptions.get_by_id(task_id)
         if task is None:
             raise ValueError(f"transcription task not found: {task_id}")
-
-        if request is None:
-            realtime_lines = task.realtime_asr_text or []
-            if not realtime_lines:
-                raise ValueError(
-                    "meeting analysis requires a realtime or prepared transcript"
-                )
-            request = MeetingAnalysisRequest.from_realtime(realtime_lines)
 
         result = self._agent_factory().analyze(request)
         succeeded = result.get("status") == "complete"
@@ -72,6 +64,7 @@ class MeetingProcessingService:
 
         if succeeded:
             try:
+                # 如果会议内容经过Agent处理成功，则进行会议内容的向量化
                 self._enqueue_indexing(task_id)
             except Exception:
                 # Indexing is recoverable and must never revoke a ready analysis.

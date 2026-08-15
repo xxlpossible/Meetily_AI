@@ -109,7 +109,7 @@ class LangChainAnalysisModel:
 
 
 class MeetingAgent(BaseAgent):
-    """Analyse realtime or uploaded-audio transcripts through LangGraph."""
+    """通过 LangGraph 编排实时会议或上传音频转录的结构化分析流程。"""
 
     def __init__(
         self,
@@ -146,6 +146,12 @@ class MeetingAgent(BaseAgent):
         self.agent = self._build_graph()
 
     def _acquire_transcript(self, state: MeetingState) -> MeetingState:
+        """转录获取节点：统一准备后续分析所需的会议文本状态。
+
+        实时会议或已准备好的转录直接复用请求中的数据；兼容旧版文件入口时，
+        才调用转录器获取文本。节点输出带时间信息的展示文本、未经展示格式
+        拼接的完整原文，以及附加稳定片段编号的分析文本。
+        """
         request = state["request"]
         if request.source in {"realtime", "transcript"}:
             sentences = request.sentences_with_time
@@ -154,6 +160,7 @@ class MeetingAgent(BaseAgent):
                 "complete_text": request.complete_text,
                 "analysis_segments": self._number_segments(sentences),
             }
+        # 这一段是否可以去除呢？
         transcript = self.transcriber.transcribe(request.public_url or "")
         sentences = transcript.get("sentences_with_time", [])
         return {
@@ -164,12 +171,14 @@ class MeetingAgent(BaseAgent):
 
     @staticmethod
     def _number_segments(sentences: list[str]) -> list[str]:
+        """为转录片段添加稳定编号，便于分析结果引用和追溯原始证据。"""
         return [
             line if line.lstrip().startswith("[seg-") else f"[seg-{index}] {line}"
             for index, line in enumerate(sentences, start=1)
         ]
 
     def _chunk_transcript(self, transcript: list[str]) -> list[list[str]]:
+        """沿转录片段边界切分长会议，并保留少量重叠片段避免语义断裂。"""
         chunks: list[list[str]] = []
         start = 0
         while start < len(transcript):
@@ -190,6 +199,7 @@ class MeetingAgent(BaseAgent):
         return chunks
 
     def _route_analysis(self, state: MeetingState):
+        """条件路由：短会议走单次分析，长会议并行派发多个 Map 节点。"""
         transcript = state["analysis_segments"]
         if sum(len(line) for line in transcript) <= self.chunk_character_limit:
             return "analyse_transcript"
@@ -199,32 +209,57 @@ class MeetingAgent(BaseAgent):
         ]
 
     def _analyse_transcript(self, state: MeetingState) -> MeetingState:
+        """短会议分析节点：一次模型调用直接生成完整的结构化会议分析。"""
         return {
+            # 为什么这里是传入"analysis_segments"？
             "analysis": self.analysis_model.analyze(state["analysis_segments"])
         }
 
     def _map_chunk(self, state: MeetingState) -> MeetingState:
+        """长会议 Map 节点：从一个分块提取局部事实、决策和行动项等信息。
+
+        每个分块保留 chunk_index，供 Reduce 节点恢复原始会议顺序；多个 Map
+        节点可由 LangGraph 并行执行，以降低长会议分析的整体等待时间。
+        """
         result = self.analysis_model.map_chunk(state["chunk"]).model_copy(
             update={"chunk_index": state["chunk_index"]}
         )
         return {"chunk_results": [result]}
 
     def _reduce_analysis(self, state: MeetingState) -> MeetingState:
+        """长会议 Reduce 节点：按原始顺序归并各分块结果并生成最终分析。
+
+        模型在此阶段消除重叠分块造成的重复内容，并综合跨分块的主题、决策、
+        行动项和争议点。
+        """
         ordered = sorted(state["chunk_results"], key=lambda item: item.chunk_index)
         return {"analysis": self.analysis_model.reduce(ordered)}
 
     def _build_graph(self):
+        """构建包含转录准备、按长度分流和会议分析的 LangGraph 状态图。"""
         builder = StateGraph(MeetingState)
+
+        # 节点一：准备统一的转录状态，屏蔽实时文本、预处理文本和旧文件入口的差异。
         builder.add_node("acquire_transcript", self._acquire_transcript)
+
+        # 节点二：短会议直接进行一次完整分析，避免 Map-Reduce 的额外调度开销。
         builder.add_node("analyse_transcript", self._analyse_transcript)
+
+        # 节点三：长会议的分块分析节点；LangGraph 会为每个分块动态派发一次执行。
         builder.add_node("map_chunk", self._map_chunk)
+
+        # 节点四：汇总全部分块结果，去重并形成最终的结构化会议分析。
         builder.add_node("reduce_analysis", self._reduce_analysis)
+
+        # 所有请求先准备转录，再由条件路由根据文本长度选择短会议或长会议路径。
         builder.add_edge(START, "acquire_transcript")
         builder.add_conditional_edges(
             "acquire_transcript",
             self._route_analysis,
             ["analyse_transcript", "map_chunk"],
         )
+
+        # 短会议分析完成后直接结束；长会议需等待 Map 结果聚合，再经 Reduce 后结束。
         builder.add_edge("analyse_transcript", END)
         builder.add_edge("map_chunk", "reduce_analysis")
         builder.add_edge("reduce_analysis", END)

@@ -24,6 +24,7 @@
 - [16. MeetingRoom 结束会议后合并音频发言顺序错乱](#16-meetingroom-结束会议后合并音频发言顺序错乱)
 - [17. MeetingRoom 会议时间不共享、加入或重进后实时转录为空](#17-meetingroom-会议时间不共享加入或重进后实时转录为空)
 - [18. MeetingRoom 长会议实时转录的增量恢复、Redis 分页与虚拟列表优化](#18-meetingroom-长会议实时转录的增量恢复redis-分页与虚拟列表优化)
+- [19. Meeting 工作流执行缓慢与分析链路优化](#19-meeting-工作流执行缓慢与分析链路优化)
 
 ---
 
@@ -3492,6 +3493,736 @@ npm.cmd run build
 - **只恢复最终转录。** 断线前的中间转录有意丢弃，后续最终结果或新中间结果会重新建立正确显示。
 - **前端虚拟列表使用估算动态行高。** 极端长文本或特殊字体下如果出现轻微滚动偏差，可进一步接入实际行高测量缓存。
 - **会议结束是 Redis 到 MySQL 的一次性迁移。** 如果未来转录规模大到单次 `ZRANGE 0 -1` 和单字段写入也成为瓶颈，应改为流式读取、压缩归档或分段表，但必须保留“成功接管后再删除 Redis”的事务边界。
+
+## 19. Meeting 工作流执行缓慢与分析链路优化
+
+本章记录 Meeting 工作流从“由大模型决定是否调用 ASR、同步等待文件识别、并行生成三份自由文本结果”调整为“显式准备转录、确定性 LangGraph、短会单次结构化分析、长会 Map–Reduce、分析后异步索引”的完整过程。
+
+本次优化有两个同时成立的目标：
+
+1. 缩短会议结束后用户等待纪要的时间，特别是已经拥有实时转录的 MeetingRoom。
+2. 保留 `MeetingAgent(BaseAgent)` 的 LangGraph，使后续仍可增加审核、说话人归一化、质量评估、敏感信息处理等节点。
+
+优化不是简单删除 LangGraph，而是把不确定的 LLM 工具循环改为确定性业务路由，把 LangGraph 留在真正需要扩展和编排的分析阶段。
+
+### 19.1 优化前的故障现象
+
+#### 19.1.1 实时会议已经有文字，结束时仍然重新识别音频
+
+MeetingRoom 在会议进行期间已经通过实时 ASR 产生最终转录，并在结束时写入 `Transcription.realtime_asr_text`。旧的结束流程却仍然执行：
+
+```text
+结束会议
+→ ffmpeg 合并 PCM
+→ 上传 MP3 到 OSS
+→ transcription(public_url, task_id)
+→ MeetingAgent.run(public_url)
+→ 大模型决定调用 ASR 工具
+→ DashScope 再次识别整份音频
+→ 生成会议纪要
+```
+
+这意味着用户已经等待过实时 ASR，结束会议后又需要等待音频合并、上传和完整文件 ASR。`realtime_asr_text` 虽然已经存在，却没有成为分析主输入。
+
+#### 19.1.2 文件 ASR 的等待时间长期占用 Celery worker
+
+旧版 `DashScopeASRService.transcribe()` 依次执行：
+
+```text
+Transcription.async_call()
+→ Transcription.wait()
+→ 供应商任务结束后返回
+```
+
+文件 ASR 本质上是远端长任务。Celery worker 在 `wait()` 期间不做有效计算，却一直被当前任务占用。单 worker 部署时，后续会议任务、知识库任务和归档任务都可能排队。
+
+#### 19.1.3 LLM 被用于可以由代码确定的流程选择
+
+旧版 MeetingAgent 首先把 ASR 工具绑定到模型：
+
+```text
+START
+→ llm_call
+→ 如果模型输出 tool_calls：tool_node 执行 ASR
+→ llm_call 再次处理工具结果
+→ summary / get_action / theme_segmentation
+→ END
+```
+
+音频 URL 是否需要 ASR、实时转录是否已经存在，这些都是请求中可以直接判断的事实，不需要消耗一次 LLM 调用来决定。LLM 工具选择还会引入以下不确定性：
+
+- 模型可能没有按照预期调用工具。
+- 工具调用参数依赖模型生成。
+- 工具循环次数不是稳定常数。
+- ASR、文本处理和业务路由混在同一图状态中，难以单独测试。
+
+#### 19.1.4 同一份完整会议文本被重复送入多个模型节点
+
+旧工作流在完成纠错处理后，将内容分别送入：
+
+- `summary`：生成总结。
+- `get_action`：提取行动项。
+- `theme_segmentation`：生成主题分段。
+
+三个节点虽然可以并行，但仍会重复传输和读取大段完整会议文本。对于短会议，三次专用调用的调度、输入 token 和输出格式解析成本没有必要；对于长会议，直接把整场会议分别交给三个节点还可能接近模型上下文上限。
+
+#### 19.1.5 分析成功和向量索引共用一个失败边界
+
+旧 `transcription` 任务在分析成功后立即同步执行向量写入。这样会产生错误语义：
+
+```text
+会议纪要已经生成并写入
+→ 向量库暂时故障
+→ 外层任务捕获异常
+→ Transcription / Meeting 可能又被标记为 ERROR
+```
+
+向量索引是可重试的派生数据，不应该撤销已经可供用户查看的会议纪要。
+
+#### 19.1.6 音频归档阻塞实时会议分析入口
+
+旧 `_execute_end_meeting()` 必须先完成 ffmpeg 合并和 OSS 上传，才创建转录任务并提交分析。即使实时文本已经完整，纪要任务也要等待音频归档完成。
+
+#### 19.1.7 输入和输出缺少明确契约
+
+旧图主要依赖 `messages`、`result` 和松散字典：
+
+- 节点通过列表位置获取 ASR 结果。
+- 多个结果字典在结束时使用 `dict.update()` 合并。
+- 主题、行动项和总结主要是自由文本。
+- 无法从方法签名看出当前输入是实时转录、文件 URL，还是已经完成的文件转录。
+
+这使错误输入可能在工作流内部才暴露，也使单元测试必须了解节点实现细节。
+
+### 19.2 根因结论
+
+本次性能问题不是某一个模型“太慢”，而是关键路径包含了不应该串行执行的工作：
+
+| 问题 | 直接原因 | 更深层设计问题 |
+|---|---|---|
+| 实时会议结束后等待很久 | 再次合并、上传并执行文件 ASR | 没有区分实时转录和上传文件两种输入来源 |
+| Celery 吞吐低 | worker 同步等待远端 ASR | 把远端长任务当成本地同步函数 |
+| LLM 调用次数多 | 工具选择、文本处理、三路结果分别调用 | 让 LLM 承担确定性编排，并重复读取完整输入 |
+| 长会议不稳定 | 整场文本直接进入多个节点 | 没有长度路由和分块策略 |
+| 分析完成后仍可能显示失败 | 索引和分析共用异常边界 | 主结果与派生数据没有解耦 |
+| 代码难测试和扩展 | 状态为松散消息和字典 | 缺少类型化边界和依赖注入接口 |
+
+因此最佳方案不是只替换一个更快模型，而是同时缩短关键路径、明确数据所有权、减少重复模型工作并隔离可恢复任务。
+
+### 19.3 优化原则和约束
+
+实现时采用以下原则：
+
+1. **实时转录优先复用。** 已经存在最终转录时禁止再次执行文件 ASR。
+2. **文件 URL 只属于 ASR 阶段。** ASR 完成并形成转录后，后续分析不再需要 `public_url`。
+3. **调用方显式构造请求。** `MeetingProcessingService.process()` 不根据数据库字段猜测输入来源。
+4. **短会议走最短路径。** 不为短会议支付 Map–Reduce 调度成本。
+5. **长会议保留证据再归并。** Map 阶段提取局部证据，Reduce 阶段形成全局结论。
+6. **保留 LangGraph。** 业务流程仍通过节点和边表达，方便后续扩展。
+7. **分析结果先可用。** 音频归档和向量索引不阻塞纪要完成。
+8. **异步任务可重试。** 供应商任务 ID 和向量文档 ID 必须稳定，避免重复提交或重复数据。
+9. **保持 API 兼容。** 新增结构化字段，同时继续输出旧前端使用的 `summary`、`action` 和 `theme_segmentation`。
+
+### 19.4 新旧总体流程
+
+#### 19.4.1 旧版实时会议流程
+
+```text
+MeetingRoom 最终转录
+        │
+        ├─ 已保存 realtime_asr_text，但分析阶段未使用
+        ▼
+同步合并 PCM → 上传 OSS → public_url
+        ▼
+MeetingAgent LLM 工具循环
+        ▼
+文件 ASR 同步等待
+        ▼
+纠错/润色 LLM
+        ▼
+summary / action / theme 三路 LLM
+        ▼
+写数据库 → 同步写向量库 → 完成
+```
+
+#### 19.4.2 新版实时会议流程
+
+```text
+MeetingRoom 最终转录
+        ▼
+写入 Transcription.realtime_asr_text
+        ├──────────────────────────────┐
+        ▼                              ▼
+transcription Celery              archive_meeting_audio Celery
+        ▼                              ▼
+from_realtime()                  ffmpeg 合并 → OSS → 写 file_url
+        ▼
+MeetingAgent LangGraph（不调用 ASR）
+        ▼
+短会单次分析 / 长会 Map–Reduce
+        ▼
+写分析结果并标记会议完成
+        ▼
+index_meeting_vectors Celery
+```
+
+实时会议的用户可见关键路径不再包含音频合并、OSS 上传、文件 ASR和向量索引。
+
+#### 19.4.3 新版上传文件流程
+
+```text
+transcription(public_url, task_id)
+        ▼
+submit_meeting_file_asr：只提交一次
+        ▼
+保存 provider_task_id，当前 Celery 任务返回
+        ▼
+poll_meeting_file_asr：每次只查询一次
+        ├─ PENDING / RUNNING → 5 秒后重新调度
+        ├─ SUCCEEDED → 格式化转录 → from_transcript()
+        ├─ FAILED / CANCELED / UNKNOWN → 标记失败
+        └─ 未支持状态 / 超时 → 明确失败
+        ▼
+MeetingProcessingService.process(request=...)
+        ▼
+MeetingAgent 分析 → 持久化 → 异步向量索引
+```
+
+上传文件仍然必须等待供应商完成 ASR，但等待期间不再长期占用一个 Celery worker。
+
+### 19.5 详细优化方法
+
+#### 19.5.1 使用类型化 `MeetingAnalysisRequest` 表达输入来源
+
+新增 `MeetingAnalysisRequest`，使用 `source` 区分三种输入：
+
+| source | 使用场景 | 必需数据 | 是否需要文件 ASR |
+|---|---|---|---|
+| `realtime` | MeetingRoom 已完成实时转录 | `sentences_with_time` | 否 |
+| `transcript` | 上传文件 ASR 已完成 | `sentences_with_time`、`complete_text` | 否 |
+| `file` | 旧版直接调用兼容入口 | `public_url` | 是 |
+
+Pydantic validator 在进入图之前验证输入，避免运行到某个节点才发现 URL 或转录缺失。
+
+`MeetingProcessingService.process()` 的 `request` 现在是必填参数：
+
+```python
+service.process(
+    task_id,
+    request=MeetingAnalysisRequest.from_realtime(task.realtime_asr_text),
+)
+```
+
+这样输入来源由最了解上下文的调用方决定。Service 只负责分析、持久化和后续任务编排，不再执行以下隐式推断：
+
+```python
+if request is None:
+    request = MeetingAnalysisRequest.from_realtime(...)
+```
+
+#### 19.5.2 分离展示文本和会议原文
+
+实时转录行通常包含展示元数据：
+
+```text
+[00:00 ~ 00:05] [张三]: 我建议周五发布。
+```
+
+`sentences_with_time` 用于前端展示和证据定位，不能直接拼接成所谓的完整会议原文。新版 `from_realtime()` 在调用方没有提供 `complete_text` 时，先移除时间和说话人展示前缀：
+
+```text
+我建议周五发布。
+```
+
+再使用换行拼接纯发言内容。对于文件 ASR，`from_transcript()` 直接接收 Formatter 产生的原始 `complete_text`，不从格式化展示行反向重建。
+
+如果某条实时文本不符合预期格式，当前实现保留整行作为回退，避免静默丢失内容。
+
+#### 19.5.3 保留 LangGraph，但移除 LLM 工具选择循环
+
+新版图为：
+
+```text
+START → acquire_transcript
+              │
+              ├─ 短/中会议 → analyse_transcript → END
+              │
+              └─ 长会议 → map_chunk × N
+                                  │
+                                  ▼
+                           reduce_analysis → END
+```
+
+各节点职责如下：
+
+| 节点/路由 | 作用 |
+|---|---|
+| `acquire_transcript` | 将实时转录、已完成文件转录或兼容文件入口统一为图状态 |
+| `_route_analysis` | 根据分析文本字符数选择单次分析或 Map–Reduce |
+| `analyse_transcript` | 短/中会议一次生成完整结构化分析 |
+| `map_chunk` | 长会议每个分块提取局部事实、决定、行动项候选、争议和主题标记 |
+| `reduce_analysis` | 按原始顺序合并分块证据、去重并形成全局结论 |
+
+保留 LangGraph 的价值在于后续可以在明确位置加入节点，例如：
+
+```text
+acquire_transcript
+→ normalize_speakers
+→ redact_sensitive_data
+→ route_analysis
+→ quality_review
+→ END
+```
+
+#### 19.5.4 短会议使用一次结构化模型调用
+
+当所有 `analysis_segments` 的字符数不超过 `meeting_chunk_character_limit` 时，图直接进入 `analyse_transcript`。
+
+模型通过 `with_structured_output()` 输出 `StructuredMeetingAnalysis`：
+
+- `summary`
+- `action_items`
+- `themes`
+- `uncertainties`
+
+主题包含 `start_segment_id` 和 `end_segment_id`，使结果可以回溯原始转录。结构化输出替代三个自由文本节点的松散合并，减少调用和解析成本。
+
+#### 19.5.5 长会议使用有重叠的 Map–Reduce
+
+每条转录先补充稳定的 `[seg-N]` 编号。`_chunk_transcript()` 沿完整转录片段边界累加字符数，达到限制后开始新分块，不会从一句话中间切断。
+
+相邻块通过 `meeting_chunk_overlap_segments` 保留少量重叠：
+
+```text
+chunk-0：seg-1、seg-2、seg-3
+chunk-1：              seg-3、seg-4、seg-5
+```
+
+重叠用于保留边界上下文；重复内容由 Reduce 阶段消除。即使单条转录本身超过限制，它仍会独立进入一个块，循环不会停滞。
+
+路由函数为每个块返回一个 LangGraph `Send`：
+
+```python
+Send("map_chunk", {"chunk": chunk, "chunk_index": index})
+```
+
+`Send` 是图内部的动态派发描述，不是 Celery 消息。它使同一个 `map_chunk` 节点可以针对不同输入执行多次。多个 Map 在逻辑上属于同一阶段，实际并发度取决于 LangGraph 执行器、模型客户端和服务端限流。
+
+每个 Map 返回一个列表：
+
+```python
+{"chunk_results": [result]}
+```
+
+`MeetingState` 对该字段声明：
+
+```python
+chunk_results: Annotated[list[ChunkMeetingAnalysis], operator.add]
+```
+
+因此多次写入会追加而不是互相覆盖。并发完成顺序可能变化，Reduce 在调用模型前使用 `chunk_index` 排序，恢复会议原始顺序。
+
+#### 19.5.6 将文件 ASR 拆成“提交一次 + 单次轮询”
+
+`DashScopeASRService` 新增：
+
+- `submit()`：调用 `Transcription.async_call()`，立即返回 provider task ID。
+- `fetch()`：调用 `Transcription.fetch()`，只获取一次状态快照。
+- `transcribe()`：保留同步兼容入口，但正常上传文件链路不使用它等待。
+
+Celery 任务拆为：
+
+1. `submit_meeting_file_asr`：启动供应商任务并保存 `provider_task_id`。
+2. `poll_meeting_file_asr`：查询一次状态；仍在处理时使用 `countdown=5` 调度下一次查询，然后立即释放当前 worker。
+
+默认参数为：
+
+```text
+轮询间隔：5 秒
+最多次数：240
+最长窗口：约 20 分钟
+```
+
+供应商状态直接使用 DashScope SDK 的 `TaskStatus` 常量：
+
+| 分类 | 状态 | 处理方式 |
+|---|---|---|
+| 成功 | `SUCCEEDED` | 格式化转录并启动 MeetingAgent |
+| 活跃 | `PENDING`、`RUNNING` | 调度下一次轮询，不标记错误 |
+| 失败 | `FAILED`、`CANCELED`、`UNKNOWN` | 写入明确错误状态 |
+| 其他或缺失 | 不在以上集合 | 视为不支持的响应，避免无限轮询 |
+
+判断顺序很重要：代码先处理成功和已知失败，再检查：
+
+```python
+if provider_status not in ASR_ACTIVE_PROVIDER_STATUSES:
+    _mark_transcription_error(...)
+```
+
+所以 `PENDING` 和 `RUNNING` 不会进入错误分支，只有“不属于活跃集合”的未知值才会标记错误。
+
+查询接口临时异常也不会立即终止任务，而是在剩余尝试次数内重新调度；达到上限后才标记超时。
+
+#### 19.5.7 防止 Celery 重试重复提交供应商 ASR
+
+供应商接受任务后，立即将以下内容写入 `task.task_result`：
+
+```python
+{
+    "status": "asr_waiting",
+    "provider_task_id": "...",
+}
+```
+
+如果 starter 因 Celery 重投或重试再次执行，并发现已有 `provider_task_id`，它不会再次调用 DashScope `submit()`，而是恢复轮询：
+
+```text
+已有 asr_waiting + provider_task_id
+→ schedule poll
+→ 返回 already_submitted
+```
+
+这解决的是“启动器至少一次投递导致重复创建供应商任务”的问题。当前实现尚未为多个重复 poll 增加分布式锁；极端重复投递下可能出现多条状态查询链，详见 19.12。
+
+#### 19.5.8 `public_url` 只在文件 ASR 阶段使用
+
+`public_url` 表示用户上传音频的公网地址，供应商必须通过该 URL 下载音频。因此它只在下面的链路中有意义：
+
+```text
+transcription
+→ submit_meeting_file_asr(task_id, public_url)
+→ DashScope submit(file_urls=[public_url])
+```
+
+一旦 `poll_meeting_file_asr` 获得完整转录，后续调用只传：
+
+```python
+MeetingAnalysisRequest.from_transcript(
+    sentences_with_time=...,
+    complete_text=...,
+)
+```
+
+`MeetingProcessingService.process()` 不再接收 `public_url`。这避免分析阶段误用 URL 再次启动 ASR。
+
+`MeetingAnalysisRequest.from_file()` 仅保留给 `MeetingAgent.run(public_url)` 这个旧版同步兼容入口，不是当前 Celery 上传文件主流程。
+
+#### 19.5.9 提取 `MeetingProcessingService` 作为持久化边界
+
+Service 统一负责：
+
+1. 根据 `task_id` 读取转录任务。
+2. 使用显式 request 调用 MeetingAgent。
+3. 写入 `Transcription.status` 和 `task_result`。
+4. 同步更新关联 `Meeting` 为 `FINISH` 或 `ERROR`。
+5. 分析成功后尝试投递向量索引任务。
+
+仓储、Agent factory 和 indexing enqueue 函数通过构造参数注入，使测试不需要真实数据库、模型和 Celery broker。
+
+#### 19.5.10 将音频归档移出实时分析关键路径
+
+实时会议结束后先创建带完整 `realtime_asr_text` 的 Transcription，再分别投递：
+
+- `transcription`：直接分析实时转录。
+- `archive_meeting_audio`：合并 PCM、上传 OSS并写回 `file_url`。
+
+归档任务发现 `file_url` 已经存在时会直接返回，使常见重试具备幂等性。音频仍会保留供回放，但不再是生成纪要的前置条件。
+
+#### 19.5.11 将向量索引拆为独立、幂等的任务
+
+`index_meeting_vectors` 在分析结果已经持久化后独立执行。索引内容包括：
+
+- 带时间戳的原始句子。
+- 完整原文的细粒度分块。
+- 会议总结。
+- 行动项。
+- 主题摘要。
+
+每个文档使用稳定 ID，例如：
+
+```text
+meeting:{meeting_id}:sentence:{index}
+meeting:{meeting_id}:chunk:{index}
+meeting:{meeting_id}:summary
+meeting:{meeting_id}:action
+meeting:{meeting_id}:theme:{index}
+```
+
+ChromaDB 使用 `upsert` 而不是随机 ID 的 `add`。同一任务重试会更新同一批文档，不会不断产生重复向量。
+
+`MeetingProcessingService` 捕获“投递索引任务失败”的异常并记录日志，不会把已经完成的分析改为失败。索引任务自身配置 Celery 自动重试。
+
+向量索引的作用是把会议原文和分析结果转换为可做相似度检索的向量文档，供后续 ChatAgent 按会议查询总结、行动项、主题或具体发言。它不是生成纪要的必要步骤，因此适合放在分析完成之后异步执行。
+
+#### 19.5.12 独立模型配置、延迟加载和网络超时
+
+新增 MeetingAgent 专用配置：
+
+```dotenv
+MEETING_MODEL_BASE_URL=...
+MEETING_MODEL_API_KEY=...
+MEETING_MODEL_MODEL=qwen-flash
+MEETING_CHUNK_CHARACTER_LIMIT=12000
+MEETING_CHUNK_OVERLAP_SEGMENTS=1
+```
+
+未配置 `MEETING_MODEL_*` 字段时逐字段回退到 `CHAT_MODEL_*`。这样可以为会议分析选择更低延迟的结构化输出模型，而不影响聊天模型。
+
+`agent` 和 `services` 包的公共导出改为惰性加载，避免 Celery worker 或测试仅导入 Meeting 模块时提前初始化无关 Agent 和服务，降低启动耦合并缓解循环导入。
+
+下载 DashScope 转录 JSON 时增加 30 秒 HTTP timeout，避免网络异常造成无限等待。
+
+### 19.6 新版状态流转
+
+#### 19.6.1 实时会议
+
+```text
+Transcription.status = PENDING
+        ▼
+MeetingAnalysisRequest(source="realtime")
+        ▼
+MeetingAgent
+        ├─ 成功 → task_result.status = complete
+        │         Transcription.status = COMPLETE
+        │         Meeting.status = FINISH
+        │         投递 vector indexing
+        └─ 失败 → task_result.status = complete_with_errors
+                  Transcription.status = ERROR
+                  Meeting.status = ERROR
+```
+
+音频归档使用另一条任务链，不决定分析状态。
+
+#### 19.6.2 上传文件
+
+```text
+PENDING
+→ task_result = {status: asr_waiting, provider_task_id: ...}
+→ provider PENDING/RUNNING：继续轮询
+→ provider SUCCEEDED：构造 source="transcript"
+→ MeetingAgent
+→ COMPLETE 或 ERROR
+```
+
+`task_result.status` 在 ASR 阶段表达内部进度，`Transcription.status` 在最终分析完成前仍不是 `COMPLETE`。
+
+### 19.7 新旧版本详细对比
+
+| 维度 | 旧版 | 新版 |
+|---|---|---|
+| 实时会议分析输入 | 主要依赖合并音频 URL | 直接使用已持久化最终转录 |
+| 实时会议是否重复 ASR | 是 | 否 |
+| 上传文件 ASR | worker 内同步 `wait()` | 提交后返回，每 5 秒单次轮询 |
+| ASR 是否由 LLM 决定 | 是，模型 tool call | 否，调用方按 source 确定 |
+| `public_url` 生命周期 | 进入 MeetingAgent 全流程 | 只用于提交文件 ASR |
+| Service 输入 | 可能从数据库隐式推断 | 必须显式传 `MeetingAnalysisRequest` |
+| 短会议模型调用 | 工具/处理调用后再生成三类结果 | 一次结构化分析调用 |
+| 长会议处理 | 完整文本进入多个结果节点 | 分块 Map 并行提证据，再 Reduce |
+| 分块边界 | 无 | 按转录片段边界并保留可配置重叠 |
+| 证据追溯 | 主要依赖自由文本和时间描述 | 稳定 segment ID 和主题范围 |
+| 输出契约 | 多个松散字典覆盖合并 | Pydantic 结构化输出，再转换兼容字段 |
+| `complete_text` | 容易混入时间/说话人展示前缀 | 实时文本去展示元数据；文件使用原始 ASR 文本 |
+| 音频归档 | 分析前同步完成 | 独立 Celery 任务 |
+| 向量索引 | 分析任务内同步执行 | 分析完成后独立任务 |
+| 索引重试 | 随机 ID 可能重复写入 | 稳定 ID + `upsert` |
+| 索引失败影响 | 可能把会议整体标错 | 不撤销已完成分析 |
+| 文件 ASR starter 重试 | 可能重复提交 | 复用持久化 provider task ID |
+| 模型配置 | 与 ChatAgent 共用 | 可使用独立 Meeting 模型并回退 |
+| 可测试性 | 节点依赖真实模型和工具状态 | request、模型、转录器、仓储和索引均可替换 |
+| LangGraph | 保留，但包含不确定工具循环 | 保留，改为确定性分析编排 |
+
+### 19.8 延迟和资源占用变化
+
+#### 19.8.1 实时会议的用户可见关键路径
+
+旧版近似为：
+
+```text
+T旧 = T音频合并 + T上传 + T文件ASR + T工具编排 + T会议分析 + T向量索引
+```
+
+新版近似为：
+
+```text
+T新 = T会议分析 + T数据库写回
+```
+
+音频归档和向量索引仍然会消耗后台资源，但已经从“用户等待纪要”的串行路径移除。
+
+#### 19.8.2 上传文件的实际收益
+
+上传文件无法消除 `T文件ASR`，因为没有现成文本。优化的是 worker 占用方式：
+
+```text
+旧：一个 Celery 执行槽连续占用整个 ASR 等待时间
+新：提交任务和每次 fetch 只短暂占用执行槽，间隔由 Celery countdown 等待
+```
+
+因此新设计主要提升队列吞吐和故障恢复能力，不应宣称供应商识别本身变快。5 秒轮询还会带来平均约 0～5 秒的完成发现延迟，这是释放 worker 的合理交换。
+
+#### 19.8.3 模型成本变化
+
+- 短会议由“控制/处理 + 三类输出”收敛为一次结构化分析，减少重复输入。
+- 长会议不再把超长全文重复交给三个节点，而是将局部块分发给 Map，再把压缩后的证据交给 Reduce。
+- 长会议仍有 `N` 次 Map 和 1 次 Reduce；它优化的是上下文规模、可并发性和结果可追溯性，不保证所有长度下调用次数更少。
+- 短会议不走 Map–Reduce，避免刚超过任务入口就增加调度和归并开销。
+
+本次代码和单元测试验证了路径和调用次数，没有提供生产耗时基准。上线后应使用真实会议分别记录 ASR、Map、Reduce、数据库写回和索引耗时，再调整阈值和模型。
+
+### 19.9 正确性与失败边界
+
+| 失败点 | 新版处理 | 是否影响已经生成的纪要 |
+|---|---|---|
+| 文件 ASR 提交失败 | Celery starter 自动重试，最终失败写 ERROR | 尚无纪要 |
+| 文件 ASR 查询临时异常 | 继续调度轮询，达到上限才失败 | 尚无纪要 |
+| 供应商返回明确失败 | 写 Transcription 和 Meeting ERROR | 尚无纪要 |
+| MeetingAgent 分析失败 | 保存 `complete_with_errors` 并标记 ERROR | 是，纪要未完成 |
+| 数据库写回失败 | Celery 外层记录并按现有错误逻辑处理 | 结果可能需要重试恢复 |
+| 投递向量索引失败 | 记录异常，不撤销分析 | 否 |
+| 向量写入失败 | 索引任务独立自动重试 | 否 |
+| 音频合并或上传失败 | 归档任务独立重试 | 否，但暂时没有回放文件 |
+
+这种边界遵循一个原则：只有无法产生或保存主会议分析时，会议分析状态才失败；可重建的派生数据失败不应污染主结果。
+
+### 19.10 TDD 与回归测试
+
+优化采用公共接口测试，而不是把测试绑定到 LangGraph 内部实现。主要覆盖：
+
+#### MeetingAgent 工作流
+
+- 实时转录不会调用文件 ASR。
+- 实时 `complete_text` 只包含实际发言，不混入展示时间和说话人标签。
+- 短会议生成兼容结果字段。
+- 长会议进入多个 Map，并且只执行一次 Reduce。
+- Reduce 收到的 `chunk_index` 顺序正确。
+- 旧版 `run(public_url)` 兼容入口仍能直接执行文件转录和分析。
+
+#### MeetingProcessingService 与文件 ASR
+
+- 实时任务显式传入 `source="realtime"` 请求。
+- 完成的文件转录显式传入 `source="transcript"`，不会再次执行 ASR。
+- `transcription` 调用 Service 时必须显式提供 request。
+- starter 重试发现 provider task ID 时恢复轮询，不重复提交。
+- 活跃和失败状态集合直接来自 DashScope SDK 常量。
+
+#### 向量索引
+
+- 重复索引使用完全相同的稳定文档 ID。
+- 第二次运行执行 upsert，不增加重复文档。
+- 句子、细粒度分块、总结、行动项和主题都能进入索引。
+
+推荐回归命令：
+
+```powershell
+backend\.venv\Scripts\python.exe -m unittest `
+  backend.test.test_meeting_agent_workflow `
+  backend.test.test_meeting_processing_service `
+  backend.test.test_meeting_indexing_service
+```
+
+### 19.11 生产排障方法
+
+#### 19.11.1 实时会议结束后仍然触发文件 ASR
+
+检查：
+
+1. `Transcription.realtime_asr_text` 是否为空。
+2. `transcription` 日志是否进入“上传的语音文件”分支。
+3. 会议结束写 MySQL 是否早于删除 Redis 历史。
+4. Celery worker 是否仍在运行旧镜像。
+5. 调用 `service.process()` 时 request.source 是否为 `realtime`。
+
+#### 19.11.2 上传文件一直停留在 `asr_waiting`
+
+检查：
+
+1. `task_result.provider_task_id` 是否存在。
+2. Celery beat 不是必需条件，但 worker 和 broker 必须正常处理 countdown 任务。
+3. 日志是否持续出现 `provider_status=PENDING/RUNNING`。
+4. DashScope `fetch()` 返回字段是否仍为 `task_status`。
+5. 供应商状态值是否属于当前 SDK `TaskStatus`。
+6. 240 次轮询窗口是否满足业务最大文件时长。
+
+#### 19.11.3 会议分析完成但聊天检索不到
+
+分析完成和索引完成是两个状态。依次检查：
+
+1. `index_meeting_vectors` 是否成功入队。
+2. Celery 是否能访问和 backend 相同的 ChromaDB 持久卷。
+3. collection 是否为 `collection_meeting_{meeting_id}`。
+4. 稳定 ID 是否以 `meeting:{meeting_id}:` 开头。
+5. 重试日志是否持续失败；分析完成状态不会因为索引失败自动变回 ERROR。
+
+#### 19.11.4 长会议没有进入 Map–Reduce
+
+检查：
+
+1. `analysis_segments` 总字符数是否真的超过 `MEETING_CHUNK_CHARACTER_LIMIT`。
+2. 配置是否被当前 worker 进程加载；修改环境变量后需要重启 worker。
+3. 测试或生产构造 MeetingAgent 时是否传入了覆盖阈值。
+4. 输入是否为空或只包含极少量最终转录。
+
+#### 19.11.5 Map 完成顺序与会议顺序不同
+
+这是并发执行的正常现象。应检查 `ChunkMeetingAnalysis.chunk_index` 是否在 Map 结果中保留，以及 Reduce 是否在模型调用前排序。不要依赖任务实际完成顺序。
+
+#### 19.11.6 `complete_text` 中仍包含时间和说话人前缀
+
+检查实时行格式是否为：
+
+```text
+[时间范围] [说话人]: 发言内容
+```
+
+当前正则匹配两组方括号和冒号。如果上游格式发生变化，应优先让上游同时保存结构化原文，或更新 `_extract_realtime_spoken_text()`，不要再次使用 `"\n".join(sentences_with_time)` 代替原文。
+
+### 19.12 已知边界和后续加固
+
+- **分块阈值是字符数，不是模型 token 数。** 中文字符与 token 较接近但并不等价，英文、代码和特殊符号的比例差异更大。后续可使用目标模型 tokenizer 计算 token，并预留输出空间。
+- **当前按转录片段边界切分，不按主题自然边界切分。** 重叠能缓解上下文断裂，但不能保证每个主题完整落在单块内。后续可增加轻量主题边界检测，同时保持最大 token 限制兜底。
+- **`Send` 提供动态 fan-out，不等于无限物理并发。** 应根据模型限流配置 LangGraph 最大并发，避免大量 Map 同时触发 429 或连接耗尽。
+- **重复 poll 尚无分布式唯一锁。** starter 不会重复创建供应商任务，但极端 Celery 重投可能形成多条 poll 链。后续可用 Redis 锁、数据库 compare-and-set 或独立 poll generation ID 保证同一 provider task 只有一条有效轮询链。
+- **分析任务也需要更强的最终幂等保护。** 多条 poll 在同一时刻观察到 `SUCCEEDED` 时，可能重复调用 MeetingAgent；向量 upsert 已经幂等，但模型调用仍会重复产生费用。可增加 `ASR_SUCCEEDED → ANALYZING` 的原子状态迁移。
+- **`MeetingAgent.run(public_url)` 仍是同步兼容入口。** 业务主链路不使用它；如果没有外部调用方，可在后续版本弃用，从图中彻底移除直接文件转录职责。
+- **单次结构化分析需要业务评测。** 它降低了短会调用成本，但总结、行动项和主题的质量仍应通过固定会议样本集比较，不能只以测试通过代替内容质量评估。
+- **索引没有独立持久化状态。** 当前通过 Celery 日志和向量库内容判断是否完成。若前端需要展示“纪要可用、索引处理中”，应增加独立 indexing status 和人工重试入口。
+- **音频归档和分析完成顺序不固定。** 前端应分别处理纪要可用和回放文件可用，不能假设 `Meeting.status=FINISH` 时 `file_url` 一定已经写入。
+- **没有生产性能基线。** 后续应记录各阶段开始/结束时间、字符/token 数、chunk 数、模型名称、重试次数和 provider task ID，并用 P50/P95 对比优化效果。
+
+### 19.13 关键代码位置
+
+| 文件 | 作用 |
+|---|---|
+| `backend/agent/meeting/agent.py` | MeetingAgent LangGraph、短长会议路由、Map–Reduce |
+| `backend/agent/meeting/state.py` | 图状态以及 `chunk_results` 的追加 reducer |
+| `backend/agent/meeting/models.py` | 类型化请求、结构化分析结果和旧接口转换 |
+| `backend/agent/meeting/tools/asr.py` | ASR 完成结果格式化和同步兼容入口 |
+| `backend/services/dashscope_file_asr.py` | DashScope submit/fetch/transcribe 封装 |
+| `backend/services/meeting_processing_service.py` | 分析、数据库状态写回和索引投递边界 |
+| `backend/services/meeting_indexing_service.py` | 可重试、稳定 ID 的会议向量索引 |
+| `backend/task/tasks.py` | 文件 ASR starter/poller、实时分析、音频归档和索引 Celery 任务 |
+| `backend/app/api/v1/meeting.py` | 会议结束时拆分分析和音频归档 |
+| `backend/rag/embedding.py` | ChromaDB 批量向量 upsert |
+| `backend/settings.py` | Meeting 模型和分块配置 |
+| `backend/test/test_meeting_agent_workflow.py` | MeetingAgent 公共行为测试 |
+| `backend/test/test_meeting_processing_service.py` | Service、显式请求和文件 ASR 调度测试 |
+| `backend/test/test_meeting_indexing_service.py` | 索引幂等性测试 |
+
+### 19.14 最终结论
+
+本次优化的核心不是把 MeetingAgent 改成普通函数，而是重新划分职责：
+
+```text
+ASR 负责得到可靠原文
+MeetingAnalysisRequest 负责声明输入来源
+LangGraph 负责可扩展的分析编排
+MeetingProcessingService 负责主结果持久化
+Celery 独立任务负责远端轮询、音频归档和向量索引
+```
+
+新版首先消除了实时会议最昂贵的重复文件 ASR，再减少短会议重复模型调用，并为长会议建立有界、可并行、证据可追溯的 Map–Reduce。与此同时，音频归档和向量索引从主分析失败边界中分离，解决了“纪要已经生成，却因为派生任务失败而整体失败”的状态语义问题。
+
+LangGraph 继续保留在 MeetingAgent 内部，并从不确定的工具调用循环变为确定性的业务图。这既改善当前延迟，也为后续增加节点保留了清晰扩展位置。
 
 ---
 

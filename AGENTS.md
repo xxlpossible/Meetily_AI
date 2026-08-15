@@ -4,7 +4,13 @@
 - `test` is the integration/test branch.
 - Feature work is done on development branches created from `main`.
 
-Workflow for any change:
+## Git authority
+
+- By default, modify files and run verification while leaving all changes unstaged.
+- Stage, commit, switch branches, merge, push, or create a pull request only when the user explicitly authorizes that Git action in the current request.
+- The user decides when changes are committed and when development branches are merged into `test` or `main`.
+
+When the user explicitly authorizes Git finalization, follow this workflow:
 
 1. From `main`, create a development branch (e.g. `git checkout main && git checkout -b feat/xxx`).
 2. Do the development work and commit on that branch.
@@ -14,6 +20,10 @@ Workflow for any change:
 Do not commit directly to `main` or `test`.
 
 ## Agent skills
+
+### Backend tests
+
+All backend test scripts must be created in `backend/test/`.
 
 ### Issue tracker
 

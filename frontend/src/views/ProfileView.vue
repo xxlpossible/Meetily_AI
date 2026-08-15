@@ -154,11 +154,6 @@ onMounted(() => {
           <h1 class="page-title">个人中心</h1>
           <p class="page-subtitle">管理您的头像、用户名与密码</p>
         </div>
-        <div class="quick-actions">
-          <el-button text @click="router.push('/dashboard')">
-            <el-icon><ArrowLeft /></el-icon>&nbsp;返回工作台
-          </el-button>
-        </div>
       </div>
 
       <!-- ========== 主体卡片 ========== -->
