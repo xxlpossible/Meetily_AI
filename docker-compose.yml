@@ -15,6 +15,10 @@ services:
     container_name: meetily-nginx
     ports:
       - "80:80"
+      - "443:443"
+    volumes:
+      # Mount the whole tree because live certificates are symlinks into archive/.
+      - /etc/letsencrypt:/etc/letsencrypt:ro
     environment:
       - TZ=Asia/Shanghai
     depends_on:
