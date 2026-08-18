@@ -1,96 +1,86 @@
-# Meetily 2 核 2G 与 `www.meetilyai.cn` 部署说明
+# Meetily 2 核 2G 域名与 HTTPS 部署说明
 
-> **暂不启用：** `www.meetilyai.cn` 正在进行 ICP 备案。当前测试环境使用 IP + HTTP，本文件仅保留为备案完成后的上线指南。当前部署请参考 [2 核 2G IP 测试部署说明](./DEPLOY_2C2G_IP_TEST.md)。
+本文是当前生产部署基准：网站主入口为 `https://meetilyai.cn`，`www.meetilyai.cn` 自动跳转到根域，会议使用 `turn.meetilyai.cn` 提供 STUN/TURN。
 
-本文说明如何将 Meetily 从 2 核 4G 调整到 2 核 2G，并使用 `https://www.meetilyai.cn` 作为正式网站入口。
+## 1. 当前服务配置
 
-## 1. 本次项目配置
-
-生产环境由以下容器组成：Nginx、FastAPI、Celery、MySQL、Redis 和 Coturn。2G 内存下的容器上限合计为 1568MiB，预留约 480MiB 给 Ubuntu、Docker daemon 和文件缓存。
-
-| 服务 | 内存上限 | 内存预留 | 关键调整 |
+| 服务 | 内存上限 | 内存预留 | 说明 |
 | --- | ---: | ---: | --- |
-| Nginx | 64MiB | 32MiB | 开放 80/443 |
-| FastAPI | 640MiB | 384MiB | 保持单 Uvicorn worker |
-| Celery | 320MiB | 192MiB | 并发从 4 降至 2 |
-| MySQL | 384MiB | 256MiB | buffer pool 256MiB，最大连接数 50 |
-| Redis | 96MiB | 64MiB | `maxmemory` 64MiB |
-| Coturn | 64MiB | 32MiB | 保留公网中继能力 |
+| Nginx | 48MiB | 24MiB | 80 跳转、443 HTTPS、API/WSS 代理 |
+| FastAPI | 416MiB | 256MiB | 单 Uvicorn worker |
+| Celery | 352MiB | 192MiB | solo pool，单任务并发 |
+| MySQL | 256MiB | 160MiB | buffer pool 128MiB，最大连接数 30 |
+| Redis | 80MiB | 48MiB | `maxmemory` 48MiB |
+| Coturn | 48MiB | 24MiB | 32 个 UDP relay 端口 |
 
-FastAPI、MySQL 和 Redis 端口不再映射到宿主机公网，只允许容器通过 `meetily-net` 内部网络访问。
+FastAPI、MySQL 和 Redis 只通过 Docker 内部网络访问，不映射到公网。
 
-## 2. 变配前备份
+## 2. DNS 与安全组
 
-ECS 降配会重启或停止实例。先在服务器上备份数据库，并为 ECS 创建快照：
-
-```bash
-cd /home/meetily/meetily
-docker compose exec -T mysql sh -c \
-  'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' \
-  > "mysql-backup-$(date +%Y%m%d-%H%M%S).sql"
-```
-
-确认备份文件非空后，再在阿里云控制台创建系统盘快照并安排维护窗口。
-
-## 3. 配置宿主机 swap
-
-2G 内存必须配置 swap 作为峰值保护。以下命令创建 2G swap；如果服务器已经存在足够的 swap，不要重复执行：
-
-```bash
-free -h
-sudo fallocate -l 2G /swapfile
-sudo chmod 600 /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
-echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-free -h
-```
-
-swap 只能降低突发 OOM 风险，不能代替物理内存。应避免同时处理多个大型知识库文件和长会议录音。
-
-## 4. 配置 DNS
-
-在域名 DNS 控制台添加以下记录：
+DNS 记录：
 
 | 主机记录 | 类型 | 记录值 |
 | --- | --- | --- |
-| `www` | A | ECS 公网 IPv4 |
+| `@` | A | ECS 公网 IPv4 |
+| `www` | CNAME 或 A | `meetilyai.cn` 或 ECS 公网 IPv4 |
 | `turn` | A | ECS 公网 IPv4 |
 
-`turn.meetilyai.cn` 必须直接解析到 ECS 公网 IP，不能放在普通 HTTP 反向代理或 CDN 后面。
+验证：
 
-本配置只将 `www.meetilyai.cn` 作为网站入口。如果需要让 `meetilyai.cn` 自动跳转到 `www`，需要额外添加根域 DNS、为证书增加 `meetilyai.cn`，再给 Nginx 添加根域跳转服务块。
+```bash
+getent ahostsv4 meetilyai.cn
+getent ahostsv4 www.meetilyai.cn
+getent ahostsv4 turn.meetilyai.cn
+```
 
-中国内地 ECS 对公网提供网站服务时，应先完成所需的 ICP 备案流程。
-
-## 5. 配置阿里云安全组
-
-入方向仅开放业务需要的端口：
+安全组入方向只开放：
 
 | 端口 | 协议 | 来源 | 用途 |
 | --- | --- | --- | --- |
-| 80 | TCP | `0.0.0.0/0` | HTTP 跳转与证书验证 |
-| 443 | TCP | `0.0.0.0/0` | HTTPS 网站与 WSS |
-| 3478 | TCP/UDP | `0.0.0.0/0` | TURN/STUN |
-| 49152-50175 | UDP | `0.0.0.0/0` | TURN relay |
-| 22 | TCP | 管理员固定 IP | SSH 管理 |
+| 80 | TCP | `0.0.0.0/0` | HTTP 跳转及证书验证 |
+| 443 | TCP | `0.0.0.0/0` | HTTPS 与 WSS |
+| 3478 | TCP/UDP | `0.0.0.0/0` | STUN/TURN |
+| 49152-49183 | UDP | `0.0.0.0/0` | TURN relay |
+| 22 | TCP | 管理员固定 IP | SSH |
 
-删除或禁用 31818、3306 和 6379 的公网入方向规则。
+不要向公网开放 31818、3306 或 6379。
 
-## 6. 配置生产环境变量
+## 3. HTTPS 证书
 
-首次部署时从模板创建 `.env`；已有 `.env` 时只补充或修改下面列出的配置，不要覆盖现有密钥：
+证书必须同时覆盖根域和 `www`。服务器当前项目目录为 `/root/meetily`：
 
 ```bash
-cd /home/meetily/meetily
-cp .env.production .env
-chmod 600 .env
+cd /root/meetily
+docker compose stop nginx
+
+sudo certbot certonly \
+  --standalone \
+  --cert-name meetilyai.cn \
+  -d meetilyai.cn \
+  -d www.meetilyai.cn \
+  --email <你的邮箱> \
+  --agree-tos \
+  --no-eff-email
 ```
 
-编辑 `.env`：
+尖括号仅表示占位符，实际执行时邮箱不能带 `<` 或 `>`。如果 `sudo certbot certificates` 已显示证书有效，可以跳过签发命令。
+
+验证证书：
+
+```bash
+sudo certbot certificates
+sudo test -r /etc/letsencrypt/live/meetilyai.cn/fullchain.pem
+sudo test -r /etc/letsencrypt/live/meetilyai.cn/privkey.pem
+```
+
+`live` 中的证书是指向 `archive` 的符号链接，因此 Compose 必须只读挂载整个 `/etc/letsencrypt`。
+
+## 4. 服务器环境变量
+
+保留服务器 `.env` 中原有数据库、JWT、OSS 和模型密钥，只更新以下项目：
 
 ```ini
-CORS_ORIGINS=https://www.meetilyai.cn
+CORS_ORIGINS=https://meetilyai.cn,https://www.meetilyai.cn
 
 COTURN_REALM=turn.meetilyai.cn
 COTURN_EXTERNAL_IP=<ECS公网IPv4>
@@ -99,77 +89,42 @@ WEBRTC_TURN_URLS=turn:turn.meetilyai.cn:3478?transport=udp,turn:turn.meetilyai.c
 WEBRTC_REQUIRE_TURN=true
 COTURN_CREDENTIAL_TTL_SECONDS=86400
 COTURN_MIN_PORT=49152
-COTURN_MAX_PORT=50175
+COTURN_MAX_PORT=49183
 ```
 
-`COTURN_EXTERNAL_IP` 必须填写数字形式的公网 IPv4，不能填写域名、容器 IP 或私网 IP。
+`COTURN_EXTERNAL_IP` 必须是数字公网 IPv4。不要重新生成 `.secrets/coturn_shared_secret`，也不要提交 `.env` 或 `.secrets`。
 
-生成 Coturn 密钥：
+## 5. 项目配置
+
+项目已完成以下切换：
+
+- `frontend/Dockerfile` 将 `nginx/nginx.https.conf` 复制为默认配置并声明 80/443。
+- `docker-compose.yml` 发布 80/443，并将 `/etc/letsencrypt` 只读挂载进 Nginx。
+- `nginx/nginx.https.conf` 将 HTTP 和 `www` 统一跳转到 `https://meetilyai.cn`。
+- `.env.production` 提供正式域名与 TURN 模板；服务器 `.env` 仍需填写实际公网 IP。
+
+## 6. 构建与部署
+
+先校验，再替换正在运行的 Nginx：
 
 ```bash
-mkdir -p .secrets
-openssl rand -hex 32 > .secrets/coturn_shared_secret
-chmod 600 .secrets/coturn_shared_secret
-```
+cd /root/meetily
 
-不要将 `.env` 或 `.secrets` 上传到 Git。
-
-## 7. 首次签发 HTTPS 证书
-
-确认 `www.meetilyai.cn` 已解析到 ECS 后，先停止占用 80 端口的 Nginx，再使用 Certbot standalone 模式签发证书：
-
-```bash
-cd /home/meetily/meetily
-docker compose stop nginx || true
-sudo apt update
-sudo apt install -y certbot
-sudo certbot certonly --standalone \
-  -d www.meetilyai.cn \
-  --email <你的邮箱> \
-  --agree-tos \
-  --no-eff-email
-```
-
-确认以下文件存在：
-
-```bash
-sudo ls -l /etc/letsencrypt/live/www.meetilyai.cn/fullchain.pem
-sudo ls -l /etc/letsencrypt/live/www.meetilyai.cn/privkey.pem
-```
-
-Nginx 容器会以只读方式挂载整个 `/etc/letsencrypt` 目录，从而正确访问证书文件及其位于 `archive` 目录中的符号链接目标。
-
-## 8. 构建并启动
-
-证书存在后，先将 `frontend/Dockerfile` 中的 Nginx 配置切换为：
-
-```dockerfile
-COPY nginx/nginx.https.conf /etc/nginx/conf.d/default.conf
-EXPOSE 80 443
-```
-
-然后在 `docker-compose.yml` 的 Nginx 服务中增加：
-
-```yaml
-ports:
-  - "80:80"
-  - "443:443"
-volumes:
-  - /etc/letsencrypt:/etc/letsencrypt:ro
-  - ./certbot/www:/var/www/certbot:ro
-```
-
-完成这些切换后再构建生产镜像：
-
-```bash
-cd /home/meetily/meetily
-mkdir -p certbot/www
 docker compose config
+docker compose build nginx
+docker compose run --rm --no-deps nginx nginx -t
 docker compose up -d --build
+docker compose exec nginx nginx -t
 docker compose ps
 ```
 
-检查日志和资源占用：
+如果预检提示无法解析 `backend`，先确认后端容器在运行，然后重试：
+
+```bash
+docker compose ps backend
+```
+
+查看日志和资源：
 
 ```bash
 docker compose logs --tail=100 nginx backend celery-worker mysql redis coturn
@@ -177,57 +132,81 @@ docker stats --no-stream
 free -h
 ```
 
-## 9. 验证清单
+## 7. 上线验证
 
 ```bash
+curl -I http://meetilyai.cn
 curl -I http://www.meetilyai.cn
+curl -I https://meetilyai.cn
 curl -I https://www.meetilyai.cn
-curl https://www.meetilyai.cn/health
+curl https://meetilyai.cn/health
 ```
 
 预期结果：
 
-- HTTP 返回 301，跳转到 `https://www.meetilyai.cn`。
-- HTTPS 证书域名为 `www.meetilyai.cn`。
-- `/health` 返回 `OK`。
-- 浏览器 API 请求使用 `/api/v1`，会议 WebSocket 自动使用 `wss://www.meetilyai.cn`。
-- `docker stats` 中所有容器没有持续逼近内存上限。
+- 两个 HTTP 地址均 301 到 `https://meetilyai.cn`。
+- `https://www.meetilyai.cn` 301 到 `https://meetilyai.cn`。
+- 根域 HTTPS 正常返回，`/health` 返回 `OK`。
+- API 使用同源 `/api/v1`，会议 WebSocket 自动使用 `wss://meetilyai.cn`。
 
-如果容器被 OOM kill，可执行：
-
-```bash
-docker inspect <容器名> --format '{{.State.OOMKilled}}'
-dmesg -T | grep -i -E 'oom|killed process'
-```
-
-优先减少同时执行的文件解析任务；不要直接把所有容器上限一起调高。若 FastAPI 或 Celery 在正常单任务场景仍超过上限，2G 规格不适合当前工作负载，应考虑将 MySQL 迁移到 RDS，或恢复 4G 内存。
-
-## 10. 证书自动续期
-
-项目已将宿主机 `certbot/www` 挂载为 Nginx 的 ACME webroot。首次签发后可测试 webroot 续期：
+检查证书 SAN：
 
 ```bash
-sudo certbot renew --dry-run --webroot \
-  --webroot-path /home/meetily/meetily/certbot/www
+openssl s_client \
+  -connect meetilyai.cn:443 \
+  -servername meetilyai.cn </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
 ```
 
-续期成功后添加定时任务：
+证书必须同时包含 `DNS:meetilyai.cn` 和 `DNS:www.meetilyai.cn`。
+
+## 8. Certbot 1.21 自动续期
+
+Ubuntu 22.04 apt 安装的 Certbot 1.21 已创建 `certbot.timer`，但 standalone 续期时必须临时释放 80 端口。使用续期 hook 目录让 Certbot 自动停止并恢复容器。
+
+创建 `/etc/letsencrypt/renewal-hooks/pre/meetily-stop-nginx.sh`：
+
+```sh
+#!/bin/sh
+/usr/bin/docker compose \
+  -f /root/meetily/docker-compose.yml \
+  --project-directory /root/meetily \
+  stop nginx
+```
+
+创建 `/etc/letsencrypt/renewal-hooks/post/meetily-start-nginx.sh`：
+
+```sh
+#!/bin/sh
+/usr/bin/docker compose \
+  -f /root/meetily/docker-compose.yml \
+  --project-directory /root/meetily \
+  start nginx
+```
+
+授权并验证：
 
 ```bash
-(sudo crontab -l 2>/dev/null; echo \
-  "20 3 * * * certbot renew --quiet --webroot --webroot-path /home/meetily/meetily/certbot/www --deploy-hook 'docker compose -f /home/meetily/meetily/docker-compose.yml exec -T nginx nginx -s reload'") \
-  | sudo crontab -
+sudo chmod 755 \
+  /etc/letsencrypt/renewal-hooks/pre/meetily-stop-nginx.sh \
+  /etc/letsencrypt/renewal-hooks/post/meetily-start-nginx.sh
+
+command -v docker
+sudo certbot renew --dry-run
+docker compose ps nginx
+curl -I https://meetilyai.cn
+systemctl list-timers --all | grep certbot
 ```
 
-如果实际项目目录不是 `/home/meetily/meetily`，必须同步替换以上路径。
+如果 `command -v docker` 不是 `/usr/bin/docker`，同步修改两个 hook 中的路径。
 
-## 11. 回滚
+## 9. 回滚
 
-如果降配后服务无法稳定运行：
+如果 HTTPS Nginx 无法启动：
 
-1. 停止高内存任务，保留数据库和基础 API。
-2. 查看 `docker stats`、容器日志和 OOM 记录。
-3. 恢复 ECS 到 2 核 4G，重启实例。
-4. 必要时使用变配前快照和 MySQL 备份恢复。
+1. 查看 `docker compose logs nginx` 和 `docker compose exec nginx nginx -t`。
+2. 确认证书及私钥路径可读。
+3. 临时将 `frontend/Dockerfile` 切回 `nginx/nginx.conf` 和 `EXPOSE 80`。
+4. 从 Compose 移除 443 与证书挂载，重新构建 Nginx。
 
-容器数据保存在命名卷中，普通的 `docker compose down` 不会删除数据。不要执行 `docker compose down -v`。
+普通 `docker compose down` 不会删除数据卷；不要执行 `docker compose down -v`。

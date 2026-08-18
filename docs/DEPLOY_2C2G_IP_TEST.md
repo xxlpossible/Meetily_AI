@@ -1,5 +1,7 @@
 # Meetily 2 核 2G IP 测试部署说明
 
+> **历史配置：** ICP 备案已经完成，当前生产入口已切换到 `https://meetilyai.cn`。本文仅保留用于排障或临时回退；正常部署请使用 [域名与 HTTPS 部署说明](./DEPLOY_2C2G_WWW_DOMAIN.md)。
+
 本文用于 ICP 备案期间，将 Meetily 以 `http://<ECS公网IP>` 部署到 2 核 2G 阿里云 ECS 进行资源与基础功能测试。当前配置不启用域名、HTTPS、443 端口或证书挂载。
 
 ## 1. 当前运行模式
@@ -151,4 +153,4 @@ dmesg -T | grep -i -E 'oom|killed process'
 
 ## 10. 备案完成后的切换
 
-备案完成后不要直接在服务器上临时覆盖配置。按照 [www.meetilyai.cn HTTPS 部署说明](./DEPLOY_2C2G_WWW_DOMAIN.md) 完成 DNS、证书、Nginx、443 和环境变量切换，并重新验证会议麦克风与 WSS。
+按照 [meetilyai.cn HTTPS 部署说明](./DEPLOY_2C2G_WWW_DOMAIN.md) 完成 DNS、证书、Nginx、443 和环境变量切换，并重新验证会议麦克风与 WSS。
