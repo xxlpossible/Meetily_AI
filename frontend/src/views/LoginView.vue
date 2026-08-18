@@ -181,7 +181,8 @@ async function handleRegister() {
 .login-page {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  min-height: 100vh;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
 }
 

@@ -4,6 +4,7 @@ import { ref } from 'vue'
 import { useAuthStore } from '@/stores'
 import { useRouter, useRoute } from 'vue-router'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import SiteFooter from '@/components/SiteFooter.vue'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -141,6 +142,8 @@ function handleHomeClick() {
     <main class="main-content">
       <slot />
     </main>
+
+    <SiteFooter />
 
     <!-- 移动端底部Tab导航 -->
     <nav class="bottom-tabs">
