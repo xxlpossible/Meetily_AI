@@ -791,8 +791,18 @@ class MeetingManager:
             except Exception:
                 pass
 
-        # 收集所有录音（含已离会者）
-        participants_info = list(room.recordings.values())
+        # 收集所有录音（含已离会者）。只向归档流程暴露稳定的业务字段，
+        # capture_sessions 等运行时状态可能包含 bytes 键，不能进入 Celery JSON 消息。
+        participants_info = [
+            {
+                "user_id": recording["user_id"],
+                "username": recording["username"],
+                "audio_file_path": recording["audio_file_path"],
+                "join_offset_seconds": recording["join_offset_seconds"],
+                "avatar": recording.get("avatar"),
+            }
+            for recording in room.recordings.values()
+        ]
         logger.info(f"会议 {meeting_id} 已结束，收集到 {len(participants_info)} 路录音（当前在线 {len(room.participants)} 人）")
         return participants_info
 
