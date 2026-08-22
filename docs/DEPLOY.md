@@ -1,6 +1,6 @@
 # Meetily 生产环境部署指南
 
-> **当前生产配置说明：** 本文保留原 2 核 4G 部署背景。当前 2 核 2G ECS 已切换到 `meetilyai.cn` HTTPS，请以 [Meetily 2 核 2G 域名与 HTTPS 部署说明](./DEPLOY_2C2G_WWW_DOMAIN.md) 为准；旧的 [IP 测试说明](./DEPLOY_2C2G_IP_TEST.md) 仅用于回溯。
+> **当前生产配置说明：** 正式入口为 `https://meetilyai.cn`，`www.meetilyai.cn` 自动跳转到根域，会议 STUN/TURN 使用 `turn.meetilyai.cn`。本文是部署、域名和 HTTPS 配置的统一维护入口。
 
 > 从零开始，将 Meetily（智能会议纪要助手）部署到阿里云 ECS 云服务器。
 > 适用配置：**2核4G**，操作系统 **Ubuntu 22.04**。
@@ -21,7 +21,7 @@
 - [10. 2核4G 内存优化说明](#10-2核4g-内存优化说明)
 - [11. 故障排查 FAQ](#11-故障排查-faq)
 - [12. 数据备份与迁移](#12-数据备份与迁移)
-- [13. HTTPS 上线（ICP 备案通过后）](#13-https-上线icp-备案通过后)
+- [13. 域名与 HTTPS 上线](#13-域名与-https-上线)
 
 ---
 
@@ -414,7 +414,7 @@ docker run hello-world
 
 ## 5. 上传项目代码
 
-### 方式一：Git 克隆（推荐）
+### 5.1 Git 克隆（推荐）
 
 ```bash
 # 在服务器上克隆项目
@@ -423,14 +423,7 @@ git clone https://github.com/你的用户名/the_graduation_project.git meetily
 cd meetily
 ```
 
-### 方式二：SCP 上传
-
-```bash
-# 在本地执行（将整个项目上传到服务器）
-scp -r /path/to/the_graduation_project root@<公网IP>:/home/meetily/meetily
-```
-
-### 切换项目到正确的分支
+### 5.2 切换项目到正确的分支
 
 ```bash
 cd /home/meetily/meetily
@@ -442,7 +435,7 @@ git branch --show-current   # 查看你当前的分支
 
 ## 6. 配置环境变量
 
-### 5.1 复制并编辑生产环境变量
+### 6.1 复制并编辑生产环境变量
 
 ```bash
 cd /home/meetily/meetily
@@ -462,7 +455,7 @@ openssl rand -hex 32 > .secrets/coturn_shared_secret
 chmod 600 .secrets/coturn_shared_secret
 ```
 
-### 5.2 必填配置项
+### 6.2 必填配置项
 
 以下是**必须填写**的配置项（在 `.env` 中找到并替换）：
 
@@ -479,29 +472,31 @@ chmod 600 .secrets/coturn_shared_secret
 | `EMBEDDINGS_API_KEY` | Embedding 模型 API Key | SiliconFlow 等平台获取 |
 | `RERANK_API_KEY` | Rerank 模型 API Key | 同上 |
 
-### 5.3 生产环境 CORS 配置
+### 6.3 生产环境域名、CORS 与 WebRTC 配置
 
-如果你的域名是 `meetily.example.com`，在 `.env` 中设置：
-
-```bash
-CORS_ORIGINS=http://meetily.example.com,https://meetily.example.com
-```
-
-将示例 IP 替换为真实 ECS 公网 IPv4：
+正式域名部署时，在服务器 `.env` 中使用以下配置：
 
 ```ini
-# IP 测试阶段 Coturn realm 和 external-ip 均使用公网 IPv4。
-COTURN_REALM=<ECS公网IPv4>
+CORS_ORIGINS=https://meetilyai.cn,https://www.meetilyai.cn
+
+COTURN_REALM=turn.meetilyai.cn
 COTURN_EXTERNAL_IP=<ECS公网IPv4>
-WEBRTC_STUN_URLS=stun:<ECS公网IPv4>:3478
-WEBRTC_TURN_URLS=turn:<ECS公网IPv4>:3478?transport=udp,turn:<ECS公网IPv4>:3478?transport=tcp
+WEBRTC_STUN_URLS=stun:turn.meetilyai.cn:3478
+WEBRTC_TURN_URLS=turn:turn.meetilyai.cn:3478?transport=udp,turn:turn.meetilyai.cn:3478?transport=tcp
 WEBRTC_REQUIRE_TURN=true
 COTURN_CREDENTIAL_TTL_SECONDS=86400
 COTURN_MIN_PORT=49152
-COTURN_MAX_PORT=50175
+COTURN_MAX_PORT=49183
 ```
 
-### 5.4 config.yaml 说明
+注意：
+
+- `COTURN_EXTERNAL_IP` 必须填写纯数字的 ECS 公网 IPv4，不能填写域名。
+- 不要把 HTTP 来源留在正式环境的 `CORS_ORIGINS` 中。
+- `.secrets/coturn_shared_secret` 创建后应持续复用，不要在每次部署时重新生成。
+- 安全组必须开放 Coturn 使用的 3478 TCP/UDP 和 49152-49183 UDP，详见第 13 节。
+
+### 6.4 config.yaml 说明
 
 `config.yaml` 默认已配置为 Docker 地址，密码通过 `${MYSQL_ROOT_PASSWORD}` 从 `.env` 动态注入：
 
@@ -515,7 +510,7 @@ celery_redis_url: "redis://redis:6379/9"
 - **部署到服务器**：无需任何修改，`docker compose up -d` 即可
 - **本地开发**：设置环境变量 `LOCAL_DEV=true`，`settings.py` 会自动将 `mysql`/`redis` 替换为 `127.0.0.1`
 
-### 5.5 部署后如何修改 config.yaml
+### 6.5 部署后如何修改 config.yaml
 
 **config.yaml 通过 Volume 挂载，部署后可以直接在服务器上编辑：**
 
@@ -539,7 +534,7 @@ docker compose restart backend celery-worker
 - 密码：通过 `.env` 中的 `MYSQL_ROOT_PASSWORD` 注入，改 `.env` 就行
 - 所有 LLM 模型 API Key：已在 `.env` 中配置，不写在 config.yaml 里
 
-### 5.6 部署后修改 .env 密钥
+### 6.6 部署后修改 .env 密钥
 
 **修改 .env 也是编辑宿主机文件然后重启：**
 
@@ -560,7 +555,7 @@ docker compose up -d
 
 ## 7. 启动服务
 
-### 6.1 构建并启动所有容器
+### 7.1 构建并启动所有容器
 
 ```bash
 cd /home/meetily/meetily
@@ -575,7 +570,7 @@ docker compose up -d --build
 3. 构建前端静态文件（npm ci + vite build）
 4. 按依赖顺序启动容器
 
-### 6.2 查看启动状态
+### 7.2 查看启动状态
 
 ```bash
 # 查看所有容器状态
@@ -590,7 +585,7 @@ docker compose ps
 # meetily-redis      Up (healthy)
 ```
 
-### 6.3 查看日志
+### 7.3 查看日志
 
 ```bash
 # 查看所有服务日志
@@ -610,13 +605,13 @@ docker compose logs --tail=50 backend
 
 ## 8. 验证部署
 
-### 7.1 访问前端
+### 8.1 访问前端
 
 在浏览器中访问：`http://<你的公网IP>`
 
 应能看到 Meetily 的登录/注册页面。
 
-### 7.2 验证 API
+### 8.2 验证 API
 
 ```bash
 # 在服务器上测试 API
@@ -626,7 +621,7 @@ curl http://localhost/api/v1/health
 curl http://<公网IP>/api/v1/health
 ```
 
-### 7.3 验证数据库连接
+### 8.3 验证数据库连接
 
 ```bash
 # 进入 MySQL 容器
@@ -639,7 +634,7 @@ SHOW TABLES;
 EXIT;
 ```
 
-### 7.4 验证 Redis
+### 8.4 验证 Redis
 
 ```bash
 docker compose exec redis redis-cli PING
@@ -650,7 +645,7 @@ docker compose exec redis redis-cli PING
 
 ## 9. 运维管理
 
-### 8.1 常用命令（Docker 命令速查手册）
+### 9.1 常用命令（Docker 命令速查手册）
 
 以下是本项目常用的 Docker 命令，按场景分类整理。所有命令均在项目根目录（含 `docker-compose.yml` 的目录）执行。
 
@@ -778,11 +773,11 @@ docker logs --tail=50 <容器ID>     # 未用 compose 时，用容器 ID 直接�
 docker exec -it backend /bin/sh    # 容器内没有 bash 时用 sh
 ```
 
-### 8.2 更新代码后重新部署
+### 9.2 更新代码后重新部署
 
 **重要**：不需要在本地打包镜像再上传！正确流程是「上传代码 → 服务器上构建」。
 
-#### 第一步：同步远程代码（Git）
+#### 9.2.1 同步远程代码（Git）
 
 ```bash
 cd /home/meetily/meetily
@@ -812,7 +807,7 @@ git pull origin fix/realtime-meeting
 >
 > **⚠️ 重要提醒**：以上 git 命令只更新服务器磁盘上的**源码文件**，运行中的容器仍是旧代码，必须继续执行下面的第二步才会生效。
 
-#### 第二步：重新构建并启动（Docker）
+#### 9.2.2 重新构建并启动（Docker）
 
 ```bash
 # 重新构建并启动（Docker 会利用缓存加速，通常几秒到几十秒）
@@ -841,7 +836,7 @@ docker compose up -d --build --no-deps backend celery-worker
 # --no-deps: 不重启 mysql/redis/nginx，只更新后端
 ```
 
-### 8.3 修改密钥和配置信息
+### 9.3 修改密钥和配置信息
 
 所有敏感信息通过 `.env` 文件管理，**不会被打包进 Docker 镜像**。
 
@@ -879,7 +874,7 @@ docker compose restart backend celery-worker
 > 4. 容器内的 `config.yaml` 中有 `${MYSQL_ROOT_PASSWORD}` 占位符，`settings.py` 启动时自动用环境变量值替换
 > 5. **你永远不需要进入容器内部改任何文件**，只需要改宿主机上的文件然后重启
 
-### 8.4 MySQL 和 Redis 的服务地址
+### 9.4 MySQL 和 Redis 的服务地址
 
 **部署后各服务在 Docker 内部网络中的地址：**
 
@@ -901,7 +896,7 @@ docker compose exec backend ping -c 1 mysql
 mysql -h 127.0.0.1 -P 3306 -u root -p
 ```
 
-### 8.5 代码更新是否会丢失数据？
+### 9.5 代码更新是否会丢失数据？
 
 **不会丢失任何数据！** 这是 Docker Volume 的核心设计。
 
@@ -967,7 +962,7 @@ docker compose up -d --build
 docker compose exec mysql mysql -u root -p -e "SHOW DATABASES;"
 ```
 
-### 8.6 设置 Docker 开机自启
+### 9.6 设置 Docker 开机自启
 
 ```bash
 # Docker 本身已设置开机自启，确认一下
@@ -976,7 +971,7 @@ sudo systemctl enable docker
 # 容器配置了 restart: unless-stopped，会自动重启
 ```
 
-### 8.7 监控资源使用
+### 9.7 监控资源使用
 
 ```bash
 # 查看容器资源占用
@@ -996,7 +991,7 @@ htop
 
 ## 10. 2核4G 内存优化说明
 
-### 9.1 各服务内存分配
+### 10.1 各服务内存分配
 
 | 服务 | 内存上限 | 预留内存 | 实际占用（典型） |
 |------|----------|----------|------------------|
@@ -1010,7 +1005,7 @@ htop
 
 > 2核4G 配置下有约 2GB 余量，运行稳定，不会出现 OOM。
 
-### 9.2 MySQL 优化
+### 10.2 MySQL 优化
 
 ```yaml
 # docker-compose.yml 中已配置：
@@ -1020,7 +1015,7 @@ htop
 --performance-schema=ON          # 开启性能监控（2核4G 内存充足）
 ```
 
-### 9.3 Celery 并发
+### 10.3 Celery 并发
 
 ```yaml
 # celery-worker 配置了 4 个并发 worker（eventlet 协程池）
@@ -1028,7 +1023,7 @@ htop
 --pool=eventlet
 ```
 
-### 9.4 Redis 持久化
+### 10.4 Redis 持久化
 
 ```yaml
 # Redis 使用 AOF 持久化，每秒钟同步一次
@@ -1038,7 +1033,7 @@ htop
 --maxmemory-policy allkeys-lru   # 内存满时淘汰最少使用的 key
 ```
 
-### 9.5 系统级优化
+### 10.5 系统级优化
 
 已配置 2GB swap 空间（见第 2.2 节），极端情况下可防止 OOM。
 
@@ -1161,7 +1156,7 @@ chmod +x /home/meetily/backup.sh
 (crontab -l 2>/dev/null; echo "0 2 * * * /home/meetily/backup.sh") | crontab -
 ```
 
-### 11.2 备份 Docker 数据卷
+### 12.2 备份 Docker 数据卷
 
 ```bash
 # 备份所有数据卷
@@ -1173,7 +1168,7 @@ tar -czf meetily_volumes_$(date +%Y%m%d).tar.gz \
   /var/lib/docker/volumes/meetily-uploads-data
 ```
 
-### 11.3 迁移到新服务器
+### 12.3 迁移到新服务器
 
 ```bash
 # 在旧服务器上
@@ -1194,11 +1189,11 @@ cd meetily
 docker compose up -d
 ```
 
-### 11.4 免费试用到期前迁移
+### 12.4 免费试用到期前迁移
 
 阿里云 300 元免费额度有效期 3 个月。到期前：
 
-1. **备份所有数据**（按 11.1-11.2 节操作）
+1. **备份所有数据**（按 12.1-12.2 节操作）
 2. **下载备份到本地**：`scp root@<IP>:/home/meetily/backups/* ./`
 3. **在新服务器上恢复**（或续费当前实例）
 4. **验证服务正常运行**
@@ -1206,125 +1201,233 @@ docker compose up -d
 
 ---
 
-## 13. HTTPS 上线（ICP 备案通过后）
+## 13. 域名与 HTTPS 上线
 
-> **前提**: ICP 备案审核通过、域名 DNS 解析已指向服务器 `8.148.223.247`、安全组已放行 443 端口。
+本节以正式域名 `meetilyai.cn` 为例。最终访问关系如下：
 
-### 13.1 申请 Let's Encrypt SSL 证书
+- `http://meetilyai.cn` → `https://meetilyai.cn`
+- `http://www.meetilyai.cn` → `https://meetilyai.cn`
+- `https://www.meetilyai.cn` → `https://meetilyai.cn`
+- `turn.meetilyai.cn` → STUN/TURN 服务
 
-SSH 登录服务器后执行：
+开始前应确认域名已完成所需备案，且服务器有稳定的公网 IPv4。
+
+### 13.1 配置 DNS 解析
+
+在域名 DNS 控制台添加以下记录，其中 `<ECS公网IPv4>` 替换为服务器的实际公网地址：
+
+| 主机记录 | 类型 | 记录值 | 用途 |
+|----------|------|--------|------|
+| `@` | A | `<ECS公网IPv4>` | 根域网站 |
+| `www` | CNAME 或 A | `meetilyai.cn` 或 `<ECS公网IPv4>` | www 入口 |
+| `turn` | A | `<ECS公网IPv4>` | STUN/TURN 服务 |
+
+等待解析生效后，在服务器上验证三条记录均解析到预期地址：
+
+```bash
+getent ahostsv4 meetilyai.cn
+getent ahostsv4 www.meetilyai.cn
+getent ahostsv4 turn.meetilyai.cn
+```
+
+DNS 未生效前不要申请证书。Let's Encrypt 必须能通过公网访问根域和 `www` 的 80 端口。
+
+### 13.2 配置安全组和主机防火墙
+
+阿里云安全组入方向只开放业务所需端口：
+
+| 端口 | 协议 | 建议来源 | 用途 |
+|------|------|----------|------|
+| 22 | TCP | 管理员固定 IP | SSH 管理 |
+| 80 | TCP | `0.0.0.0/0` | HTTP 跳转和证书验证 |
+| 443 | TCP | `0.0.0.0/0` | HTTPS 与 WSS |
+| 3478 | TCP/UDP | `0.0.0.0/0` | STUN/TURN |
+| 49152-49183 | UDP | `0.0.0.0/0` | TURN relay |
+
+不要向公网开放 31818、3306 或 6379；FastAPI、MySQL 和 Redis 只通过 Docker 内部网络访问。
+
+如果服务器启用了 UFW，同步放行相同端口：
+
+```bash
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw allow 3478/tcp
+sudo ufw allow 3478/udp
+sudo ufw allow 49152:49183/udp
+sudo ufw status
+```
+
+### 13.3 配置正式环境变量
+
+按照第 6.3 节修改服务器 `.env`。修改完成后重点检查：
+
+```bash
+cd /home/meetily/meetily
+grep -E '^(CORS_ORIGINS|COTURN_REALM|COTURN_EXTERNAL_IP|WEBRTC_(STUN|TURN)_URLS|COTURN_(MIN|MAX)_PORT)=' .env
+```
+
+输出中不应包含真实密钥；不要将 `.env` 或 `.secrets/` 提交到 Git。
+
+### 13.4 申请 Let's Encrypt 证书
+
+项目的 Nginx 容器占用 80 端口，使用 Certbot standalone 验证时需要暂时停止该容器：
 
 ```bash
 cd /home/meetily/meetily
 
-# 安装 certbot（如已安装则跳过）
-sudo apt update && sudo apt install -y certbot
+sudo apt update
+sudo apt install -y certbot
 
-# 创建验证目录
-mkdir -p certbot/www
-
-# 暂时停止 nginx（释放 80 端口供 certbot 验证）
+# 如果 Nginx 正在运行，先释放 80 端口
 docker compose stop nginx
 
-# 申请证书（替换为你的邮箱）
-sudo certbot certonly --standalone \
+sudo certbot certonly \
+  --standalone \
+  --cert-name meetilyai.cn \
   -d meetilyai.cn \
   -d www.meetilyai.cn \
-  --email 你的邮箱@qq.com \
-  --agree-tos --non-interactive
+  --email <你的邮箱> \
+  --agree-tos \
+  --no-eff-email
 ```
 
-申请成功后输出示例：
-```
-Successfully received certificate.
-Certificate is saved at: /etc/letsencrypt/live/meetilyai.cn/fullchain.pem
-Key is saved at:         /etc/letsencrypt/live/meetilyai.cn/privkey.pem
-```
+尖括号只表示占位符，实际邮箱地址不要包含 `<` 或 `>`。如果签发失败，应先运行 `docker compose start nginx` 恢复网站，再排查 DNS 和 80 端口。
 
-### 13.2 切换为 HTTPS 配置
-
-**① 替换 nginx 配置为 HTTPS 版本：**
+验证证书及文件权限：
 
 ```bash
-cp nginx/nginx.https.conf nginx/nginx.conf
+sudo certbot certificates
+sudo test -r /etc/letsencrypt/live/meetilyai.cn/fullchain.pem
+sudo test -r /etc/letsencrypt/live/meetilyai.cn/privkey.pem
 ```
 
-**② 用 XFTP 编辑 `docker-compose.yml`**，将 nginx 部分替换为：
+`/etc/letsencrypt/live/` 下的文件是指向 `archive/` 的符号链接，因此项目已在 `docker-compose.yml` 中只读挂载整个 `/etc/letsencrypt`，不要改成仅挂载两个证书文件。
 
-```yaml
-  nginx:
-    build:
-      context: .
-      dockerfile: frontend/Dockerfile
-    container_name: meetily-nginx
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      # SSL 证书（Let's Encrypt）
-      - /etc/letsencrypt/live/meetilyai.cn/fullchain.pem:/etc/nginx/ssl/fullchain.pem:ro
-      - /etc/letsencrypt/live/meetilyai.cn/privkey.pem:/etc/nginx/ssl/privkey.pem:ro
-    depends_on:
-      - backend
-    networks:
-      - meetily-net
-    restart: unless-stopped
-    mem_limit: 128m
-    mem_reservation: 64m
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-```
+### 13.5 检查 Nginx 配置并上线
 
-**③ 用 XFTP 编辑服务器的 `.env` 文件**，修改 CORS_ORIGINS：
+当前项目已经完成 HTTPS 配置：
 
-```ini
-CORS_ORIGINS=http://meetilyai.cn,https://meetilyai.cn,http://www.meetilyai.cn,https://www.meetilyai.cn
-```
+- `frontend/Dockerfile` 使用 `nginx/nginx.https.conf`，并声明 80/443 端口。
+- `docker-compose.yml` 发布 80/443，并只读挂载 `/etc/letsencrypt`。
+- `nginx/nginx.https.conf` 负责 HTTP 跳转、`www` 跳转、HTTPS、API 和 WebSocket 代理。
 
-### 13.3 重新构建并启动
+不需要在服务器上手工复制或重写 Nginx/Compose 配置。执行配置校验和部署：
 
 ```bash
 cd /home/meetily/meetily
+
+docker compose config
+docker compose build nginx
+
+# 确保后端已运行，以便临时 Nginx 容器可以解析 backend 服务名
+docker compose up -d backend
+docker compose run --rm --no-deps nginx nginx -t
+
 docker compose up -d --build
-docker compose ps    # 确认全部 Up
+docker compose exec nginx nginx -t
+docker compose ps
 ```
 
-### 13.4 验证
-
-| 验证项 | 操作 |
-|--------|------|
-| HTTP 自动跳转 | 访问 `http://meetilyai.cn` → 应跳转到 HTTPS |
-| HTTPS 正常访问 | 访问 `https://meetilyai.cn` → 看到应用首页 |
-| 健康检查 | 访问 `https://meetilyai.cn/health` → 返回 `OK` |
-| SSL 评级 | [SSL Labs 检测](https://www.ssllabs.com/ssltest/analyze.html?d=meetilyai.cn) |
-
-### 13.5 设置证书自动续期
-
-Let's Encrypt 证书有效期 90 天，设置定时任务自动续期：
+所有容器应为 `Up` 或 `healthy`。如果 Nginx 未启动：
 
 ```bash
-# 添加每月 1 号凌晨 2 点自动续期
-(crontab -l 2>/dev/null; echo "0 2 1 * * certbot renew --quiet --pre-hook 'docker compose -f /home/meetily/meetily/docker-compose.yml stop nginx' --post-hook 'docker compose -f /home/meetily/meetily/docker-compose.yml start nginx'") | crontab -
-
-# 确认已添加
-crontab -l
-
-# 测试续期流程（不会实际续期）
-sudo certbot renew --dry-run
+docker compose logs --tail=100 nginx
 ```
 
-### 13.6 故障排查
+### 13.6 验证域名、HTTPS 和 WebSocket 入口
+
+```bash
+curl -I http://meetilyai.cn
+curl -I http://www.meetilyai.cn
+curl -I https://meetilyai.cn
+curl -I https://www.meetilyai.cn
+curl https://meetilyai.cn/health
+```
+
+预期结果：
+
+- 两个 HTTP 地址均返回 301，并跳转到 `https://meetilyai.cn`。
+- `https://www.meetilyai.cn` 返回 301，并跳转到根域。
+- 根域 HTTPS 正常返回，`/health` 返回 `OK`。
+- 前端 API 使用同源 `/api/v1`，会议 WebSocket 使用 `wss://meetilyai.cn`。
+
+检查证书有效期和 SAN：
+
+```bash
+openssl s_client \
+  -connect meetilyai.cn:443 \
+  -servername meetilyai.cn </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+```
+
+证书的 SAN 必须同时包含 `DNS:meetilyai.cn` 和 `DNS:www.meetilyai.cn`。完成网页登录、API 请求和跨网络会议测试后再视为上线成功。
+
+### 13.7 配置证书自动续期
+
+Ubuntu 通过 apt 安装 Certbot 后通常会启用 `certbot.timer`。由于证书使用 standalone 验证，续期前必须停止 Nginx 释放 80 端口，续期后再启动。
+
+创建续期前置脚本：
+
+```bash
+sudo nano /etc/letsencrypt/renewal-hooks/pre/meetily-stop-nginx.sh
+```
+
+写入：
+
+```sh
+#!/bin/sh
+/usr/bin/docker compose \
+  -f /home/meetily/meetily/docker-compose.yml \
+  --project-directory /home/meetily/meetily \
+  stop nginx
+```
+
+创建续期后置脚本：
+
+```bash
+sudo nano /etc/letsencrypt/renewal-hooks/post/meetily-start-nginx.sh
+```
+
+写入：
+
+```sh
+#!/bin/sh
+/usr/bin/docker compose \
+  -f /home/meetily/meetily/docker-compose.yml \
+  --project-directory /home/meetily/meetily \
+  start nginx
+```
+
+授权并测试完整续期流程：
+
+```bash
+sudo chmod 755 \
+  /etc/letsencrypt/renewal-hooks/pre/meetily-stop-nginx.sh \
+  /etc/letsencrypt/renewal-hooks/post/meetily-start-nginx.sh
+
+command -v docker
+sudo systemctl enable --now certbot.timer
+sudo certbot renew --dry-run
+docker compose ps nginx
+curl -I https://meetilyai.cn
+systemctl list-timers --all | grep certbot
+```
+
+如果 `command -v docker` 不是 `/usr/bin/docker`，应同步修改两个 hook 脚本中的路径。不要再额外添加重复的 Certbot crontab。
+
+### 13.8 回滚与故障排查
 
 | 问题 | 排查方式 |
-|------|---------|
-| 证书申请失败 | `sudo certbot certificates` 查看现有证书状态 |
-| 443 端口不通 | `sudo netstat -tlnp \| grep 443` |
-| nginx 启动失败 | `docker compose logs nginx \| tail -50` |
-| HTTPS 访问被拒 | 检查阿里云安全组是否放行 443 端口 |
-| 证书过期 | `sudo certbot renew --dry-run` 确认续期配置正常 |
+|------|----------|
+| 域名未解析或解析错误 | `getent ahostsv4 <域名>`，核对 DNS 记录和 TTL |
+| 证书申请失败 | 检查 80/TCP、安全组、DNS；运行 `sudo certbot certificates` |
+| 443 端口不通 | 检查安全组/UFW，并运行 `sudo ss -lntp \| grep ':443'` |
+| Nginx 启动失败 | `docker compose logs --tail=100 nginx`，检查证书路径和 `nginx -t` |
+| API 返回 502 | `docker compose ps backend` 和 `docker compose logs --tail=100 backend` |
+| 会议跨网络无法连接 | 检查 `turn` DNS、3478 TCP/UDP、relay UDP 端口和 Coturn 日志 |
+| 自动续期失败 | `sudo certbot renew --dry-run`，检查 hook 中的项目路径和 Docker 路径 |
+
+如果 HTTPS Nginx 无法启动，先查看日志并修复证书或配置问题。普通 `docker compose down` 不会删除数据卷；不要执行 `docker compose down -v`。
 
 ---
 
@@ -1367,13 +1470,15 @@ sudo certbot renew --dry-run
 
 | 端口 | 服务 | 对外暴露 | 说明 |
 |------|------|----------|------|
-| 80 | Nginx | ✅ | HTTP 入口 |
-| 443 | Nginx | ✅ | HTTPS 入口（ICP 备案通过后启用） |
-| 31818 | FastAPI | ✅ | 直接访问后端（调试用） |
-| 3306 | MySQL | ✅ | 数据库连接（远程管理） |
-| 6379 | Redis | ✅ | Redis 连接（调试用） |
+| 80 | Nginx | ✅ | HTTP 跳转及 Let's Encrypt 验证 |
+| 443 | Nginx | ✅ | HTTPS 与 WSS 正式入口 |
+| 3478 | Coturn | ✅ | STUN/TURN（TCP/UDP） |
+| 49152-49183 | Coturn | ✅ | TURN relay（UDP） |
+| 31818 | FastAPI | ❌ | 仅 Docker 内部网络访问 |
+| 3306 | MySQL | ❌ | 仅 Docker 内部网络访问 |
+| 6379 | Redis | ❌ | 仅 Docker 内部网络访问 |
 
-> ⚠️ 生产环境建议通过安全组关闭 31818/3306/6379 的对外暴露，仅保留 80 和 443。
+> 生产环境安全组不要开放 31818、3306 或 6379。远程维护数据库时优先使用 SSH 隧道，不要临时把数据库端口暴露给整个公网。
 
 ## 附录 C：目录结构（部署相关）
 
@@ -1384,8 +1489,8 @@ meetily/
 ├── .env.production             # 生产环境变量模板
 ├── .env                        # 生产环境变量（需手动创建）
 ├── nginx/
-│   ├── nginx.conf              # Nginx 配置（ICP 备案期间：纯 HTTP）
-│   └── nginx.https.conf        # Nginx HTTPS 配置（备案通过后启用）
+│   ├── nginx.conf              # 旧版纯 HTTP 配置（仅供回滚参考）
+│   └── nginx.https.conf        # 当前正式 HTTPS 配置
 ├── backend/
 │   ├── Dockerfile              # 后端镜像构建文件
 │   ├── docker-entrypoint.sh    # 启动脚本（等待 MySQL + 初始化 + 启动）
