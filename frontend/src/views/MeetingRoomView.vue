@@ -29,6 +29,7 @@ import {
   reconcileParticipantSnapshot,
 } from '@/utils/meetingRealtime'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import defaultAvatarUrl from '@/assets/default-avatar.png'
 import type { MeetingStateMessage, Participant, TranscriptMessage } from '@/api/types'
 
 const route = useRoute()
@@ -122,8 +123,8 @@ const isLastParticipant = computed(() => {
 })
 
 /** 根据用户 id 从参与者列表获取头像（transcript 中使用） */
-function getAvatar(userId: number): string | null {
-  return participants.get(userId)?.avatar || null
+function getAvatar(userId: number): string {
+  return participants.get(userId)?.avatar || defaultAvatarUrl
 }
 
 // ---- 复制会议 ID ----
@@ -617,10 +618,7 @@ function toggleSidebar() {
           class="participant-pill"
           :class="{ speaking: speakingSpeakers.has(p.id) }"
         >
-          <img v-if="p.avatar" :src="p.avatar" class="pill-avatar-img" alt="" />
-          <div v-else class="pill-avatar" :class="`pill-avatar-${p.id % 4}`">
-            {{ p.name?.charAt(0) || '?' }}
-          </div>
+          <img :src="p.avatar || defaultAvatarUrl" class="pill-avatar-img" alt="" />
           <span>{{ p.name }}</span>
           <span v-if="p.id === authStore.userId" class="pill-host">我</span>
           <div class="pill-dot"></div>
@@ -657,18 +655,10 @@ function toggleSidebar() {
               >
                 <div class="tl-speaker">
                   <img
-                    v-if="getAvatar(data[index].speaker_id)"
-                    :src="getAvatar(data[index].speaker_id) || undefined"
+                    :src="getAvatar(data[index].speaker_id)"
                     class="tl-avatar-img"
                     alt=""
                   />
-                  <div
-                    v-else
-                    class="tl-avatar"
-                    :class="`tl-avatar-${data[index].speaker_id % 4}`"
-                  >
-                    {{ data[index].speaker_name?.charAt(0) || '?' }}
-                  </div>
                   <span class="tl-speaker-name">{{ data[index].speaker_name }}</span>
                 </div>
                 <div class="tl-content">

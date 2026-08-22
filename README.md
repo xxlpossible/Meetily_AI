@@ -1,567 +1,386 @@
-# 智能会议纪要助手（基于 LangChain / LangGraph）
+# Meetily AI：智能会议纪要助手
 
-> 面向多人实时会议的 AI 纪要助手 —— 实时语音转写、多人 WebRTC 协作、LangGraph 自动生成结构化纪要、知识库 RAG 问答与 AI 对话。
+> 面向多人实时会议的 AI 工作空间，提供 WebRTC 语音协作、实时转写、结构化会议分析、会议与知识库 RAG 问答，以及会话式 AI 助手。
 
 ## 项目简介
 
-本项目为毕业设计课题，探索大语言模型（LLM）与实时语音技术在会议场景的落地应用。系统支持多人实时会议（WebRTC Mesh P2P 音频）、实时语音转写（DashScope ASR）、会后自动生成结构化会议纪要（LangGraph 编排），并内置知识库检索增强问答（RAG）与 AI 对话功能。
+Meetily AI 是一个前后端分离的智能会议系统。用户可以创建或加入实时会议，也可以直接上传历史录音；系统会保留带说话人和时间信息的转录，异步生成会议总结、行动项、主题分段和不确定信息，并将会议内容建立向量索引，供后续 AI 对话检索。
 
-### 核心能力
+系统同时提供独立知识库。文档、表格、演示文稿、图片、音频、文本和代码文件会在后台完成解析、分块与向量化，用户可以在对话中选择一个或多个会议、知识库作为讨论范围。
 
-- **多人实时会议**：基于 WebRTC Mesh 的浏览器端 P2P 音频传输（≤4 人），服务端 ffmpeg 混音
-- **实时语音转写**：DashScope ASR WebSocket 流式识别，支持说话人标注
-- **自动纪要生成**：LangGraph 编排多节点工作流，会后自动产出结构化会议纪要
-- **知识库管理**：文件上传 → 异步分块解析 → ChromaDB 向量入库 → RAG 检索问答
-- **AI 对话**：基于知识库的流式 SSE 对话，支持多会话管理
-- **双 Token 鉴权**：Access Token（30 分钟）+ Refresh Token（7 天）JWT 机制
+## 当前功能
+
+### 实时会议
+
+- 创建会议、通过会议 ID 加入、主持人结束或删除会议。
+- 浏览器之间采用 WebRTC Mesh 传输麦克风音频，FastAPI WebSocket 负责鉴权、信令和会议状态广播。
+- 生产环境通过 Coturn 提供 STUN/TURN；后端只向会议成员签发短期 TURN 凭据，不向浏览器暴露共享密钥。
+- 每位参会者独立进行 DashScope 实时 ASR，统一广播带说话人、相对时间和序号的中间/最终转录。
+- 服务端同步保存各路 PCM 音频，并在后台使用 ffmpeg 对齐、合并和归档到 OSS。
+- 支持 WebSocket 自动重连、WebRTC ICE 恢复、连接代际隔离、断线后的会议状态恢复和转录补发。
+- 最终转录按序写入 Redis，会议中可以分页加载更早记录；长列表使用前端虚拟滚动。
+- 会议可选择是否生成 AI 纪要；工作台提供状态统计、搜索、筛选、分页和后台解析进度轮询。
+
+> 当前 WebRTC 媒体能力是多人语音，不是摄像头视频会议。
+
+### 会议分析与录音上传
+
+- 实时会议结束后直接复用已经持久化的最终转录，避免再次进行整段文件 ASR。
+- 支持上传 MP3、WAV 等历史录音，文件上传 OSS 后由 Celery 提交 DashScope 文件 ASR，并以非阻塞任务轮询结果。
+- MeetingAgent 使用确定性的 LangGraph 工作流：短/中会议单次结构化分析，长会议按转录片段切块并并行 Map，再按原顺序 Reduce。
+- 输出包含详细总结、明确行动项、主题及其证据片段范围、不确定信息，并兼容现有前端展示字段。
+- 会议分析、音频归档和向量索引彼此解耦；音频归档或索引失败不会撤销已经生成的纪要。
+- 会议向量索引覆盖原始句子、细粒度文本块、总结、行动项和主题，可被 ChatAgent 按问题类型检索。
+
+### 知识库
+
+- 创建、搜索、分页、更新和软删除知识库。
+- 创建者可以将知识库授权给其他用户；访问者可以读取内容，更新授权和删除等管理操作仅限创建者。
+- 支持 PDF、Word、Excel、PowerPoint、Markdown、HTML、CSV、JSON、常见代码与配置文件。
+- 支持图片 OCR，以及 MP3、WAV、M4A、FLAC 音频转录。
+- 文件上传后由 Celery 异步完成解析、Markdown 化、分块和 ChromaDB 入库，并回写处理中、成功或失败状态。
+- 支持文件列表、类型筛选、解析状态、分块预览和文件删除。
+
+### AI 对话
+
+- 支持多会话管理、会话重命名与删除。
+- 新建会话或后续修改讨论范围时，可选择多个会议和知识库。
+- ChatAgent 先识别总结、行动项、主题、细节或混合意图，再并行检索会议内容、对话记忆和知识库。
+- 检索结果支持相邻块扩展、去重、Rerank 和分级降级策略。
+- 回答通过 SSE 流式返回，聊天消息和会话上下文持久化到 MySQL。
+- 提供不创建正式会话的临时问答接口。
+
+### 账户与安全
+
+- 用户注册、登录和路由鉴权。
+- Access Token + Refresh Token 双 Token；前端在 401 时自动刷新并重放排队请求。
+- 用户名和密码格式校验，密码哈希存储，登录错误统一提示以降低用户名枚举风险。
+- 个人中心支持修改用户名、修改密码和上传头像；未上传头像时显示内置默认头像。
+- 会议、转录、知识库、知识文件和聊天会话均在 API 层执行用户权限校验。
 
 ## 系统架构
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         浏览器（前端）                            │
-│   Vue3 + Vite + Element Plus + Pinia + WebRTC + WebSocket        │
-└───────────────┬─────────────────────────────┬───────────────────┘
-                │ HTTP /api                    │ WebSocket + WebRTC
-                ▼                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    FastAPI 后端（:31818）                         │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │  app/         API 层 —— 路由 / 鉴权 / 中间件              │   │
-│  ├──────────────────────────────────────────────────────────┤   │
-│  │  agent/       Agent 核心 —— ChatAgent / MeetingAgent      │   │
-│  │               LangGraph 编排 nodes / prompts / tools      │   │
-│  ├──────────────────────────────────────────────────────────┤   │
-│  │  rag/         RAG 检索 —— embedding / 检索 / 重排序 / 记忆│   │
-│  ├──────────────────────────────────────────────────────────┤   │
-│  │  services/    业务编排 —— 聊天 / 会议 / ASR / 音频 / 文档 │   │
-│  ├──────────────────────────────────────────────────────────┤   │
-│  │  core/        基础设施 —— database / cache / llm / storage │   │
-│  ├──────────────────────────────────────────────────────────┤   │
-│  │  tasks/       Celery 异步 —— 转录 / 知识库文件解析        │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└───────┬─────────────┬────────────┬────────────────┬─────────────┘
-        │             │            │                │
-        ▼             ▼            ▼                ▼
-   ┌────────┐  ┌──────────┐  ┌─────────┐    ┌────────────┐
-   │ MySQL  │  │DashScope │  │ Redis   │    │ ChromaDB   │
-   │ 业务库 │  │  ASR/LLM │  │缓存/队列│    │ 向量检索   │
-   └────────┘  └──────────┘  └─────────┘    └────────────┘
-                                    │
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ Vue 3 + TypeScript + Pinia + Element Plus                   │
+│ 工作台 / 实时会议 / 会议纪要 / AI 对话 / 知识库 / 个人中心  │
+└──────────┬──────────────────────┬────────────────────────────┘
+           │ HTTPS + SSE          │ WSS 信令/转录
+           ▼                      ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Nginx → FastAPI (:31818，仅 Docker 内网)                     │
+│ API / JWT / 会议房间 / 实时 ASR / Agent 编排 / 权限控制      │
+└───────┬──────────┬──────────┬─────────────┬──────────────────┘
+        │          │          │             │
+        ▼          ▼          ▼             ▼
+     MySQL       Redis     ChromaDB      Celery Worker
+   业务数据    缓存/队列   向量与记忆    ASR/解析/归档/索引
+        │          │          │             │
+        └──────────┴──────────┴──────┬──────┘
                                     ▼
-                          ┌──────────────────┐
-                          │  阿里云 OSS      │
-                          │  会议录音存储    │
-                          └──────────────────┘
+                         DashScope / 模型 API / OSS
+
+浏览器 A ◄──── WebRTC 音频 Mesh ────► 浏览器 B
+    └──────────── Coturn STUN/TURN 中继 ────────────┘
 ```
 
-**核心数据流**：浏览器麦克风 → WebSocket → DashScope ASR 实时转写并持久化 → 会议结束后 MeetingAgent (LangGraph) 直接生成结构化纪要；PCM 合并/OSS 归档和向量索引作为独立 Celery 任务后台完成。上传音频则使用“异步提交文件 ASR → 非阻塞轮询 → MeetingAgent 分析”。
+生产环境由 Docker Compose 编排六个服务：`nginx`、`backend`、`celery-worker`、`mysql`、`redis` 和 `coturn`。FastAPI、MySQL、Redis 不映射到公网；公网只开放 HTTPS 和 TURN 所需端口。
+
+## 关键数据流
+
+### 实时会议
+
+```text
+麦克风 → Web Audio 16 kHz PCM → 带序号/时间的二进制帧 → WebSocket
+                                  ├→ DashScope 实时 ASR → Redis 转录历史 → 房间广播
+                                  └→ 服务端分用户 PCM 文件
+
+会议结束 → 持久化最终转录 → MeetingAgent → MySQL 会议结果
+         ├→ Celery 音频合并/OSS 归档
+         └→ Celery 会议向量索引 → ChromaDB
+```
+
+### 上传录音
+
+```text
+录音上传 → OSS → 提交文件 ASR → Celery 定时轮询 → 带时间/说话人的转录
+       → MeetingAgent → 结构化纪要 → 独立向量索引
+```
+
+### RAG 对话
+
+```text
+问题 → Router
+     ├→ 会议检索
+     ├→ 会话记忆检索
+     └→ 知识库检索（按会话配置启用）
+       → 上下文汇总与降级判定 → LLM → SSE 流式回答
+```
 
 ## 技术栈
 
-### 后端（backend/）
+### 后端
 
-| 类别 | 技术 | 版本 |
-|---|---|---|
-| Web 框架 | FastAPI | ≥0.121 |
-| ASGI 服务器 | Uvicorn | ≥0.38 |
-| ORM | SQLModel | ≥0.0.27 |
-| 数据库 | MySQL（PyMySQL 驱动） | ≥8.x |
-| 缓存/队列 | Redis | ≥7.0 |
-| 异步任务 | Celery + eventlet | ≥5.5 |
-| LLM 编排 | LangChain + LangGraph | ≥1.2.6 |
-| 向量数据库 | ChromaDB | ≥1.3.4 |
-| 语音识别/LLM | DashScope（阿里云通义） | ≥1.25 |
-| 对象存储 | 阿里云 OSS（alibabacloud-oss-v2） | ≥1.2.1 |
-| 鉴权 | PyJWT + passlib（双 Token） | - |
-| 文档解析 | markitdown / docx2txt / pypdf / openpyxl | - |
-| 依赖管理 | uv + pyproject.toml | - |
+| 类别 | 技术 |
+|---|---|
+| Web/API | Python 3.11、FastAPI 0.121、Uvicorn |
+| 数据模型 | Pydantic 2、SQLModel、PyMySQL、MySQL 8 |
+| Agent | LangChain 1.x、LangGraph、OpenAI 兼容模型接口 |
+| 异步任务 | Celery 5.5、Redis 7；生产环境使用 solo 单并发 worker |
+| 向量检索 | ChromaDB、Embedding API、Rerank API |
+| 语音 | DashScope 实时/文件 ASR、ffmpeg |
+| 文档处理 | MarkItDown、pypdf、docx2txt、openpyxl、LibreOffice 可选 |
+| 存储 | 阿里云 OSS，本地/Docker Volume 临时与持久化数据 |
+| 鉴权 | PyJWT、passlib、Access/Refresh Token |
+| 依赖管理 | uv、`pyproject.toml`、`uv.lock` |
 
-### 前端（frontend/）
+### 前端
 
-| 类别 | 技术 | 版本 |
-|---|---|---|
-| 框架 | Vue 3 | ^3.5.13 |
-| 构建工具 | Vite 6 | ^6.0.5 |
-| 语言 | TypeScript | ^5.7.2 |
-| UI 组件库 | Element Plus | ^2.9.1 |
-| 状态管理 | Pinia | ^2.3.0 |
-| 路由 | Vue Router | ^4.5.0 |
-| HTTP 客户端 | Axios | ^1.7.9 |
-| Markdown 渲染 | markdown-it + highlight.js | ^14.1 / ^11.11 |
-| 实时通信 | WebSocket + WebRTC（Mesh） | 原生 API |
-| 代码规范 | ESLint + vue-tsc | - |
+| 类别 | 技术 |
+|---|---|
+| 框架 | Vue 3.5、TypeScript 5.7、Vite 6 |
+| UI | Element Plus、SCSS、响应式布局 |
+| 状态与路由 | Pinia、Vue Router |
+| 网络 | Axios、SSE、WebSocket、WebRTC |
+| 内容展示 | markdown-it、highlight.js、虚拟列表 |
+| 工程校验 | vue-tsc、ESLint |
 
-### 基础设施
+### 部署
 
-- **ffmpeg**：会议多路音频合并（amix + adelay 对齐）
-- **Python 3.11+**（要求 ≥3.11, <3.14）
-- **Node.js 22+**
-- **MySQL 8.x**
-- **Redis 7.x**
+- Docker Compose + Nginx HTTPS/WSS 反向代理。
+- MySQL、Redis、ChromaDB、会议音频、上传文件和 checkpoint 使用独立数据卷。
+- Coturn 使用 Docker secret 读取共享密钥，并签发短期 REST 凭据。
+- 当前生产配置面向 2 核 2G ECS，并建议配置 2 GB swap。
 
 ## 目录结构
 
-```
+```text
 the_graduation_project/
-├── backend/                           # FastAPI 后端（Agent 标准架构）
-│   ├── main.py                        # 应用入口，监听 :31818
-│   ├── settings.py                    # 三层配置（.env → DB config 表 → config.yaml）
-│   ├── .env.example                   # 环境变量模板（复制为 .env 使用）
-│   ├── config.yaml                    # MySQL/Redis 连接配置
-│   ├── pyproject.toml                 # uv 依赖管理（项目名 graduation_project）
-│   ├── uv.lock                        # 依赖锁文件
-│   ├── benchmark_graph.py             # LangGraph 性能基准测试
-│   │
-│   ├── app/                           # ★ 应用层 —— API 路由与中间件
-│   │   ├── api/
-│   │   │   ├── router.py              # 根路由，聚合所有子路由
-│   │   │   ├── schemas.py             # 通用响应模型 (resp_200, TokenData)
-│   │   │   ├── request.py             # 请求/响应 Pydantic Schema
-│   │   │   ├── deps.py                # 鉴权依赖注入 (get_current_user)
-│   │   │   └── v1/                    # v1 子路由
-│   │   │       ├── auth.py            # 注册 / 登录 / Token 刷新
-│   │   │       ├── user.py            # 用户信息管理
-│   │   │       ├── meeting.py         # 会议管理（创建/加入/结束/列表/上传录音）
-│   │   │       ├── chat.py            # AI 对话（SSE 流式）
-│   │   │       ├── session.py         # 聊天会话管理
-│   │   │       ├── knowledge.py       # 知识库 CRUD + 权限控制
-│   │   │       └── knowledge_file.py  # 知识库文件上传 / 状态追踪
-│   │   └── middleware/
-│   │       └── cors.py                # CORS 中间件
-│   │
-│   ├── agent/                         # ★ Agent 核心层 —— LangGraph 编排
-│   │   ├── base.py                    # Agent 抽象基类
-│   │   ├── chat/                      # ChatAgent —— RAG 对话
-│   │   │   ├── agent.py               # 主控：START→Router→三路检索→builder→LLM→END
-│   │   │   ├── state.py               # ChatState (TypedDict)
-│   │   │   ├── schemas.py             # RouterOutput 结构化输出
-│   │   │   ├── nodes/                 # 图节点（6 个）
-│   │   │   │   ├── router.py          # 意图路由（结构化输出 + 关键词兜底）
-│   │   │   │   ├── meeting_retrieval.py  # 会议库多路检索
-│   │   │   │   ├── memory_retrieval.py   # 历史记忆检索
-│   │   │   │   ├── knowledge_retrieval.py # 知识库检索
-│   │   │   │   ├── context_builder.py    # 上下文构建 + 降级判定
-│   │   │   │   └── llm_generate.py       # LLM 流式生成
-│   │   │   └── prompts/               # 提示词（3 个）
-│   │   │       ├── system.py          # 系统角色 + 反泄露指令
-│   │   │       ├── router.py          # 路由分类提示词
-│   │   │       └── fallback.py        # 四级降级兜底提示词
-│   │   └── meeting/                   # MeetingAgent —— 会议纪要生成
-│   │       ├── agent.py               # 主控：LLM→ASR Tool→润色→[纪要/行动项/主题]
-│   │       ├── state.py               # MeetingState (TypedDict, operator.add)
-│   │       ├── nodes/                 # 图节点（5 个）
-│   │       │   ├── llm_process.py     # LLM 纠错润色
-│   │       │   ├── tool_exec.py       # ASR 工具执行
-│   │       │   ├── summary.py         # 会议总结生成
-│   │       │   ├── action_items.py    # 行动项提取
-│   │       │   └── theme_seg.py       # 主题分段
-│   │       ├── tools/                 # 工具（1 个）
-│   │       │   └── asr.py             # DashScope 语音识别工具
-│   │       └── prompts/               # 提示词（4 个）
-│   │           ├── process.py         # 纠错润色提示词
-│   │           ├── summary.py         # 会议总结提示词
-│   │           ├── action.py          # 行动项提取提示词
-│   │           └── theme.py           # 主题分段提示词
-│   │
-│   ├── rag/                           # ★ RAG 检索增强层
-│   │   ├── embedding.py               # ChromaDB 向量库管理 + 嵌入
-│   │   ├── retrieval_pipeline.py      # 多路检索编排 + 相邻块扩展
-│   │   ├── rerank.py                  # BGE Reranker 重排序
-│   │   ├── query_optimizer.py         # 查询分类与改写
-│   │   ├── splitter.py                # 文档分块策略
-│   │   └── memory.py                  # 对话记忆持久化与检索
-│   │
-│   ├── core/                          # ★ 核心基础设施
-│   │   ├── database/
-│   │   │   ├── session.py             # SQLModel 会话 + 引擎管理
-│   │   │   ├── checkpoints.py         # LangGraph checkpoint 管理
-│   │   │   └── models/                # ORM 模型（8 个）
-│   │   │       ├── user.py / meeting.py / transcription.py
-│   │   │       ├── knowledge.py / knowledge_file.py
-│   │   │       ├── chatmessage.py / chat_session.py / config.py
-│   │   ├── cache/
-│   │   │   └── redis.py               # Redis 客户端封装
-│   │   ├── llm/
-│   │   │   ├── factory.py             # LLM 模型工厂（统一管理各模型初始化）
-│   │   │   └── client.py              # 流式 LLM 客户端
-│   │   └── storage/
-│   │       ├── oss.py                 # 阿里云 OSS 客户端
-│   │       ├── minio.py               # MinIO 对象存储
-│   │       └── uploader.py            # 文件上传工具
-│   │
-│   ├── services/                      # ★ 业务服务层（薄封装）
-│   │   ├── chat_service.py            # 对话服务编排（Agent 调用 + 流式输出）
-│   │   ├── meeting_service.py         # 会议室生命周期管理
-│   │   ├── meeting_callback.py        # 会议结束回调处理
-│   │   ├── audio_service.py           # PCM → WAV → mp3 ffmpeg 音频合并
-│   │   ├── realtime_asr.py            # DashScope 实时 ASR WebSocket
-│   │   ├── dashscope_file_asr.py      # DashScope 文件级语音识别
-│   │   ├── media_parser.py            # 硅基流式多模态解析（语音转录+图片OCR）
-│   │   └── document_service.py        # 文档解析/转换
-│   │
-│   ├── task/                          # Celery 异步任务
-│   │   ├── celery_app.py              # Celery 应用实例
-│   │   └── tasks.py                   # 转录任务 + 知识库文件解析
-│   │
-│   ├── utils/                         # 通用工具
-│   │   ├── security.py                # JWT 生成/验证、密码哈希
-│   │   ├── file_loader.py             # 本地文件加载器
-│   │   └── formatter.py               # ASR 转录结果格式化
-│   │
-│   ├── sql/                           # 数据库初始化
-│   │   ├── graduation_db.sql          # Navicat 完整建表脚本
-│   │   └── init_db.py                 # 一键初始化脚本
-│   │
-│   ├── chroma_db/                     # ChromaDB 向量库持久化目录（运行时生成）
-│   └── data/                          # 本地音频数据（运行时生成）
-│
-│
-├── frontend/                          # Vue3 + Vite + TS 前端
-│   └── src/
-│       ├── main.ts                    # 应用入口（挂载 Vue、Pinia、Router）
-│       ├── App.vue                    # 根组件
-│       ├── api/                       # API 调用层
-│       │   ├── index.ts               # API 模块聚合导出
-│       │   ├── request.ts             # Axios 实例（拦截器、Token 注入、刷新）
-│       │   ├── types.ts               # TypeScript 接口契约（对齐后端 Schema）
-│       │   └── modules/               # API 模块（auth / user / meeting / chat / knowledge 等）
-│       ├── stores/                    # Pinia 状态管理
-│       │   ├── index.ts               # Pinia 实例创建
-│       │   ├── auth.ts                # 认证状态（Token、用户信息）
-│       │   ├── chat.ts                # 聊天状态（会话列表、消息、流式响应）
-│       │   ├── knowledge.ts           # 知识库状态
-│       │   └── meeting.ts             # 会议状态（房间、参与者、WebRTC 连接）
-│       ├── router/                    # Vue Router 路由
-│       │   └── index.ts               # 路由配置 + 导航守卫
-│       ├── views/                     # 页面视图
-│       │   ├── LoginView.vue          # 登录 / 注册页
-│       │   ├── DashboardView.vue      # 仪表盘首页
-│       │   ├── MeetingRoomView.vue    # 实时会议房间（WebRTC + 转写）
-│       │   ├── MeetingDetailView.vue  # 历史会议详情（纪要查看）
-│       │   ├── ChatView.vue           # AI 对话页（流式 SSE）
-│       │   ├── KnowledgeView.vue      # 知识库管理页
-│       │   └── NotFoundView.vue       # 404 页面
-│       ├── layouts/                   # 布局组件
-│       │   ├── DefaultLayout.vue      # 主布局（侧边栏 + 顶栏 + 内容区）
-│       │   └── BlankLayout.vue        # 空白布局（登录页使用）
-│       ├── components/                # 通用组件
-│       │   ├── ConfirmDialog.vue      # 确认对话框
-│       │   ├── EditContextModal.vue   # 编辑上下文弹窗
-│       │   └── NewChatModal.vue       # 新建会话弹窗
-│       ├── composables/               # 组合式函数
-│       │   ├── useAudioCapture.ts     # 麦克风音频采集
-│       │   ├── useChatSSE.ts          # SSE 流式对话
-│       │   ├── useMeetingWebSocket.ts # 会议 WebSocket 通信
-│       │   ├── useTempChat.ts         # 临时对话逻辑
-│       │   └── useWebRTC.ts           # WebRTC Mesh 连接管理
-│       ├── styles/                    # 全局样式
-│       │   ├── design-tokens.scss     # 设计 Token（配色、间距、圆角等）
-│       │   ├── element-theme.scss     # Element Plus 主题覆盖
-│       │   ├── global.scss            # 全局样式
-│       │   └── mixins.scss            # SCSS Mixins
-│       └── utils/                     # 前端工具函数
-│           └── markdown.ts            # Markdown 渲染（markdown-it + highlight.js）
-│
-├── design/                            # 共享设计资源
-│   ├── design-system.md               # 温暖工作室设计系统规范
-│   ├── overview.md                    # 设计概览与设计决策
-│   ├── api-needs.md                   # 接口需求文档
-│   └── mockups/                       # HTML 页面设计原型（6 个）
-│       ├── login.html                 # 登录页原型
-│       ├── dashboard.html             # 仪表盘原型
-│       ├── meeting-room.html          # 会议房间原型
-│       ├── meeting-detail.html        # 会议详情原型
-│       ├── knowledge-base.html        # 知识库原型
-│       └── ai-chat.html               # AI 对话原型
-│
-└── docs/                              # 项目文档
-    ├── auth-implementation-overview.md    # 双 Token JWT 鉴权实现总结
-    ├── websocket-self-check.md            # WebSocket 自检报告
-    └── prototypes/                        # 早期原型归档
-        └── frontend_test/                 # 原生 JS WebRTC 原型（已被 Vue3 版本替代）
+├── backend/
+│   ├── main.py                         # FastAPI 入口
+│   ├── settings.py                     # 环境变量 + config.yaml 配置
+│   ├── config.yaml                     # MySQL/Redis/Celery 地址
+│   ├── pyproject.toml / uv.lock         # Python 依赖与锁文件
+│   ├── app/
+│   │   ├── api/router.py               # /api/v1 路由聚合
+│   │   ├── api/deps.py                 # 当前用户鉴权依赖
+│   │   └── api/v1/                     # auth/user/meeting/chat/session/kb/knowledge
+│   ├── agent/
+│   │   ├── chat/                       # 多路 RAG ChatAgent
+│   │   └── meeting/                    # 结构化 MeetingAgent + Map-Reduce
+│   ├── services/
+│   │   ├── meeting_service.py          # 房间生命周期、信令、音频与广播
+│   │   ├── resilient_realtime_asr.py   # ASR 缓冲、重连与重试
+│   │   ├── transcript_history_store.py # Redis 转录序列与分页
+│   │   ├── meeting_processing_service.py # 分析和持久化编排
+│   │   ├── meeting_indexing_service.py # 幂等会议向量索引
+│   │   ├── audio_service.py            # 多路 PCM 合并
+│   │   └── document_service.py         # 多格式知识文件解析
+│   ├── rag/                            # 分块、Embedding、检索、Rerank、记忆
+│   ├── core/
+│   │   ├── database/models/            # 8 个 SQLModel 业务模型
+│   │   ├── cache/                      # Redis 客户端
+│   │   ├── llm/                        # 模型工厂与流式客户端
+│   │   └── storage/                    # OSS/MinIO/上传工具
+│   ├── task/                           # Celery 应用与后台任务
+│   ├── sql/                            # 数据库建表脚本与初始化工具
+│   └── utils/                          # 环境、JWT、格式化与文件工具
+├── frontend/
+│   ├── src/
+│   │   ├── views/                      # 登录、工作台、会议、对话、知识库、个人中心
+│   │   ├── components/                 # 会话范围、确认框、页脚等组件
+│   │   ├── composables/                # WebRTC、WebSocket、SSE、音频采集
+│   │   ├── stores/                     # auth/chat/knowledge/meeting
+│   │   ├── api/                        # Axios 与 API 类型/模块
+│   │   ├── utils/                      # 音频帧协议、会议状态合并、Markdown
+│   │   ├── styles/                     # 设计变量与全局样式
+│   │   └── assets/                     # 默认头像等静态资源
+│   ├── package.json
+│   └── Dockerfile                      # Vite 构建 + Nginx 镜像
+├── nginx/
+│   ├── nginx.conf                      # 旧 HTTP 配置
+│   └── nginx.https.conf                # 当前生产 HTTPS/WSS 配置
+├── docs/
+│   ├── DEPLOY.md                       # 完整生产部署指南
+│   ├── TROUBLESHOOTING.md              # 故障排查
+│   └── agents/                         # Agent 协作与领域文档
+├── docker-compose.yml
+├── .env.production                     # 生产环境变量模板
+└── README.md
 ```
 
-## 环境要求
+## API 概览
 
-| 组件 | 版本 | 说明 |
+所有 HTTP API 使用 `/api/v1` 前缀。
+
+| 模块 | 前缀 | 主要能力 |
 |---|---|---|
-| Python | ≥3.11, <3.14 | 后端运行时 |
-| Node.js | ≥22 | 前端构建 |
-| MySQL | ≥8.x | 业务数据存储 |
-| Redis | ≥7.x | 缓存 + Celery 消息队列 |
-| ffmpeg | 任意版本 | 会议音频合并（需加入 PATH） |
-| uv | 最新版 | Python 依赖管理（可选，也可用 pip） |
+| 认证 | `/auth` | 注册、登录、刷新 Token |
+| 用户 | `/user` | 资料、头像、密码、用户列表 |
+| 会议 | `/meeting` | 创建/加入/列表/统计/结束/删除/转录历史/结果/录音上传/实时 WS |
+| 对话 | `/chat` | SSE 对话、临时问答、消息记录 |
+| 会话 | `/session` | 会话列表、上下文更新、删除 |
+| 知识库 | `/kb` | 知识库 CRUD、搜索、授权 |
+| 知识文件 | `/knowledge` | 上传、状态、列表、分块、删除 |
 
-### 外部服务密钥
+启动后可访问 `http://localhost:31818/docs` 查看 OpenAPI 文档。
 
-- **阿里云 DashScope API Key**：用于 ASR 语音识别与通义千问 LLM
-- **阿里云 OSS**：会议录音文件存储（Bucket 配置见 `.env`）
-- **MySQL / Redis 连接信息**
+## 数据模型
 
-## 快速开始
+MySQL 主要包含八张业务表：
 
-### 1. 克隆仓库
+| 表 | 作用 |
+|---|---|
+| `user` | 用户、密码哈希和头像 URL |
+| `meeting` | 会议、主持人、参会者、状态和解析任务关联 |
+| `transcription` | 转录、结构化结果、实时文本和录音 URL |
+| `knowledge` | 知识库、创建者和授权用户 |
+| `knowledgefile` | 知识文件、类型、解析状态和失败原因 |
+| `chatsession` | 对话会话及选中的会议/知识库范围 |
+| `chatmessage` | 对话消息和轮次 |
+| `config` | 可动态读取的配置项 |
+
+## 本地开发
+
+### 环境要求
+
+| 组件 | 要求 |
+|---|---|
+| Python | `>=3.11,<3.14` |
+| Node.js | 建议 20 或更高版本 |
+| MySQL | 8.x |
+| Redis | 7.x |
+| ffmpeg | 需加入 `PATH`，用于会议音频合并 |
+| uv | 推荐使用 |
+| LibreOffice | 可选；Linux 解析旧版 `.doc` 时使用 |
+
+此外需要按使用功能准备模型、DashScope、Embedding、Rerank 和 OSS 凭据。
+
+### 1. 克隆代码
 
 ```bash
-git clone https://github.com/xxlpossible/graduation.git
-cd graduation
-git checkout chain_update   # 主开发分支
+git clone https://github.com/xxlpossible/Meetily_AI.git
+cd Meetily_AI
 ```
 
-### 2. 后端启动（backend/）
+### 2. 配置根目录环境变量
+
+后端统一读取项目根目录的 `.env`，不要创建 `backend/.env`：
+
+```bash
+cp .env.production .env
+```
+
+至少需要修改以下配置：
+
+- `MYSQL_ROOT_PASSWORD`
+- `JWT_SECRET_KEY`
+- `CHAT_MODEL_*`、`MEETING_MODEL_*`、`ROUTER_MODEL_*`
+- `DASHSCOPE_*` 和 `TRANSCRIPTION_*`
+- `EMBEDDINGS_*`、`RERANK_*`
+- `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET_NAME`、`OSS_ENDPOINT`
+
+本地运行 MySQL/Redis 时还应设置：
+
+```ini
+LOCAL_DEV=true
+CORS_ORIGINS=http://localhost:5173
+WEBRTC_REQUIRE_TURN=false
+WEBRTC_STUN_URLS=stun:stun.l.google.com:19302
+WEBRTC_TURN_URLS=
+```
+
+`LOCAL_DEV=true` 会把 `config.yaml` 中的 Docker 服务名 `mysql`、`redis` 自动替换为 `127.0.0.1`。本地跨公网会议仍需要自行部署 TURN；关闭强制 TURN 只适合开发环境。
+
+### 3. 安装并启动后端
 
 ```bash
 cd backend
 
-# (1) 创建并激活虚拟环境
 python -m venv .venv
-# Windows Git Bash:
-source .venv/Scripts/activate
-# Linux/macOS:
-# source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# Linux/macOS: source .venv/bin/activate
 
-# (2) 安装依赖（推荐 uv）
 pip install uv
-uv sync
-# 或使用 pip:
-# pip install -e .
+uv sync --frozen
 
-# (3) 配置环境变量
-#    按实际 MySQL/Redis 地址修改 config.yaml
-cp config.yaml config.yaml
-# 复制 .env 模板并填写实际值
-cp .env.example .env
-# 至少需要填写以下配置（所有 LLM 模型均通过 CHAT_MODEL 节配置）：
-#   CHAT_MODEL_BASE_URL / CHAT_MODEL_API_KEY / CHAT_MODEL_MODEL
-#   ROUTER_MODEL_BASE_URL / ROUTER_MODEL_API_KEY / ROUTER_MODEL_MODEL
-#   DASHSCOPE_API_KEY
-#   EMBEDDINGS_BASE_URL / EMBEDDINGS_API_KEY / EMBEDDINGS_MODEL
-#   RERANK_BASE_URL / RERANK_API_KEY / RERANK_MODEL
-#   JWT_SECRET_KEY
-#   OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET / OSS_BUCKET_NAME / OSS_ENDPOINT
-
-# (4) 初始化数据库（推荐一键脚本）
 python sql/init_db.py
-#    或者手动导入: mysql -u root -p graduation_db < sql/graduation_db.sql
-
-# (5) 启动 Celery Worker（异步转写 + 知识库解析，需单独终端）
-celery -A task worker -l info -P eventlet
-
-# (6) 启动 FastAPI 主服务
 python main.py
-# 服务监听 http://localhost:31818
-# API 文档：http://localhost:31818/docs
 ```
 
-### 3. 前端启动（frontend/）
+后端监听 `http://localhost:31818`。
+
+### 4. 启动 Celery Worker
+
+在另一个已激活后端虚拟环境的终端中执行：
+
+```bash
+cd backend
+celery -A task.celery_app worker -l info -P eventlet
+```
+
+Celery 负责知识文件解析、录音文件 ASR、会议分析、音频归档和向量索引；不启动 Worker 时这些任务会停留在队列中。
+
+### 5. 启动前端
 
 ```bash
 cd frontend
-
-# (1) 安装依赖
-npm install
-
-# (2) 启动开发服务器
+npm ci
 npm run dev
-# 开发服务器：http://localhost:5173
-# 已配置代理：/api → http://localhost:31818（含 WebSocket）
+```
 
-# (3) 生产构建
+前端地址为 `http://localhost:5173`，Vite 会把 `/api`（包括 WebSocket）代理到 `http://localhost:31818`。
+
+### 6. 工程校验
+
+```bash
+cd frontend
+npm run type-check
 npm run build
-# 输出到 dist/，可由 Nginx 或后端静态托管
 ```
 
-### 4. 访问应用
+## 生产部署
 
-- 前端界面：http://localhost:5173
-- 后端 API 文档：http://localhost:31818/docs
-- 默认注册登录后即可使用会议、知识库、AI 对话功能
+生产环境使用 Docker Compose、Nginx HTTPS、Let's Encrypt 和 Coturn。首次部署需要先完成 DNS、证书、安全组、TURN secret 和 `.env` 配置，不能直接使用占位配置启动。
 
-## 核心模块说明
+完整步骤见 [docs/DEPLOY.md](docs/DEPLOY.md)，常见问题见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 
-### Agent 核心层 (agent/)
+## Agent 工作流
 
-后端的核心是 **Agent 标准架构**，将 LLM 编排逻辑从业务层剥离，形成独立的 Agent 层。
+### ChatAgent
 
-| Agent | 图文件 | 节点数 | 说明 |
-|---|---|---|---|
-| **ChatAgent** | `agent/chat/agent.py` | 6 (router → 三路检索 → builder → llm) | RAG 对话，支持四级降级兜底，流式 SSE 输出 |
-| **MeetingAgent** | `agent/meeting/agent.py` | 确定性 LangGraph（短会单次分析 / 长会并行 Map–Reduce） | 复用实时转录或直接文件 ASR，结构化输出纪要/行动项/主题范围 |
-
-ChatAgent 按 **state / nodes / prompts / tools** 拆分；MeetingAgent 通过类型化 request/result、可替换的 ASR/LLM adapter 和 LangGraph 节点保持可测试、可扩展。
-
-### RAG 检索层 (rag/)
-
-| 模块 | 职责 |
-|---|---|
-| `embedding.py` | ChromaDB 向量库管理 + 硅基流动 Embedding 模型封装 |
-| `retrieval_pipeline.py` | 多路检索编排：按意图类型切换检索策略 + 相邻块扩展 |
-| `rerank.py` | BGE Reranker 重排序，提升召回相关性 |
-| `query_optimizer.py` | 查询分类与改写 |
-| `splitter.py` | 文档分块策略（文本/音频/图片） |
-| `memory.py` | 对话记忆持久化（ChromaDB）+ 历史检索 |
-
-### 业务服务层 (services/)
-
-| 模块 | 职责 |
-|---|---|
-| `chat_service.py` | 对话服务编排（Agent 调用 + 流式输出 + 消息持久化） |
-| `meeting_service.py` | 会议室生命周期管理：创建/加入/离开/WebSocket 信令 |
-| `meeting_callback.py` | 会议结束回调链：音频合并 → OSS 上传 → Celery 转写任务 |
-| `audio_service.py` | 多路 PCM 音频合并为 mp3（ffmpeg amix + adelay） |
-| `realtime_asr.py` | DashScope 实时语音识别 WebSocket 客户端 |
-| `dashscope_file_asr.py` | DashScope 文件级语音识别（异步提交 + 轮询结果） |
-| `media_parser.py` | 硅基流式多模态解析（语音转录 + 图片 OCR） |
-| `document_service.py` | 文档格式转换（Markitdown + 多格式支持） |
-
-### 核心基础设施 (core/)
-
-| 子模块 | 说明 |
-|---|---|
-| `core/database/` | SQLModel ORM（8 个模型）+ 会话管理 + LangGraph checkpoint |
-| `core/cache/` | Redis 客户端封装（缓存 + Celery 消息队列） |
-| `core/llm/` | LLM 模型工厂 + 流式客户端统一管理 |
-| `core/storage/` | OSS / MinIO / 文件上传 |
-
-## LangGraph 工作流
-
-后端两个 Agent 均使用 LangGraph `StateGraph` 构建，通过 TypedDict + `operator.add` 管理状态、条件边实现分支路由。
-
-### ChatAgent —— RAG 对话图
-
-```
-                        ┌──────────────────────────┐
-                        │          START            │
-                        └────────────┬─────────────┘
-                                     │
-                                     ▼
-                        ┌──────────────────────────┐
-                        │        router             │
-                        │  意图分类 (结构化输出)      │
-                        │  summary/action/topic/    │
-                        │  detail/multi             │
-                        └────────────┬─────────────┘
-                                     │ _route_from_router
-                    ┌────────────────┼────────────────┐
-                    ▼                ▼                ▼ (if need_kb)
-        ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
-        │ meeting_retrieval│ │ memory_retrieval │ │knowledge_retrieval│
-        │ 会议库多路检索     │ │ 历史记忆检索      │ │ 知识库检索        │
-        │ + 相邻块扩展      │ │ + keyword 多查    │ │ + 多collection    │
-        │ + BGE rerank     │ │ + BGE rerank     │ │ + BGE rerank     │
-        └────────┬─────────┘ └────────┬─────────┘ └────────┬─────────┘
-                 │                    │                    │
-                 └────────────────────┼────────────────────┘
-                                      │
-                                      ▼
-                        ┌──────────────────────────┐
-                        │    context_builder        │
-                        │  汇合三路检索结果           │
-                        │  四级降级判定 (L0~L3)      │
-                        └────────────┬─────────────┘
-                                     │
-                                     ▼
-                        ┌──────────────────────────┐
-                        │        llm_call           │
-                        │  System + 上下文 + 历史    │
-                        │  流式 SSE 输出             │
-                        └────────────┬─────────────┘
-                                     │
-                                     ▼
-                        ┌──────────────────────────┐
-                        │           END             │
-                        └──────────────────────────┘
+```text
+START → router
+          ├→ meeting_retrieval ─┐
+          ├→ memory_retrieval  ─┼→ context_builder → llm_call → END
+          └→ knowledge_retrieval ┘  （按 need_kb 选择）
 ```
 
-**State: `ChatState`** (15 字段，`messages` 用 `operator.add` 追加)
+Router 输出结构化意图、说话人、主题和关键词。三个检索节点完成后由 `context_builder` 汇总，并根据可用上下文给出分级降级提示；`llm_call` 最终以流式方式生成回答。
 
-| 节点 | 功能 |
-|---|---|
-| `router` | 用低温度 Router 模型做结构化意图分类，输出 intent/keywords/speaker/topic；异常时关键词兜底 |
-| `meeting_retrieval` | 按 query_type 切换检索策略（概括性→summary/theme_seg，行动项→action_items，细节性→全量），BGE Reranker 重排序 |
-| `memory_retrieval` | 从 ChromaDB 记忆库逐 keyword 检索 + 去重合并 |
-| `knowledge_retrieval` | 逐 kb_id 多 collection 检索 + 重排序 |
-| `context_builder` | 汇合三路结果，判定 fallback_level（L0 全命中 → L3 无回答），生成 user_notice |
-| `llm_call` | 拼接 System 提示词 + 会议内容 + 知识库片段 + 历史记录 + 降级提示词，流式输出 |
+### MeetingAgent
 
-### MeetingAgent —— 会议纪要生成图
-
-```
+```text
 START → acquire_transcript
-              │
-              ├─ 短/中会议 → analyse_transcript ─────────────→ END
-              │
-              └─ 长会议 → [map_chunk × N，并行]
-                                      │ operator.add 合并证据
-                                      ▼
-                               reduce_analysis ───────────────→ END
+             ├→ 短/中会议 → analyse_transcript → END
+             └→ 长会议 → map_chunk × N → reduce_analysis → END
 ```
 
-`acquire_transcript` 对实时会议直接使用已经持久化的最终转录；上传文件兼容入口直接调用 ASR，不再通过一次 LLM 工具选择。短/中会议只调用一次结构化分析模型；长会议 Map 结果携带 `chunk_index` 和证据 segment ID，按会议时间顺序进入 Reduce。
-
-| 节点 | 功能 |
-|---|---|
-| `llm_call` | 模型绑定 ASR 工具，首轮输出 tool_calls 触发语音识别；二轮进行文本纠错润色 |
-| `tool_node` | 执行 `asr` 工具：DashScope 文件级语音识别 → 转录文本格式化 |
-| `summary` | 基于润色后文本 + 带时间戳的句子生成结构化会议总结 |
-| `get_action` | 提取待办事项 / 行动项 / 责任人 |
-| `theme_segmentation` | 按主题对会议内容进行分段，标注时间范围 |
-
-### 前端核心页面
-
-| 页面 | 路由 | 说明 |
-|---|---|---|
-| `LoginView` | `/login` | 登录/注册页，支持表单切换 |
-| `DashboardView` | `/` | 仪表盘首页，展示会议列表与快速入口 |
-| `MeetingRoomView` | `/meeting/:id` | 实时会议房间，WebRTC 音视频 + 实时转写 |
-| `MeetingDetailView` | `/meeting/:id/detail` | 历史会议详情，查看 AI 生成的结构化纪要 |
-| `ChatView` | `/chat` | AI 对话页，流式 SSE 响应 + 知识库 RAG |
-| `KnowledgeView` | `/knowledge` | 知识库管理，文件上传 / 状态追踪 / 检索 |
-| `NotFoundView` | `/*` | 404 页面 |
-
-### 数据库模型
-
-| 模型 | 表名 | 说明 |
-|---|---|---|
-| `User` | `users` | 用户账户信息 |
-| `Meeting` | `meetings` | 会议记录（标题、状态、参会者、录音 URL） |
-| `Transcription` | `transcriptions` | 转录任务（状态、结果文本、文件 URL） |
-| `Knowledge` | `knowledges` | 知识库元数据 |
-| `KnowledgeFile` | `knowledge_files` | 知识库文件（上传状态、解析进度） |
-| `ChatSession` | `chat_sessions` | 聊天会话 |
-| `ChatMessage` | `chatmessages` | 聊天消息记录 |
-| `Config` | `config` | 动态配置表（API Key 等运行时配置） |
-
-## 设计资源
-
-| 资源 | 路径 | 说明 |
-|---|---|---|
-| 设计系统 | `design/design-system.md` | 温暖工作室配色（暖石灰 + 琥珀暖光 #F5B400）、字体、组件规范 |
-| 设计概览 | `design/overview.md` | 设计决策与页面规划 |
-| 接口需求 | `design/api-needs.md` | 前后端接口需求文档 |
-| 页面原型 | `design/mockups/*.html` | 6 个核心页面的 HTML 设计稿 |
-| 鉴权文档 | `docs/auth-implementation-overview.md` | 双 Token JWT 鉴权实现总结 |
-| WebSocket 文档 | `docs/websocket-self-check.md` | WebSocket 自检报告 |
-| 早期原型 | `docs/prototypes/frontend_test/` | 原生 JS WebRTC 原型（已被 Vue3 版本替代，仅供历史参考） |
-| 前端技术详述 | `frontend/TECH_STACK.md` | 前端技术选型与页面说明 |
+所有转录片段都会获得稳定的 `seg-*` 编号。长会议 Map 阶段只提取带证据的事实、决定、行动候选、争议和主题标记，Reduce 阶段按原始顺序去重并生成全局结果，从而降低跨分块错配和无依据补充的风险。
 
 ## 项目文档
 
-- **鉴权体系**：`docs/auth-implementation-overview.md`（双 Token、越权防护、配置获取）
-- **前端技术栈**：`frontend/TECH_STACK.md`
-- **设计规范**：`design/design-system.md`
-- **API 契约**：`frontend/src/api/types.ts`（TypeScript 类型定义，对齐后端 FastAPI 模型）
+- [生产部署指南](docs/DEPLOY.md)
+- [故障排查](docs/TROUBLESHOOTING.md)
+- [前端技术说明](frontend/TECH_STACK.md)
+- [领域模型约定](docs/agents/domain.md)
 
-## 分支说明
+## 分支模型
 
-- `main`：稳定分支（已并入最新重构）
-- `chain_update`：主开发分支（活跃）
+- `main`：生产分支，应始终保持可部署。
+- `test`：集成测试分支。
+- 功能开发分支从 `main` 创建，验证后先合入 `test`，通过后再合入 `main`。
 
 ## License
 
-毕业设计项目，仅供学习交流使用。
-
----
-
-作者：xxlpossible (liang311818@163.com)
+毕业设计项目，仅供学习与交流使用。

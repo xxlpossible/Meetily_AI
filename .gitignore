@@ -34,7 +34,19 @@ backend/database/migrations/
 backend/checkpoints.db
 backend/*.db
 backend/*.sqlite3
-backend/test/
+
+# ===== 测试代码（仅本地保留，不纳入版本控制）=====
+# backend / frontend 下所有常见测试目录与测试文件
+backend/**/test/
+backend/**/tests/
+backend/**/test_*.py
+backend/**/*_test.py
+frontend/**/test/
+frontend/**/tests/
+frontend/**/*.test.*
+frontend/**/*.spec.*
+# 根级 test 目录
+/test/
 
 # ===== Node.js (frontend) =====
 node_modules/
@@ -68,17 +80,12 @@ certbot/
 *.txt
 
 # ===== 设计稿与文档（不纳入版本控制）=====
-design/
-!design/
-design/*
-!design/SYSTEM_IMPROVEMENT_ROADMAP.md
+/design/
 docs/
 !docs/
 docs/*
 !docs/TROUBLESHOOTING.md
 !docs/DEPLOY.md
-!docs/DEPLOY_2C2G_IP_TEST.md
-!docs/DEPLOY_2C2G_WWW_DOMAIN.md
 !docs/agents/
 docs/agents/*
 !docs/agents/*.md
