@@ -25,6 +25,12 @@ Do not commit directly to `main` or `test`.
 
 All backend test scripts must be created in `backend/test/`.
 
+### Test files and directories
+
+- Test files under `backend/` and `frontend/` are local-only and must not be committed or uploaded to GitHub.
+- The root `test/` directory is local-only and must not be committed or uploaded to GitHub.
+- Keep the corresponding patterns in `.gitignore`; if tracked test files already exist, remove them from the Git index with `git rm -r --cached` without deleting the local files.
+
 ### Issue tracker
 
 Issues are tracked in this repository's GitHub Issues. See `docs/agents/issue-tracker.md`.

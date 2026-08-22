@@ -9,6 +9,7 @@ import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules, UploadRequestOptions } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 import { useAuthStore } from '@/stores'
+import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -165,8 +166,7 @@ onMounted(() => {
             <!-- 头像 -->
             <div class="avatar-row">
               <div class="avatar-preview">
-                <img v-if="profileForm.avatar" :src="profileForm.avatar" class="avatar-img" alt="头像" />
-                <div v-else class="avatar-placeholder">{{ (profileForm.username || '?').charAt(0) }}</div>
+                <img :src="profileForm.avatar || defaultAvatarUrl" class="avatar-img" alt="头像" />
               </div>
               <div class="avatar-actions">
                 <el-upload

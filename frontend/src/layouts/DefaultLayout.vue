@@ -5,6 +5,7 @@ import { useAuthStore } from '@/stores'
 import { useRouter, useRoute } from 'vue-router'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import SiteFooter from '@/components/SiteFooter.vue'
+import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -92,8 +93,7 @@ function handleHomeClick() {
 
       <div class="topbar-user">
         <div class="user-avatar-wrap" title="个人中心" @click="router.push('/profile')">
-          <img v-if="auth.avatar" :src="auth.avatar" class="user-avatar-img" alt="头像" />
-          <div v-else class="user-avatar-text">{{ auth.username?.charAt(0) || '?' }}</div>
+          <img :src="auth.avatar || defaultAvatarUrl" class="user-avatar-img" alt="头像" />
           <span class="user-name">{{ auth.username || '用户' }}</span>
         </div>
         <button class="logout-btn" title="退出登录" @click="handleLogout">
