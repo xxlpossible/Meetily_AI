@@ -59,6 +59,21 @@ export const userApi = {
     }
   },
 
+  /** 绑定/修改手机号，返回更新后的资料（含脱敏手机号） */
+  async updatePhone(phoneNumber: string): Promise<UserProfile> {
+    try {
+      const resp = await request.put<ApiResponse<UserProfile>>('/user/phone', {
+        phone_number: phoneNumber,
+      })
+      if (resp.data.status_code === 200) {
+        return resp.data.data
+      }
+      throw new Error(resp.data.status_message)
+    } catch (e: any) {
+      throw new Error(getDetail(e) || '手机号更新失败，请稍后重试')
+    }
+  },
+
   /** 修改密码 */
   async changePassword(data: ChangePasswordRequest): Promise<void> {
     try {

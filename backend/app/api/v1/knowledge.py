@@ -12,11 +12,42 @@ from app.api.request import (
 )
 from core.database.models.knowledge import Knowledge, KnowledgeDao
 from core.database.models.knowledge_file import KnowledgeFileDao
-from core.database.models.user import User
+from core.database.models.user import User, UserDao
 from app.api.deps import get_current_user
 from rag.embedding import db_manager
 
 router = APIRouter(prefix="/kb", tags=["knowledge"])
+
+
+def _file_count(knowledge_id: str) -> int:
+    """统计知识库下未删除的文件数量。"""
+    _, total = KnowledgeFileDao.get_list_by_knowledge_id(
+        knowledge_id=knowledge_id, page_size=1, page_num=1
+    )
+    return total
+
+
+def _creator_name(user_id: int | None) -> str | None:
+    """查询知识库创建人用户名。"""
+    if user_id is None:
+        return None
+    user = UserDao.get_by_id(user_id)
+    return user.username if user else None
+
+
+def _serialize_knowledge(k: Knowledge) -> dict:
+    """知识库列表项：补充文件数量与创建人名称。"""
+    return {
+        "id": k.id,
+        "name": k.name,
+        "description": k.description,
+        "creater": k.creater,
+        "creater_name": _creator_name(k.creater),
+        "accept_users": k.accept_users,
+        "file_count": _file_count(k.id) if k.id else 0,
+        "create_time": str(k.create_time) if k.create_time else None,
+        "update_time": str(k.update_time) if k.update_time else None,
+    }
 
 
 # ----------------------------- 辅助函数 ----------------------------- #
@@ -92,14 +123,7 @@ async def create_knowledge(
     except Exception:
         logger.error("知识库向量集合创建失败", exc_info=True)
     
-    return resp_200(data={
-        "id": knowledge.id,
-        "name": knowledge.name,
-        "description": knowledge.description,
-        "creater": knowledge.creater,
-        "accept_users": knowledge.accept_users,
-        "create_time": str(knowledge.create_time) if knowledge.create_time else None,
-    })
+    return resp_200(data=_serialize_knowledge(knowledge))
 
 
 @router.post("/list", summary="查询知识库列表（分页）")
@@ -119,17 +143,7 @@ async def list_knowledge(
         name=body.name,
     )
     # 序列化：将 Knowledge 对象转为 dict，便于 JSON 响应
-    serialized = []
-    for k in items:
-        serialized.append({
-            "id": k.id,
-            "name": k.name,
-            "description": k.description,
-            "creater": k.creater,
-            "accept_users": k.accept_users,
-            "create_time": str(k.create_time) if k.create_time else None,
-            "update_time": str(k.update_time) if k.update_time else None,
-        })
+    serialized = [_serialize_knowledge(k) for k in items]
     return resp_200(data={
         "items": serialized,
         "total": total,
@@ -149,15 +163,7 @@ async def get_knowledge_detail(
     - 无权访问返回 403，不存在返回 404。
     """
     knowledge = _ensure_knowledge(knowledge_id, current_user)
-    return resp_200(data={
-        "id": knowledge.id,
-        "name": knowledge.name,
-        "description": knowledge.description,
-        "creater": knowledge.creater,
-        "accept_users": knowledge.accept_users,
-        "create_time": str(knowledge.create_time) if knowledge.create_time else None,
-        "update_time": str(knowledge.update_time) if knowledge.update_time else None,
-    })
+    return resp_200(data=_serialize_knowledge(knowledge))
 
 
 @router.post("/update", summary="更新知识库信息")
@@ -184,14 +190,7 @@ async def update_knowledge(
 
     KnowledgeDao.update(knowledge)
     logger.info(f"用户 {current_user.id} 更新知识库: {knowledge.id}")
-    return resp_200(data={
-        "id": knowledge.id,
-        "name": knowledge.name,
-        "description": knowledge.description,
-        "creater": knowledge.creater,
-        "accept_users": knowledge.accept_users,
-        "update_time": str(knowledge.update_time) if knowledge.update_time else None,
-    })
+    return resp_200(data=_serialize_knowledge(knowledge))
 
 
 @router.post("/delete", summary="删除知识库（软删除）")

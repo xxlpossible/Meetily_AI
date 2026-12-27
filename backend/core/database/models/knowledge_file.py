@@ -24,6 +24,8 @@ class FileState(IntEnum):
 
 class KnowledgeFileBase(SQLModel):
     file_name: str | None = Field(default=None, description="文件名")
+    # 文件后缀名（含点，统一小写，如 .pdf）：扩展名大小写不影响文件类型判定，故统一小写存储
+    suffix: str | None = Field(default=None, description="文件后缀名（小写，含点）")
     knowledge_id: str | None = Field(default=None, description="知识库ID")
     chunks_counts: int | None = Field(default=0, description="文档片段数量")
     type: int | None = Field(default=KnowledgeType.TEXT.value, description="知识类型 0文本 1语音 2图片")

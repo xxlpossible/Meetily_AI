@@ -26,7 +26,7 @@ const router = useRouter()
   color: var(--color-stone-300);
 }
 .not-found p {
-  font-size: 18px;
+  font-size: 20px;
   color: var(--color-stone-500);
 }
 </style>

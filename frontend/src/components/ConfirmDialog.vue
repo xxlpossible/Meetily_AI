@@ -145,13 +145,13 @@ onUnmounted(() => {
 
 .confirm-title {
   font-family: var(--font-display, 'Noto Serif SC', serif);
-  font-size: 20px;
+  font-size: 22px;
   font-weight: 700;
   color: var(--color-stone-800);
 }
 
 .confirm-subtitle {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--color-stone-500);
   margin-top: 4px;
 }
@@ -168,7 +168,7 @@ onUnmounted(() => {
   justify-content: center;
   color: var(--color-stone-500);
   transition: all 0.15s;
-  font-size: 14px;
+  font-size: 15px;
 
   &:hover {
     background: var(--color-stone-200);
@@ -193,7 +193,7 @@ onUnmounted(() => {
 }
 
 .confirm-message {
-  font-size: 14px;
+  font-size: 15px;
   color: var(--color-stone-600);
   line-height: 1.6;
 }
@@ -229,7 +229,7 @@ onUnmounted(() => {
   border-radius: 8px;
   background: white;
   color: var(--color-stone-700);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   font-family: var(--font-body, 'Inter', 'PingFang SC', sans-serif);
   cursor: pointer;
@@ -246,7 +246,7 @@ onUnmounted(() => {
   padding: 10px 24px;
   border: none;
   border-radius: 8px;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   font-family: var(--font-body, 'Inter', 'PingFang SC', sans-serif);
   cursor: pointer;
@@ -289,7 +289,7 @@ onUnmounted(() => {
   }
 
   .confirm-title {
-    font-size: 18px;
+    font-size: 20px;
   }
 
   .confirm-body {
@@ -303,12 +303,12 @@ onUnmounted(() => {
 
   .cfm-btn-cancel {
     padding: 10px 16px;
-    font-size: 13px;
+    font-size: 14px;
   }
 
   .cfm-btn-confirm {
     padding: 10px 18px;
-    font-size: 13px;
+    font-size: 14px;
   }
 }
 </style>

@@ -190,7 +190,7 @@ async function handleRegister() {
 // 左侧品牌面板
 // ============================================================
 .brand-panel {
-  background: linear-gradient(160deg, #2c241b 0%, #1a1612 100%);
+  background: linear-gradient(160deg, #262A30 0%, #16181C 100%);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -205,7 +205,7 @@ async function handleRegister() {
     width: 400px;
     height: 400px;
     border-radius: 50%;
-    background: radial-gradient(circle, rgba(245, 180, 0, 0.08) 0%, transparent 70%);
+    background: radial-gradient(circle, rgba(38, 42, 48, 0.08) 0%, transparent 70%);
     pointer-events: none;
   }
 
@@ -217,7 +217,7 @@ async function handleRegister() {
     width: 260px;
     height: 260px;
     border-radius: 50%;
-    background: radial-gradient(circle, rgba(245, 180, 0, 0.05) 0%, transparent 70%);
+    background: radial-gradient(circle, rgba(38, 42, 48, 0.05) 0%, transparent 70%);
     pointer-events: none;
   }
 }
@@ -243,7 +243,7 @@ async function handleRegister() {
 
 .brand-logo-text {
   font-family: var(--font-display);
-  font-size: 26px;
+  font-size: 28px;
   font-weight: 700;
   color: var(--color-stone-50);
   letter-spacing: 0.02em;
@@ -263,7 +263,7 @@ async function handleRegister() {
   }
 
   p {
-    font-size: 17px;
+    font-size: 18px;
     color: var(--color-stone-400);
     line-height: 1.7;
   }
@@ -280,14 +280,14 @@ async function handleRegister() {
   align-items: center;
   gap: 12px;
   color: var(--color-stone-400);
-  font-size: 14px;
+  font-size: 15px;
 }
 
 .brand-feature-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--color-amber-400);
+  background: #C5C9D0;
   flex-shrink: 0;
 }
 
@@ -327,20 +327,20 @@ async function handleRegister() {
 
   h2 {
     font-family: var(--font-display);
-    font-size: 26px;
+    font-size: 28px;
     font-weight: 700;
     color: var(--color-stone-800);
     margin-bottom: 6px;
   }
 
   p {
-    font-size: 14px;
+    font-size: 15px;
     color: var(--color-stone-500);
   }
 }
 
 .custom-label {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--color-stone-600);
   letter-spacing: 0.04em;
@@ -359,13 +359,13 @@ async function handleRegister() {
   transition: all 0.2s;
 }
 ::deep(.el-input.is-focus .el-input__wrapper) {
-  border-color: var(--color-amber-400) !important;
+  border-color: var(--color-stone-800) !important;
   background: white !important;
-  box-shadow: 0 0 0 3px rgba(245, 180, 0, 0.08) !important;
+  box-shadow: 0 0 0 3px rgba(38, 42, 48, 0.08) !important;
 }
 ::deep(.el-input.is-error .el-input__wrapper) { border-color: var(--color-error) !important; }
 ::deep(.el-input__inner) {
-  font-size: 14px !important;
+  font-size: 15px !important;
   font-family: var(--font-body) !important;
   color: var(--color-stone-800) !important;
   height: 42px !important;
@@ -373,8 +373,8 @@ async function handleRegister() {
   &::placeholder { color: var(--color-stone-400) !important; }
 }
 ::deep(.el-input__suffix) { color: var(--color-stone-400); }
-::deep(.el-input__suffix-inner) { font-size: 16px; }
-::deep(.el-form-item__error) { font-size: 12px; padding-top: 4px; }
+::deep(.el-input__suffix-inner) { font-size: 17px; }
+::deep(.el-form-item__error) { font-size: 13px; padding-top: 4px; }
 
 // ---- 提交按钮 ----
 .login-submit-btn {
@@ -383,9 +383,9 @@ async function handleRegister() {
   padding: 14px 0;
   border: none;
   border-radius: 12px;
-  background: linear-gradient(135deg, var(--color-amber-400), var(--color-amber-500));
+  background: linear-gradient(135deg, var(--color-stone-800), var(--color-stone-700));
   color: white;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   font-family: var(--font-body);
   cursor: pointer;
@@ -398,7 +398,7 @@ async function handleRegister() {
 
   &:hover:not(:disabled) {
     transform: translateY(-1px);
-    box-shadow: 0 4px 16px rgba(245, 180, 0, 0.3);
+    box-shadow: 0 4px 16px rgba(38, 42, 48, 0.3);
   }
   &:active:not(:disabled) { transform: translateY(0); }
   &:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -425,14 +425,14 @@ async function handleRegister() {
   text-align: center;
   margin-top: 24px;
 
-  p { font-size: 14px; color: var(--color-stone-500); }
+  p { font-size: 15px; color: var(--color-stone-500); }
 
   a {
-    color: var(--color-amber-600);
+    color: var(--color-stone-800);
     font-weight: 600;
     cursor: pointer;
     transition: color 0.15s;
-    &:hover { color: var(--color-amber-500); }
+    &:hover { color: var(--color-stone-700); }
   }
 }
 
@@ -463,7 +463,7 @@ async function handleRegister() {
 
   .mobile-brand-text {
     font-family: var(--font-display);
-    font-size: 24px;
+    font-size: 26px;
     font-weight: 700;
     color: var(--color-stone-800);
   }
@@ -493,7 +493,7 @@ async function handleRegister() {
 
   .mobile-brand-text {
     font-family: var(--font-display);
-    font-size: 22px;
+    font-size: 24px;
     font-weight: 700;
     color: var(--color-stone-800);
   }
@@ -505,12 +505,12 @@ async function handleRegister() {
 
   .form-header {
     margin-bottom: 24px;
-    h2 { font-size: 22px; }
+    h2 { font-size: 24px; }
   }
 
   .login-submit-btn {
     padding: 12px 0;
-    font-size: 14px;
+    font-size: 15px;
   }
 }
 </style>

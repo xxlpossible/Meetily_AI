@@ -1,20 +1,20 @@
 <script setup lang="ts">
 // ============================================================
-// ChatView — AI 对话主页面
-// 基于 design/mockups ai-chat.html 设计稿实现
+// ChatView — AI 对话
+// 布局：中间 ICON 与提示语 / 右上角新增对话与对话历史按钮
+//      底部输入框 + 会议/知识库选择按钮（选择后才能开始对话）
 // ============================================================
-
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, nextTick, watch, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
-import NewChatModal from '@/components/NewChatModal.vue'
-import EditContextModal from '@/components/EditContextModal.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { useChatStore } from '@/stores/chat'
 import { useChatSSE } from '@/composables/useChatSSE'
 import { renderMarkdown } from '@/utils/markdown'
-import type { ChatSession } from '@/api/types'
+import type { ChatSession, MeetingItem, KnowledgeItem } from '@/api/types'
+import { MeetingStatus } from '@/api/types'
 import { useAuthStore } from '@/stores'
+import { meetingApi, knowledgeApi } from '@/api'
 
 const chatStore = useChatStore()
 const chatSSE = useChatSSE()
@@ -24,62 +24,109 @@ const auth = useAuthStore()
 const chatScrollRef = ref<HTMLElement>()
 const inputTextareaRef = ref<HTMLTextAreaElement>()
 
-// ===== 弹窗控制 =====
-const showNewChatModal = ref(false)
-const showEditContextModal = ref(false)
+// ===== 上下文选择（会议 / 知识库） =====
+const selectedMeetingIds = ref<string[]>([])
+const selectedKnowledgeIds = ref<string[]>([])
+const contextPanelOpen = ref(false)
+const contextTab = ref<'meeting' | 'knowledge'>('meeting')
+const contextSearch = ref('')
 
-// ===== 移动端侧栏控制 =====
-const isMobile = ref(false)
-const showMobileSidebar = ref(true)
+const meetingOptions = ref<MeetingItem[]>([])
+const knowledgeOptions = ref<KnowledgeItem[]>([])
+const optionsLoading = ref(false)
 
-function checkMobile() {
-  isMobile.value = window.innerWidth < 768
-  // 移动端默认显示侧栏（会话列表）
-  if (isMobile.value) {
-    showMobileSidebar.value = true
-  }
-}
+const hasContext = computed(
+  () => selectedMeetingIds.value.length > 0 || selectedKnowledgeIds.value.length > 0
+)
+const contextCount = computed(
+  () => selectedMeetingIds.value.length + selectedKnowledgeIds.value.length
+)
 
-function toggleSidebar() {
-  showMobileSidebar.value = !showMobileSidebar.value
-}
+const selectedMeetings = computed(() =>
+  meetingOptions.value.filter((m) => selectedMeetingIds.value.includes(m.id))
+)
+const selectedKnowledge = computed(() =>
+  knowledgeOptions.value.filter((k) => selectedKnowledgeIds.value.includes(k.id))
+)
 
-function onSessionSelect(session: ChatSession) {
-  selectSession(session)
-  // 移动端选完会话后自动切换到聊天区
-  if (isMobile.value) {
-    showMobileSidebar.value = false
-  }
-}
+// ===== 历史会话抽屉 =====
+const historyOpen = ref(false)
+const sessionSearch = ref('')
+
+const filteredSessions = computed(() => {
+  const kw = sessionSearch.value.trim().toLowerCase()
+  if (!kw) return chatStore.sessionList
+  return chatStore.sessionList.filter((s) =>
+    (s.session_name || '新会话').toLowerCase().includes(kw)
+  )
+})
 
 // ===== 计算属性 =====
 const currentSession = computed(() => chatStore.currentSession)
-const sessionName = computed(() => {
-  const raw = currentSession.value?.session_name || '新会话'
-  // 移动端：超过10个汉字截断 + 省略号
-  return raw.length > 10 ? raw.slice(0, 10) + '…' : raw
-})
-const selectedMeetings = computed(() => {
-  if (!currentSession.value?.meeting_ids) return []
-  return chatStore.availableMeetings.filter(m => currentSession.value!.meeting_ids.includes(m.id))
-})
-const selectedKnowledge = computed(() => {
-  if (!currentSession.value?.knowledge_ids) return []
-  return chatStore.availableKnowledge.filter(k => currentSession.value!.knowledge_ids.includes(k.id))
-})
+const canSend = computed(
+  () => hasContext.value && !!inputText.value.trim() && !chatStore.isStreaming
+)
+
+// ===== 上下文面板 =====
+async function loadContextOptions() {
+  optionsLoading.value = true
+  try {
+    const [meetings, kbs] = await Promise.all([
+      meetingApi.list(1, 50, contextSearch.value.trim() || undefined, MeetingStatus.FINISH),
+      knowledgeApi.list(1, 50, contextSearch.value.trim() || undefined),
+    ])
+    meetingOptions.value = meetings.data || []
+    knowledgeOptions.value = kbs.items || []
+  } catch {
+    meetingOptions.value = []
+    knowledgeOptions.value = []
+  } finally {
+    optionsLoading.value = false
+  }
+}
+
+function toggleContextPanel() {
+  contextPanelOpen.value = !contextPanelOpen.value
+  if (contextPanelOpen.value) {
+    loadContextOptions()
+  }
+}
+
+function toggleMeetingSelection(id: string) {
+  const idx = selectedMeetingIds.value.indexOf(id)
+  if (idx === -1) selectedMeetingIds.value.push(id)
+  else selectedMeetingIds.value.splice(idx, 1)
+}
+
+function toggleKnowledgeSelection(id: string) {
+  const idx = selectedKnowledgeIds.value.indexOf(id)
+  if (idx === -1) selectedKnowledgeIds.value.push(id)
+  else selectedKnowledgeIds.value.splice(idx, 1)
+}
+
+function removeContext(kind: 'meeting' | 'knowledge', id: string) {
+  if (kind === 'meeting') {
+    selectedMeetingIds.value = selectedMeetingIds.value.filter((x) => x !== id)
+  } else {
+    selectedKnowledgeIds.value = selectedKnowledgeIds.value.filter((x) => x !== id)
+  }
+}
+
+function closeContextPanel() {
+  contextPanelOpen.value = false
+}
 
 // ===== 会话列表操作 =====
-
 async function loadSessions() {
   await chatStore.loadSessions()
 }
 
-function handleSearchSessions(keyword: string) {
-  chatStore.searchSessions(keyword)
-}
-
 async function selectSession(session: ChatSession) {
   chatStore.setCurrentSession(session)
+  chatStore.restoreSelectionFromSession(session)
+  selectedMeetingIds.value = [...(session.meeting_ids || [])]
+  selectedKnowledgeIds.value = [...(session.knowledge_ids || [])]
+  historyOpen.value = false
   await chatStore.loadHistory(session.session_id)
 }
 
@@ -100,72 +147,88 @@ async function confirmDeleteSession() {
   try {
     await chatStore.deleteSession(sessionId)
     ElMessage.success('会话已删除')
+    if (!chatStore.currentSession) {
+      selectedMeetingIds.value = []
+      selectedKnowledgeIds.value = []
+    }
   } catch (e: any) {
     ElMessage.error(e.message || '删除失败')
   }
 }
 
-async function handlePageChange(page: number) {
-  await chatStore.loadSessions(page)
-}
-
 // ===== 新建对话 =====
-
-function openNewChatModal() {
+function startNewChat() {
+  chatStore.currentSession = null
+  chatStore.clearMessages()
   chatStore.clearSelection()
-  showNewChatModal.value = true
+  selectedMeetingIds.value = []
+  selectedKnowledgeIds.value = []
+  contextPanelOpen.value = false
+  historyOpen.value = false
+  inputText.value = ''
+  nextTick(() => inputTextareaRef.value?.focus())
 }
 
-function handleStartNewChat(data: { sessionId: string; meetingIds: string[]; knowledgeIds: string[]; needKb: boolean }) {
-  // 创建本地会话（不立即连接 WS，发消息时按需连接）
-  chatStore.createLocalSession(data.sessionId, data.meetingIds, data.knowledgeIds, data.needKb)
-  showNewChatModal.value = false
-}
-
-// ===== 修改讨论范围 =====
-
-function openEditContextModal() {
-  if (!currentSession.value) return
-  chatStore.restoreSelectionFromSession(currentSession.value)
-  showEditContextModal.value = true
-}
-
-async function handleEditContextSaved(data: { meetingIds: string[]; knowledgeIds: string[]; needKb: boolean }) {
-  if (!currentSession.value) return
-  await chatStore.syncSessionContext(currentSession.value.session_id, data.meetingIds, data.knowledgeIds)
-  showEditContextModal.value = false
-  ElMessage.success('讨论范围已更新')
+function openHistory() {
+  historyOpen.value = !historyOpen.value
+  contextPanelOpen.value = false
+  if (historyOpen.value) loadSessions()
 }
 
 // ===== 消息发送 =====
-
 const inputText = ref('')
 
 async function handleSendMessage() {
   const text = inputText.value.trim()
   if (!text) return
+  if (chatStore.isStreaming) return
 
-  if (!currentSession.value) {
-    ElMessage.warning('请先选择或创建一个会话')
+  if (!hasContext.value) {
+    ElMessage.warning('请先选择会议或知识库')
+    contextPanelOpen.value = true
     return
   }
 
-  // 立即清空输入框，不等待 SSE 完成
+  // 无当前会话时，以本次选择创建本地会话（首次发消息后由后端落库）
+  if (!currentSession.value) {
+    const sessionId = `session_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+    chatStore.createLocalSession(
+      sessionId,
+      [...selectedMeetingIds.value],
+      [...selectedKnowledgeIds.value],
+      selectedKnowledgeIds.value.length > 0
+    )
+  } else {
+    // 同步可能变化的上下文到会话
+    chatStore.needKb = selectedKnowledgeIds.value.length > 0
+    await chatStore.syncSessionContext(
+      currentSession.value.session_id,
+      [...selectedMeetingIds.value],
+      [...selectedKnowledgeIds.value]
+    )
+  }
+
   inputText.value = ''
   scrollToBottom()
 
   chatStore.addUserMessage(text)
 
+  const session = currentSession.value!
   await chatSSE.sendQuestion(
-    currentSession.value.session_id,
+    session.session_id,
     text,
-    currentSession.value.meeting_ids,
-    currentSession.value.knowledge_ids,
-    currentSession.value.need_kb
+    selectedMeetingIds.value,
+    selectedKnowledgeIds.value,
+    selectedKnowledgeIds.value.length > 0
   )
 }
 
 function handleQuickQuestion(question: string) {
+  if (!hasContext.value) {
+    ElMessage.warning('请先选择会议或知识库')
+    contextPanelOpen.value = true
+    return
+  }
   inputText.value = question
   handleSendMessage()
 }
@@ -179,7 +242,6 @@ function scrollToBottom() {
   })
 }
 
-// 消息变化时自动滚动
 watch(() => chatStore.messages.length, () => {
   scrollToBottom()
 })
@@ -191,269 +253,308 @@ watch(() => {
   scrollToBottom()
 })
 
-// ===== 生命周期 =====
+function onDocClick(e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  if (!target) return
+  if (target.closest('.context-popover') || target.closest('.input-context-btn')) return
+  if (contextPanelOpen.value) contextPanelOpen.value = false
+}
+
 onMounted(async () => {
-  checkMobile()
-  window.addEventListener('resize', checkMobile)
   await loadSessions()
+  loadContextOptions()
+  document.addEventListener('click', onDocClick)
+})
+
+onUnmounted(() => {
+  document.removeEventListener('click', onDocClick)
 })
 </script>
 
 <template>
   <DefaultLayout>
-    <div class="chat-layout" :class="{ 'mobile-layout': isMobile, 'show-sidebar': isMobile && showMobileSidebar, 'show-chat': isMobile && !showMobileSidebar }">
-      <!-- 左侧会话列表 -->
-      <aside class="chat-sidebar">
-        <div class="sidebar-header">
-          <h1 class="sidebar-title">AI 对话</h1>
-          <button
-            class="btn-new-chat"
-            @click="openNewChatModal"
-          >
-            + 新建对话
+    <div class="chat-page">
+      <!-- ========== 顶部操作区：新增对话 / 对话历史 ========== -->
+      <div class="chat-topbar">
+        <button type="button" class="topbar-icon-btn" title="新增对话" @click="startNewChat">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="topbar-icon-btn"
+          :class="{ active: historyOpen }"
+          title="对话历史"
+          @click="openHistory"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M3 12a9 9 0 1 0 3-6.7" />
+            <path d="M3 4v5h5" />
+            <path d="M12 8v5l3 2" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- ========== 消息滚动区 ========== -->
+      <div ref="chatScrollRef" class="chat-scroll">
+        <div v-if="chatStore.messages.length === 0" class="chat-welcome">
+          <div class="welcome-glow"></div>
+          <div class="welcome-icon">
+            <svg width="34" height="34" viewBox="0 0 48 48" fill="none">
+              <rect x="8" y="10" width="32" height="24" rx="8" fill="#262A30" />
+              <circle cx="18" cy="22" r="2.4" fill="#FFFFFF" />
+              <circle cx="30" cy="22" r="2.4" fill="#FFFFFF" />
+              <path d="M18 27.5c2.4 2 9.6 2 12 0" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" />
+              <path d="M24 34v4M18 40h12" stroke="#A5AAB4" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </div>
+          <h2 class="welcome-title">
+            <span class="wave">👋</span> Hi 我是你的AI助手小析
+          </h2>
+          <p class="welcome-desc">
+            {{ currentSession ? '已开始新对话，继续向我提问吧' : '选择会议或知识库后，开始你的提问' }}
+          </p>
+        </div>
+
+        <div
+          v-for="(msg, idx) in chatStore.messages"
+          :key="idx"
+          class="msg-row"
+          :class="msg.role"
+        >
+          <div class="msg-avatar" :class="msg.role">
+            <span v-if="msg.role === 'assistant'">AI</span>
+            <span v-else>{{ auth.username?.charAt(0) || '我' }}</span>
+          </div>
+          <div class="msg-content">
+            <div
+              v-if="msg.role === 'assistant'"
+              class="msg-bubble"
+              :class="{ streaming: msg.streaming }"
+              v-html="renderMarkdown(msg.content)"
+            />
+            <div v-else class="msg-bubble">{{ msg.content }}</div>
+            <div class="msg-meta">{{ msg.timestamp }}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ========== 底部输入区 ========== -->
+      <div class="chat-input-area">
+        <div v-if="hasContext" class="context-tags">
+          <span v-for="m in selectedMeetings" :key="`m-${m.id}`" class="context-tag">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 5h16v11H8l-4 3V5z" />
+            </svg>
+            {{ m.meeting_name }}
+            <button type="button" class="tag-remove" @click="removeContext('meeting', m.id)">×</button>
+          </span>
+          <span v-for="k in selectedKnowledge" :key="`k-${k.id}`" class="context-tag kb">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+            </svg>
+            {{ k.name }}
+            <button type="button" class="tag-remove" @click="removeContext('knowledge', k.id)">×</button>
+          </span>
+        </div>
+
+        <div v-if="chatStore.messages.length === 0" class="quick-questions">
+          <button type="button" class="qq-chip" @click="handleQuickQuestion('帮我总结会议的核心内容')">
+            帮我总结会议的核心内容
+            <span class="qq-arrow">→</span>
+          </button>
+          <button type="button" class="qq-chip" @click="handleQuickQuestion('请整理会议待办')">
+            请整理会议待办
+            <span class="qq-arrow">→</span>
+          </button>
+          <button type="button" class="qq-chip" @click="handleQuickQuestion('为我写一份会议纪要，要求正式、规范')">
+            为我写一份会议纪要，要求正式、规范
+            <span class="qq-arrow">→</span>
           </button>
         </div>
 
-        <div class="sidebar-search">
-          <input
-            type="text"
-            class="search-input"
-            placeholder="搜索对话..."
-            :value="chatStore.sessionSearch"
-            @input="handleSearchSessions(($event.target as HTMLInputElement).value)"
+        <div class="input-box" :class="{ focused: !!inputText }">
+          <textarea
+            ref="inputTextareaRef"
+            v-model="inputText"
+            class="chat-input"
+            placeholder="直接发送消息或者添加更多文件"
+            rows="1"
+            :disabled="chatStore.isStreaming"
+            @keydown.enter.exact.prevent="handleSendMessage"
           />
-        </div>
+          <div class="input-actions">
+            <div class="context-select-wrap">
+              <button
+                type="button"
+                class="input-context-btn"
+                :class="{ active: contextPanelOpen, selected: hasContext }"
+                :title="'选择会议和知识库' + (hasContext ? `（已选 ${contextCount} 项）` : '')"
+                @click.stop="toggleContextPanel"
+              >
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+                  <circle cx="17.5" cy="16.5" r="4.2" fill="#FFFFFF" stroke="currentColor" stroke-width="1.9" />
+                  <path d="M17.5 14.4v4.2M15.4 16.5h4.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                </svg>
+                <span v-if="hasContext" class="context-badge">{{ contextCount }}</span>
+              </button>
 
-        <div class="chat-list">
-          <div v-if="chatStore.sessionLoading" class="select-empty">
-            <p>加载中...</p>
-          </div>
-
-          <template v-else-if="chatStore.sessionList.length === 0">
-            <div class="select-empty">
-              <div class="select-empty-icon">💬</div>
-              <p>暂无会话，点击新建开始</p>
-            </div>
-          </template>
-
-          <template v-else>
-            <div
-              v-for="session in chatStore.sessionList"
-              :key="session.session_id"
-              class="chat-item"
-              :class="{ active: currentSession?.session_id === session.session_id }"
-              @click="onSessionSelect(session)"
-            >
-              <div class="chat-item-icon">AI</div>
-              <div class="chat-item-info">
-                <div class="chat-item-title">
-                  {{ session.session_name || '新会话' }}
+              <div v-if="contextPanelOpen" class="context-popover" @click.stop>
+                <div class="popover-header">
+                  <div class="popover-tabs">
+                    <button
+                      type="button"
+                      class="popover-tab"
+                      :class="{ active: contextTab === 'meeting' }"
+                      @click="contextTab = 'meeting'"
+                    >
+                      会议
+                      <span v-if="selectedMeetingIds.length" class="tab-count">{{ selectedMeetingIds.length }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="popover-tab"
+                      :class="{ active: contextTab === 'knowledge' }"
+                      @click="contextTab = 'knowledge'"
+                    >
+                      知识库
+                      <span v-if="selectedKnowledgeIds.length" class="tab-count">{{ selectedKnowledgeIds.length }}</span>
+                    </button>
+                  </div>
+                  <input
+                    v-model="contextSearch"
+                    type="text"
+                    class="popover-search"
+                    placeholder="搜索名称..."
+                    @keyup.enter="loadContextOptions"
+                  />
                 </div>
-                <div class="chat-item-meta">
-                  {{ session.update_time || '刚刚' }}
+
+                <div class="popover-body">
+                  <div v-if="optionsLoading" class="popover-empty">加载中...</div>
+                  <template v-else-if="contextTab === 'meeting'">
+                    <div v-if="meetingOptions.length === 0" class="popover-empty">暂无可选的会议</div>
+                    <button
+                      v-for="m in meetingOptions"
+                      :key="m.id"
+                      type="button"
+                      class="option-row"
+                      :class="{ selected: selectedMeetingIds.includes(m.id) }"
+                      @click="toggleMeetingSelection(m.id)"
+                    >
+                      <span class="option-check" :class="{ checked: selectedMeetingIds.includes(m.id) }">
+                        <svg v-if="selectedMeetingIds.includes(m.id)" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      </span>
+                      <span class="option-info">
+                        <span class="option-name">{{ m.meeting_name || '未命名会议' }}</span>
+                        <span class="option-meta">{{ (m.create_time || '').slice(0, 16) || '--' }}</span>
+                      </span>
+                    </button>
+                  </template>
+                  <template v-else>
+                    <div v-if="knowledgeOptions.length === 0" class="popover-empty">暂无可选的知识库</div>
+                    <button
+                      v-for="k in knowledgeOptions"
+                      :key="k.id"
+                      type="button"
+                      class="option-row"
+                      :class="{ selected: selectedKnowledgeIds.includes(k.id) }"
+                      @click="toggleKnowledgeSelection(k.id)"
+                    >
+                      <span class="option-check" :class="{ checked: selectedKnowledgeIds.includes(k.id) }">
+                        <svg v-if="selectedKnowledgeIds.includes(k.id)" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      </span>
+                      <span class="option-info">
+                        <span class="option-name">{{ k.name }}</span>
+                        <span class="option-meta">{{ k.file_count ?? 0 }} 个文件</span>
+                      </span>
+                    </button>
+                  </template>
                 </div>
-                <div class="chat-item-tags">
-                  <span v-if="session.meeting_ids?.length" class="chat-item-tag meeting">
-                    {{ session.meeting_ids.length }} 个会议
+
+                <div class="popover-footer">
+                  <span class="popover-tip">
+                    {{ hasContext ? `已选 ${contextCount} 项` : '请至少选择一个会议或知识库' }}
                   </span>
-                  <span v-if="session.knowledge_ids?.length" class="chat-item-tag kb">
-                    {{ session.knowledge_ids.length }} 个知识库
-                  </span>
+                  <button type="button" class="popover-confirm-btn" @click="closeContextPanel">完成</button>
                 </div>
               </div>
-              <button
-                class="chat-item-delete"
-                @click.stop="handleDeleteSession(session.session_id, session.session_name || undefined)"
-                title="删除会话"
-              >
-                ×
-              </button>
             </div>
-          </template>
-        </div>
 
-        <!-- 分页 -->
-        <div v-if="chatStore.sessionTotal > chatStore.sessionPageSize" class="chat-pagination">
-          <button
-            class="chat-pagination-btn"
-            :disabled="chatStore.sessionPage <= 1"
-            @click="handlePageChange(chatStore.sessionPage - 1)"
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <path d="M15 18l-6-6 6-6"/>
-            </svg>
-          </button>
-          <span class="chat-pagination-text">
-            第 {{ chatStore.sessionPage }} 页 / 共 {{ Math.ceil(chatStore.sessionTotal / chatStore.sessionPageSize) }} 页
-          </span>
-          <button
-            class="chat-pagination-btn"
-            :disabled="chatStore.sessionPage >= Math.ceil(chatStore.sessionTotal / chatStore.sessionPageSize)"
-            @click="handlePageChange(chatStore.sessionPage + 1)"
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <path d="M9 18l6-6-6-6"/>
-            </svg>
-          </button>
-        </div>
-      </aside>
-
-      <!-- 右侧聊天区域 -->
-      <main class="chat-main">
-        <!-- 聊天头部 -->
-        <header v-if="currentSession" class="chat-header">
-          <button
-            v-if="isMobile"
-            class="mobile-back-btn"
-            @click="toggleSidebar"
-            title="返回会话列表"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <path d="M15 18l-6-6 6-6"/>
-            </svg>
-          </button>
-          <div class="chat-header-left">
-            <div class="chat-header-icon">AI</div>
-            <div class="chat-header-info">
-              <h2>{{ sessionName }}</h2>
-              <p>基于会议内容和知识库的 AI 深度对话</p>
-            </div>
-          </div>
-          <div class="chat-header-actions">
             <button
-              class="btn-edit-context"
-              :class="{ 'icon-only': isMobile }"
-              @click="openEditContextModal"
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-                <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-              </svg>
-              <span class="btn-edit-text">修改讨论范围</span>
-            </button>
-          </div>
-        </header>
-
-        <!-- 聊天滚动区 -->
-        <div ref="chatScrollRef" class="chat-scroll" :class="{ 'no-session': !currentSession }">
-          <!-- 未选择会话时的提示（垂直居中） -->
-          <div v-if="!currentSession" class="chat-welcome">
-            <div class="chat-welcome-icon">💬</div>
-            <h2>欢迎使用 AI 对话</h2>
-            <p>请从左侧选择一个会话开始，或点击"新建对话"创建新会话。</p>
-          </div>
-
-          <!-- 欢迎区域 -->
-          <div v-if="chatStore.messages.length === 0 && currentSession" class="chat-welcome">
-            <div class="chat-welcome-icon">AI</div>
-            <h2>你好，我是 Meetily AI</h2>
-            <p>我已了解选定的会议和知识库内容。你可以问我任何问题，也可以随时修改上下文。</p>
-          </div>
-
-          <!-- 上下文摘要 -->
-          <div v-if="currentSession && (selectedMeetings.length > 0 || selectedKnowledge.length > 0)" class="context-summary">
-            <div
-              v-for="meeting in selectedMeetings"
-              :key="meeting.id"
-              class="context-pill meeting"
-            >
-              📋 {{ meeting.meeting_name }}
-            </div>
-            <div
-              v-for="kb in selectedKnowledge"
-              :key="kb.id"
-              class="context-pill kb"
-            >
-              📚 {{ kb.name }}
-            </div>
-          </div>
-
-          <!-- 消息列表 -->
-          <div
-            v-for="(msg, idx) in chatStore.messages"
-            :key="idx"
-            class="msg-row"
-            :class="msg.role"
-          >
-            <div class="msg-avatar" :class="msg.role">
-              <span v-if="msg.role === 'assistant'">AI</span>
-              <span v-else>{{ auth.username?.charAt(0) || '我' }}</span>
-            </div>
-            <div class="msg-content">
-              <!-- AI 消息：Markdown 渲染，流式时附带闪烁光标 -->
-              <div
-                v-if="msg.role === 'assistant'"
-                class="msg-bubble"
-                :class="{ streaming: msg.streaming }"
-                v-html="renderMarkdown(msg.content)"
-              />
-              <!-- 用户消息：纯文本 -->
-              <div
-                v-else
-                class="msg-bubble"
-              >{{ msg.content }}</div>
-              <div class="msg-meta">{{ msg.timestamp }}</div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 输入区域 -->
-        <div v-if="currentSession" class="chat-input-area">
-          <div class="chat-input-wrapper">
-            <textarea
-              ref="inputTextareaRef"
-              v-model="inputText"
-              class="chat-input"
-              placeholder="向 AI 提问，按 Enter 发送..."
-              rows="1"
-              :disabled="!currentSession || chatStore.isStreaming"
-              @keydown.enter.prevent="handleSendMessage"
-            />
-            <button
+              type="button"
               class="chat-send-btn"
-              :disabled="!inputText.trim() || !currentSession || chatStore.isStreaming"
+              :disabled="!canSend"
+              title="发送"
               @click="handleSendMessage"
             >
-              ↑
-            </button>
-          </div>
-          <!-- need_kb 控制已移至新建对话/修改讨论范围弹窗 -->
-          <div v-if="chatStore.messages.length === 0" class="quick-questions">
-            <button class="qq-chip" @click="handleQuickQuestion('总结会议要点')">
-              总结会议要点
-            </button>
-            <button class="qq-chip" @click="handleQuickQuestion('提取行动项')">
-              提取行动项
-            </button>
-            <button class="qq-chip" @click="handleQuickQuestion('分析争议焦点')">
-              分析争议焦点
-            </button>
-            <button class="qq-chip" @click="handleQuickQuestion('对比知识库内容')">
-              对比知识库内容
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14M13 6l6 6-6 6" />
+              </svg>
             </button>
           </div>
         </div>
-      </main>
+      </div>
+
+      <!-- ========== 历史会话抽屉 ========== -->
+      <Transition name="drawer-fade">
+        <div v-if="historyOpen" class="history-overlay" @click="historyOpen = false" />
+      </Transition>
+      <Transition name="drawer-slide">
+        <aside v-if="historyOpen" class="history-drawer" @click.stop>
+          <div class="history-header">
+            <h2 class="history-title">对话历史</h2>
+            <button type="button" class="history-close" @click="historyOpen = false">✕</button>
+          </div>
+          <div class="history-search">
+            <input v-model="sessionSearch" type="text" placeholder="搜索对话..." />
+          </div>
+          <div class="history-list">
+            <div v-if="chatStore.sessionLoading" class="history-empty">加载中...</div>
+            <div v-else-if="filteredSessions.length === 0" class="history-empty">暂无对话记录</div>
+            <template v-else>
+              <div
+                v-for="session in filteredSessions"
+                :key="session.session_id"
+                class="history-item"
+                :class="{ active: currentSession?.session_id === session.session_id }"
+                @click="selectSession(session)"
+              >
+                <div class="history-item-info">
+                  <div class="history-item-title">{{ session.session_name || '新会话' }}</div>
+                  <div class="history-item-meta">{{ session.update_time || '刚刚' }}</div>
+                  <div class="history-item-tags">
+                    <span v-if="session.meeting_ids?.length" class="history-tag">
+                      {{ session.meeting_ids.length }} 个会议
+                    </span>
+                    <span v-if="session.knowledge_ids?.length" class="history-tag kb">
+                      {{ session.knowledge_ids.length }} 个知识库
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="history-item-delete"
+                  title="删除会话"
+                  @click.stop="handleDeleteSession(session.session_id, session.session_name || undefined)"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13" />
+                  </svg>
+                </button>
+              </div>
+            </template>
+          </div>
+        </aside>
+      </Transition>
     </div>
 
-    <!-- 新建对话弹窗 -->
-    <NewChatModal
-      v-if="showNewChatModal"
-      :visible="showNewChatModal"
-      @close="showNewChatModal = false"
-      @start="handleStartNewChat"
-    />
-
-    <!-- 修改讨论范围弹窗 -->
-    <EditContextModal
-      v-if="showEditContextModal && currentSession"
-      :visible="showEditContextModal"
-      :session="currentSession"
-      @close="showEditContextModal = false"
-      @save="handleEditContextSaved"
-    />
-
-    <!-- 删除会话确认弹窗 -->
     <ConfirmDialog
       :visible="showDeleteConfirmDialog"
       title="删除会话"
@@ -471,345 +572,71 @@ onMounted(async () => {
 <style scoped lang="scss">
 @use '@/styles/mixins.scss' as *;
 
-.chat-layout {
-  display: grid;
-  grid-template-columns: 300px 1fr;
-  height: calc(100vh - 64px);
-}
-
-// ===== 左侧会话列表 =====
-.chat-sidebar {
-  background: white;
-  border-right: 1px solid var(--color-stone-200);
+.chat-page {
+  height: 100%;
   display: flex;
   flex-direction: column;
-  height: 100%;
-  overflow: hidden;
+  position: relative;
+  background: transparent;
 }
 
-.sidebar-header {
-  padding: 20px 20px 14px;
-  border-bottom: 1px solid var(--color-stone-100);
+// ============================================================
+// 顶部操作区
+// ============================================================
+.chat-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 18px 28px 0;
   flex-shrink: 0;
-
-  .sidebar-title {
-    font-family: var(--font-display);
-    font-size: 18px;
-    font-weight: 700;
-    color: var(--color-stone-800);
-    margin-bottom: 14px;
-  }
 }
 
-.btn-new-chat {
+.topbar-icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--color-stone-200);
+  background: #FFFFFF;
+  color: var(--color-stone-600);
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  width: 100%;
-  padding: 11px 16px;
-  border: 1.5px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  background: white;
-  color: var(--color-stone-700);
-  font-size: 13px;
-  font-weight: 600;
-  font-family: var(--font-body);
   cursor: pointer;
-  transition: all 0.15s;
+  transition: all var(--transition-fast);
 
   &:hover {
-    background: var(--color-amber-50);
-    border-color: var(--color-amber-300);
-    color: var(--color-amber-600);
-  }
-}
-
-.sidebar-search {
-  padding: 12px 20px;
-  border-bottom: 1px solid var(--color-stone-100);
-  flex-shrink: 0;
-}
-
-.search-input {
-  width: 100%;
-  padding: 10px 14px;
-  border: 1.5px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  background: var(--color-stone-50);
-  font-size: 13px;
-  font-family: var(--font-body);
-  color: var(--color-stone-800);
-  outline: none;
-  transition: all 0.2s;
-
-  &:focus {
-    border-color: var(--color-amber-400);
-    background: white;
-    box-shadow: 0 0 0 3px rgba(245,180,0,0.08);
-  }
-
-  &::placeholder {
-    color: var(--color-stone-400);
-  }
-}
-
-// 会话列表
-.chat-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px;
-}
-
-.chat-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: var(--radius-lg);
-  cursor: pointer;
-  transition: all 0.15s;
-  margin-bottom: 2px;
-  position: relative;
-
-  &:hover {
-    background: var(--color-stone-50);
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
   }
 
   &.active {
-    background: var(--color-amber-50);
-    border: 1px solid var(--color-amber-200);
-  }
-
-  &:hover .chat-item-delete {
-    opacity: 1;
+    background: var(--color-stone-900);
+    border-color: var(--color-stone-900);
+    color: #FFFFFF;
   }
 }
 
-.chat-item-icon {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: var(--color-stone-100);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--color-stone-600);
-  flex-shrink: 0;
-}
-
-.chat-item-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.chat-item-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin-bottom: 3px;
-}
-
-.chat-item-meta {
-  font-size: 11px;
-  color: var(--color-stone-400);
-}
-
-.chat-item-tags {
-  display: flex;
-  gap: 4px;
-  margin-top: 4px;
-  flex-wrap: wrap;
-}
-
-.chat-item-tag {
-  font-size: 10px;
-  font-weight: 500;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--color-stone-100);
-  color: var(--color-stone-500);
-
-  &.meeting {
-    background: #EFF6FF;
-    color: var(--color-info);
-  }
-
-  &.kb {
-    background: #ECFDF5;
-    color: var(--color-success);
-  }
-}
-
-.chat-item-delete {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  width: 20px;
-  height: 20px;
-  border: none;
-  background: transparent;
-  color: var(--color-stone-400);
-  font-size: 16px;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.15s;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-
-  &:hover {
-    color: var(--color-error);
-  }
-}
-
-// 会话列表分页
-.chat-pagination {
-  padding: 10px 20px 14px;
-  border-top: 1px solid var(--color-stone-100);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.chat-pagination-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--color-stone-200);
-  border-radius: var(--radius-md);
-  background: white;
-  color: var(--color-stone-600);
-  font-size: 12px;
-  font-family: var(--font-body);
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &:hover:not(:disabled) {
-    background: var(--color-stone-50);
-    border-color: var(--color-stone-300);
-    color: var(--color-stone-800);
-  }
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-}
-
-.chat-pagination-text {
-  font-size: 11px;
-  color: var(--color-stone-500);
-  padding: 0 6px;
-  white-space: nowrap;
-}
-
-// ===== 右侧聊天区域 =====
-.chat-main {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  overflow: hidden;
-  background: var(--color-stone-50);
-}
-
-// 聊天头部
-.chat-header {
-  background: white;
-  border-bottom: 1px solid var(--color-stone-200);
-  padding: 16px 28px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-shrink: 0;
-}
-
-.chat-header-left {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.chat-header-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 12px;
-  background: linear-gradient(135deg, var(--color-amber-400), var(--color-amber-500));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  font-weight: 700;
-  color: var(--color-stone-900);
-  font-family: var(--font-display);
-}
-
-.chat-header-info h2 {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-}
-
-.chat-header-info p {
-  font-size: 12px;
-  color: var(--color-stone-500);
-  margin-top: 2px;
-}
-
-.chat-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.btn-edit-context {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 14px;
-  border: 1.5px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  background: white;
-  color: var(--color-stone-700);
-  font-size: 13px;
-  font-weight: 500;
-  font-family: var(--font-body);
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &:hover {
-    background: var(--color-amber-50);
-    border-color: var(--color-amber-200);
-    color: var(--color-amber-600);
-  }
-}
-
-// 聊天滚动区
+// ============================================================
+// 消息滚动区
+// ============================================================
 .chat-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 24px 28px;
-
-  &.no-session {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
+  padding: 20px 32px;
+  display: flex;
+  flex-direction: column;
 }
 
-// 欢迎区域
 .chat-welcome {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   text-align: center;
-  padding: 30px 20px 50px;
+  position: relative;
+  padding-bottom: 40px;
   animation: fadeSlideIn 0.4s ease-out;
 }
 
@@ -818,83 +645,64 @@ onMounted(async () => {
   to { opacity: 1; transform: translateY(0); }
 }
 
-.chat-welcome-icon {
-  width: 60px;
-  height: 60px;
-  border-radius: 18px;
-  background: linear-gradient(135deg, var(--color-amber-400), var(--color-amber-500));
+.welcome-glow {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 520px;
+  height: 320px;
+  transform: translate(-50%, -58%);
+  background: radial-gradient(ellipse at center, rgba(255, 255, 255, 0.95) 0%, rgba(244, 245, 247, 0) 70%);
+  pointer-events: none;
+}
+
+.welcome-icon {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  border-radius: 24px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  box-shadow: var(--shadow-md);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 26px;
-  font-weight: 700;
-  font-family: var(--font-display);
-  color: var(--color-stone-900);
-  margin: 0 auto 20px;
+  margin-bottom: 22px;
 }
 
-.chat-welcome h2 {
-  font-family: var(--font-display);
-  font-size: 22px;
+.welcome-title {
+  position: relative;
+  font-family: var(--font-body);
+  font-size: 24px;
   font-weight: 700;
   color: var(--color-stone-800);
   margin-bottom: 8px;
+
+  .wave {
+    display: inline-block;
+    margin-right: 4px;
+  }
 }
 
-.chat-welcome p {
+.welcome-desc {
+  position: relative;
   font-size: 14px;
-  color: var(--color-stone-500);
-  max-width: 420px;
-  margin: 0 auto;
-  line-height: 1.6;
+  color: var(--color-stone-400);
 }
 
-// 上下文摘要
-.context-summary {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-  margin-top: 20px;
-}
-
-.context-pill {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 14px;
-  border-radius: 20px;
-  font-size: 12px;
-  font-weight: 500;
-
-  &.meeting {
-    background: #EFF6FF;
-    color: var(--color-info);
-    border: 1px solid #BFDBFE;
-  }
-
-  &.kb {
-    background: #ECFDF5;
-    color: #059669;
-    border: 1px solid #A7F3D0;
-  }
-}
-
-// 消息气泡（参照 mobile-responsive 设计：chat-msg 带 34px 圆形头像）
 .msg-row {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
+  width: 100%;
+  max-width: 960px;
+  margin-left: auto;
+  margin-right: auto;
   animation: fadeSlideIn 0.3s ease-out;
 
   &.user {
-    justify-content: flex-start;
     flex-direction: row-reverse;
-  }
-
-  &.assistant {
-    justify-content: flex-start;
   }
 }
 
@@ -908,50 +716,48 @@ onMounted(async () => {
   justify-content: center;
   font-size: 13px;
   font-weight: 700;
-  font-family: var(--font-display);
+  font-family: var(--font-body);
 
   &.assistant {
-    background: linear-gradient(135deg, var(--color-amber-400), var(--color-amber-500));
-    color: var(--color-stone-900);
+    background: var(--color-stone-900);
+    color: #FFFFFF;
   }
 
   &.user {
     background: var(--color-stone-200);
-    color: var(--color-stone-600);
+    color: var(--color-stone-700);
   }
 }
 
 .msg-content {
-  max-width: 75%;
+  max-width: 76%;
   min-width: 0;
 }
 
 .msg-bubble {
-  padding: 14px 18px;
-  border-radius: var(--radius-lg);
-  font-size: 14px;
+  padding: 13px 16px;
+  border-radius: 16px;
+  font-size: 15px;
   line-height: 1.7;
   word-break: break-word;
-  /* 流式输出时气泡随内容自然伸缩，过渡平滑 */
   transition: padding 0.15s ease;
 
   .user & {
-    background: var(--color-amber-400);
-    color: var(--color-stone-900);
-    border-bottom-right-radius: var(--radius-sm);
+    background: var(--color-stone-800);
+    color: #FFFFFF;
+    border-bottom-right-radius: 5px;
     white-space: pre-wrap;
   }
 
   .assistant & {
-    background: white;
+    background: #FFFFFF;
     color: var(--color-stone-800);
     border: 1px solid var(--color-stone-200);
-    border-bottom-left-radius: var(--radius-sm);
+    border-bottom-left-radius: 5px;
   }
 
-  // Markdown 样式（AI消息）
   .assistant & :deep(h1), .assistant & :deep(h2), .assistant & :deep(h3) {
-    margin: 16px 0 8px;
+    margin: 14px 0 8px;
     color: var(--color-stone-800);
 
     &:first-child { margin-top: 0; }
@@ -969,7 +775,7 @@ onMounted(async () => {
 
   .assistant & :deep(code) {
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 13px;
     background: var(--color-stone-100);
     padding: 2px 6px;
     border-radius: 4px;
@@ -979,11 +785,11 @@ onMounted(async () => {
     background: var(--color-stone-900);
     color: var(--color-stone-100);
     padding: 14px 16px;
-    border-radius: var(--radius-md);
+    border-radius: 10px;
     overflow-x: auto;
     margin: 12px 0;
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.6;
   }
 
@@ -994,46 +800,41 @@ onMounted(async () => {
   }
 
   .assistant & :deep(blockquote) {
-    border-left: 3px solid var(--color-amber-300);
-    background: var(--color-amber-50);
+    border-left: 3px solid var(--color-stone-300);
+    background: var(--color-stone-50);
     padding: 10px 14px;
     margin: 12px 0;
-    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    border-radius: 0 10px 10px 0;
   }
 }
 
 .msg-meta {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--color-stone-400);
   margin-top: 6px;
   padding: 0 4px;
 
-  .user & {
-    text-align: right;
-  }
+  .user & { text-align: right; }
 }
 
-// 流式输出光标：作为气泡内最后一个子元素的 ::after 伪元素，
-// 始终跟随最后一个字符，流式结束后伴随 .streaming 类一起移除
 .msg-bubble.streaming {
   > :last-child::after {
     content: '';
     display: inline-block;
     width: 2px;
     height: 1em;
-    background: var(--color-amber-500);
+    background: var(--color-stone-900);
     margin-left: 2px;
     animation: blink 0.8s infinite;
     vertical-align: text-bottom;
   }
 
-  // 流式刚开始、内容为空时，气泡本身承载光标
   &:empty::after {
     content: '';
     display: inline-block;
     width: 2px;
     height: 1em;
-    background: var(--color-amber-500);
+    background: var(--color-stone-900);
     margin-left: 0;
     animation: blink 0.8s infinite;
     vertical-align: text-bottom;
@@ -1045,60 +846,372 @@ onMounted(async () => {
   51%, 100% { opacity: 0; }
 }
 
-// 输入区域
+// ============================================================
+// 底部输入区
+// ============================================================
 .chat-input-area {
-  padding: 16px 28px 20px;
-  background: white;
-  border-top: 1px solid var(--color-stone-200);
   flex-shrink: 0;
+  padding: 0 32px 28px;
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
 }
 
-.chat-input-wrapper {
+.context-tags {
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.context-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 20px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  font-size: 13px;
+  color: var(--color-stone-700);
+  max-width: 240px;
+
+  svg { flex-shrink: 0; color: var(--color-stone-400); }
+}
+
+.tag-remove {
+  border: none;
+  background: transparent;
+  color: var(--color-stone-400);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 1px;
+
+  &:hover { color: var(--color-error); }
+}
+
+.quick-questions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.qq-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 20px;
+  background: #FFFFFF;
+  color: var(--color-stone-700);
+  font-size: 13px;
+  font-family: var(--font-body);
+  cursor: pointer;
+  transition: all 0.15s;
+
+  .qq-arrow {
+    color: var(--color-stone-400);
+    transition: transform 0.15s;
+  }
+
+  &:hover {
+    border-color: var(--color-stone-400);
+    background: var(--color-stone-50);
+
+    .qq-arrow { transform: translateX(2px); color: var(--color-stone-700); }
+  }
+}
+
+.input-box {
+  display: flex;
   align-items: flex-end;
+  gap: 8px;
+  padding: 12px 14px 12px 18px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 22px;
+  box-shadow: var(--shadow-sm);
+  transition: all 0.2s;
+
+  &:focus-within,
+  &.focused {
+    border-color: var(--color-stone-400);
+    box-shadow: 0 4px 16px rgba(16, 18, 22, 0.06);
+  }
 }
 
 .chat-input {
   flex: 1;
-  padding: 14px 18px;
-  border: 1.5px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  font-size: 14px;
-  font-family: var(--font-body);
-  color: var(--color-stone-800);
-  background: var(--color-stone-50);
+  border: none;
   outline: none;
   resize: none;
-  min-height: 50px;
-  max-height: 150px;
-  line-height: 1.5;
-  transition: all 0.2s;
+  background: transparent;
+  font-size: 15px;
+  font-family: var(--font-body);
+  color: var(--color-stone-800);
+  line-height: 1.6;
+  min-height: 30px;
+  max-height: 140px;
+  padding: 5px 0;
 
-  &:focus {
-    border-color: var(--color-amber-400);
-    background: white;
-    box-shadow: 0 0 0 3px rgba(245,180,0,0.08);
+  &::placeholder { color: var(--color-stone-400); }
+}
+
+.input-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.context-select-wrap {
+  position: relative;
+}
+
+.input-context-btn {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--color-stone-500);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s;
+
+  &:hover,
+  &.active {
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
   }
 
-  &:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
-  &::placeholder {
-    color: var(--color-stone-400);
+  &.selected {
+    color: var(--color-stone-900);
   }
 }
 
-.chat-send-btn {
-  width: 50px;
-  height: 50px;
+.context-badge {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--color-stone-900);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+
+.context-popover {
+  position: absolute;
+  right: 0;
+  bottom: 50px;
+  width: 330px;
+  max-height: 420px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 16px;
+  box-shadow: var(--shadow-xl);
+  display: flex;
+  flex-direction: column;
+  z-index: 80;
+  overflow: hidden;
+  animation: popIn 0.16s ease-out;
+}
+
+@keyframes popIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.popover-header {
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--color-stone-100);
+}
+
+.popover-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--color-stone-100);
+  margin-bottom: 10px;
+}
+
+.popover-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 0;
   border: none;
-  border-radius: var(--radius-lg);
-  background: var(--color-amber-400);
-  color: var(--color-stone-900);
-  font-size: 20px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-stone-500);
+  font-size: 14px;
+  font-weight: 500;
+  font-family: var(--font-body);
+  cursor: pointer;
+  transition: all 0.15s;
+
+  &.active {
+    background: #FFFFFF;
+    color: var(--color-stone-900);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+}
+
+.tab-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--color-stone-900);
+  color: #FFFFFF;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.popover-search {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 9px;
+  background: var(--color-stone-50);
+  font-size: 13px;
+  font-family: var(--font-body);
+  color: var(--color-stone-800);
+  outline: none;
+
+  &:focus {
+    border-color: var(--color-stone-400);
+    background: #FFFFFF;
+  }
+
+  &::placeholder { color: var(--color-stone-400); }
+}
+
+.popover-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  min-height: 120px;
+}
+
+.popover-empty {
+  text-align: center;
+  padding: 32px 12px;
+  font-size: 13px;
+  color: var(--color-stone-400);
+}
+
+.option-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s;
+
+  &:hover { background: var(--color-stone-50); }
+  &.selected { background: var(--color-stone-100); }
+}
+
+.option-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1.5px solid var(--color-stone-300);
+  background: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #FFFFFF;
+  flex-shrink: 0;
+  transition: all 0.15s;
+
+  &.checked {
+    background: var(--color-stone-900);
+    border-color: var(--color-stone-900);
+  }
+}
+
+.option-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.option-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--color-stone-800);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.option-meta {
+  font-size: 12px;
+  color: var(--color-stone-400);
+}
+
+.popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--color-stone-100);
+  background: var(--color-stone-50);
+}
+
+.popover-tip {
+  font-size: 12px;
+  color: var(--color-stone-500);
+}
+
+.popover-confirm-btn {
+  padding: 6px 16px;
+  border: none;
+  border-radius: 8px;
+  background: var(--color-stone-800);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--font-body);
+  cursor: pointer;
+
+  &:hover { background: var(--color-stone-900); }
+}
+
+.chat-send-btn {
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 50%;
+  background: var(--color-stone-900);
+  color: #FFFFFF;
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -1107,272 +1220,236 @@ onMounted(async () => {
   flex-shrink: 0;
 
   &:hover:not(:disabled) {
-    background: var(--color-amber-500);
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(245,180,0,0.25);
+    background: var(--color-stone-700);
   }
 
   &:disabled {
-    opacity: 0.5;
+    background: var(--color-stone-200);
+    color: #FFFFFF;
     cursor: not-allowed;
-    transform: none;
-    box-shadow: none;
   }
 }
 
-// 输入区域选项
-.chat-input-options {
+// ============================================================
+// 历史会话抽屉
+// ============================================================
+.history-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(16, 18, 22, 0.28);
+  z-index: 90;
+}
+
+.history-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(360px, 92vw);
+  background: #FFFFFF;
+  border-left: 1px solid var(--color-stone-200);
+  box-shadow: var(--shadow-xl);
+  z-index: 91;
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer-fade-enter-active { transition: opacity 0.2s ease; }
+.drawer-fade-leave-active { transition: opacity 0.18s ease; }
+.drawer-fade-enter-from,
+.drawer-fade-leave-to { opacity: 0; }
+
+.drawer-slide-enter-active { transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1); }
+.drawer-slide-leave-active { transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1); }
+.drawer-slide-enter-from,
+.drawer-slide-leave-to { transform: translateX(100%); }
+
+.history-header {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-top: 8px;
+  justify-content: space-between;
+  padding: 20px 20px 12px;
 }
 
-// 快捷问题
-.quick-questions {
+.history-title {
+  font-family: var(--font-body);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--color-stone-800);
+}
+
+.history-close {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 8px;
+  background: var(--color-stone-100);
+  color: var(--color-stone-500);
+  cursor: pointer;
+  font-size: 14px;
+
+  &:hover {
+    background: var(--color-stone-200);
+    color: var(--color-stone-800);
+  }
+}
+
+.history-search {
+  padding: 0 20px 12px;
+
+  input {
+    width: 100%;
+    padding: 9px 12px;
+    border: 1px solid var(--color-stone-200);
+    border-radius: 10px;
+    background: var(--color-stone-50);
+    font-size: 14px;
+    font-family: var(--font-body);
+    color: var(--color-stone-800);
+    outline: none;
+
+    &:focus {
+      border-color: var(--color-stone-400);
+      background: #FFFFFF;
+    }
+
+    &::placeholder { color: var(--color-stone-400); }
+  }
+}
+
+.history-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 12px 16px;
+}
+
+.history-empty {
+  text-align: center;
+  padding: 40px 16px;
+  font-size: 14px;
+  color: var(--color-stone-400);
+}
+
+.history-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 0.15s;
+  margin-bottom: 2px;
+
+  &:hover {
+    background: var(--color-stone-50);
+
+    .history-item-delete { opacity: 1; }
+  }
+
+  &.active {
+    background: var(--color-stone-100);
+  }
+}
+
+.history-item-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.history-item-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-stone-800);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-item-meta {
+  font-size: 12px;
+  color: var(--color-stone-400);
+  margin-top: 3px;
+}
+
+.history-item-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
+  gap: 4px;
+  margin-top: 6px;
 }
 
-.qq-chip {
-  padding: 6px 14px;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 20px;
-  background: white;
+.history-tag {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--color-stone-100);
   color: var(--color-stone-600);
-  font-size: 12px;
-  font-family: var(--font-body);
-  cursor: pointer;
-  transition: all 0.15s;
 
-  &:hover {
-    background: var(--color-amber-50);
-    border-color: var(--color-amber-200);
-    color: var(--color-amber-600);
+  &.kb {
+    background: #EFF6FF;
+    color: #3B82F6;
   }
 }
 
-// 空状态
-.select-empty {
-  text-align: center;
-  padding: 30px;
-  color: var(--color-stone-400);
-
-  .select-empty-icon {
-    font-size: 32px;
-    margin-bottom: 10px;
-    opacity: 0.4;
-  }
-
-  p {
-    font-size: 13px;
-  }
-}
-
-// 滚动条美化
-::-webkit-scrollbar {
-  width: 6px;
-}
-
-::-webkit-scrollbar-track {
+.history-item-delete {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 7px;
   background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--color-stone-300);
-  border-radius: 3px;
+  color: var(--color-stone-400);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: all 0.15s;
+  flex-shrink: 0;
 
   &:hover {
-    background: var(--color-stone-400);
+    background: #FEF2F2;
+    color: var(--color-error);
   }
 }
 
-// ===== 移动端响应式 =====
-@media (max-width: 767px) {
-  .mobile-layout {
-    grid-template-columns: 1fr;
-    position: relative;
-
-    .chat-sidebar,
-    .chat-main {
-      grid-column: 1;
-      grid-row: 1;
-    }
-
-    .chat-sidebar {
-      display: flex;
-      opacity: 1;
-      z-index: 10;
-      transition: opacity 0.2s, visibility 0.2s;
-    }
-
-    .chat-main {
-      display: flex;
-      opacity: 1;
-      z-index: 10;
-      transition: opacity 0.2s, visibility 0.2s;
-    }
-
-    // 默认显示侧栏
-    &.show-sidebar {
-      .chat-sidebar {
-        opacity: 1;
-        visibility: visible;
-      }
-      .chat-main {
-        opacity: 0;
-        visibility: hidden;
-      }
-    }
-
-    // 显示聊天区
-    &.show-chat {
-      .chat-sidebar {
-        opacity: 0;
-        visibility: hidden;
-      }
-      .chat-main {
-        opacity: 1;
-        visibility: visible;
-      }
-    }
+// ============================================================
+// 响应式
+// ============================================================
+@include respond-to(sm) {
+  .chat-page {
+    height: calc(100dvh - 64px);
+    background: rgb(245, 246, 247);
   }
 
-  // 移动端返回按钮
-  .mobile-back-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 36px;
-    height: 36px;
-    border: none;
-    background: var(--color-stone-100);
-    border-radius: 8px;
-    cursor: pointer;
-    color: var(--color-stone-600);
-    flex-shrink: 0;
-    margin-right: 10px;
-    transition: all 0.15s;
-
-    &:hover {
-      background: var(--color-stone-200);
-      color: var(--color-stone-800);
-    }
-  }
-
-  // 消息气泡在移动端更宽
-  .msg-content {
-    max-width: 88%;
-  }
-
-  .chat-header {
-    padding: 12px 16px;
-    gap: 10px;
-  }
-
-  .chat-header-icon {
-    display: none;
-  }
-
-  .chat-header-info {
-    flex: 1;
-    text-align: center;
-
-    p {
-      display: none;
-    }
-  }
-
-  .chat-header-info h2 {
-    font-size: 14px;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .chat-header-actions {
-    display: flex;
-    flex-shrink: 0;
-  }
-
-  .btn-edit-context.icon-only {
-    padding: 8px;
-    min-width: 36px;
-    justify-content: center;
-
-    .btn-edit-text {
-      display: none;
-    }
-
-    svg {
-      width: 18px;
-      height: 18px;
-    }
+  .chat-topbar {
+    padding: 12px 14px 0;
   }
 
   .chat-scroll {
-    padding: 16px;
+    padding: 14px;
   }
 
   .chat-input-area {
-    padding: 12px 16px 16px;
+    padding: 0 12px 14px;
   }
 
-  .chat-input {
-    padding: 12px 20px;
-    min-height: 44px;
-    font-size: 14px;
-    border-radius: var(--radius-full);
+  .welcome-title {
+    font-size: 20px;
   }
 
-  .chat-send-btn {
-    width: 44px;
-    height: 44px;
-    font-size: 18px;
-    border-radius: 50%;
-  }
-
-  // 快捷问题
-  .quick-questions {
-    gap: 6px;
+  .msg-content {
+    max-width: 86%;
   }
 
   .qq-chip {
-    padding: 6px 12px;
-    font-size: 11px;
+    padding: 7px 11px;
+    font-size: 12px;
   }
 
-  // 会话列表内边距
-  .sidebar-header {
-    padding: 14px 16px 10px;
-  }
-
-  .sidebar-search {
-    padding: 10px 16px;
-  }
-
-  .chat-list {
-    padding: 8px;
-  }
-
-  .chat-pagination {
-    padding: 8px 16px 12px;
-  }
-
-  // 触摸设备输入优化
-  .chat-input-area {
-    padding-bottom: max(16px, var(--safe-area-bottom));
-  }
-
-  .chat-input {
-    min-height: var(--touch-target-min);
-  }
-
-  .chat-send-btn {
-    min-width: var(--touch-target-min);
+  .context-popover {
+    width: min(330px, calc(100vw - 40px));
+    right: -52px;
   }
 }
 </style>

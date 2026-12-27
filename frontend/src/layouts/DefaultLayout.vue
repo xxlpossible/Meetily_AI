@@ -1,10 +1,9 @@
 <script setup lang="ts">
-// 默认布局：顶部导航栏(桌面) + 底部Tab栏(移动端) + 主内容区
-import { ref } from 'vue'
+// 默认布局：左侧用户中心卡片 + 功能导航 / 右侧显示内容；移动端使用底部 Tab
+import { ref, computed } from 'vue'
 import { useAuthStore } from '@/stores'
 import { useRouter, useRoute } from 'vue-router'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
-import SiteFooter from '@/components/SiteFooter.vue'
 import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 const auth = useAuthStore()
@@ -12,22 +11,30 @@ const router = useRouter()
 const route = useRoute()
 
 const navItems = [
-  { name: 'dashboard', label: '工作台', icon: 'Grid' },
-  { name: 'chat', label: 'AI对话', icon: 'ChatDotRound' },
+  { name: 'dashboard', label: '首页', icon: 'HomeFilled' },
   { name: 'knowledge', label: '知识库', icon: 'FolderOpened' },
-  { name: 'profile', label: '我的', icon: 'User' },
+  { name: 'chat', label: '对话', icon: 'ChatDotRound' },
 ]
 
-// 底部Tab按钮（仅移动端显示，4入口）
+// 移动端底部 Tab 按钮
 const tabItems = [
-  { name: 'dashboard', label: '工作台', icon: 'Grid' },
-  { name: 'chat', label: 'AI对话', icon: 'ChatDotRound' },
+  { name: 'dashboard', label: '首页', icon: 'HomeFilled' },
   { name: 'knowledge', label: '知识库', icon: 'FolderOpened' },
+  { name: 'chat', label: '对话', icon: 'ChatDotRound' },
   { name: 'profile', label: '我的', icon: 'User' },
 ]
 
 const showLogoutConfirm = ref(false)
-const mobileMenuOpen = ref(false)
+
+const displayPhone = computed(() => auth.phoneMasked || '未绑定手机号')
+
+const activeNav = computed(() => {
+  const name = route.name?.toString() || ''
+  if (name.startsWith('knowledge')) return 'knowledge'
+  if (name.startsWith('chat')) return 'chat'
+  if (name.startsWith('profile')) return 'profile'
+  return 'dashboard'
+})
 
 function handleLogout() {
   showLogoutConfirm.value = true
@@ -40,121 +47,66 @@ function confirmLogout() {
 }
 
 function handleNavClick(item: { name: string }) {
-  mobileMenuOpen.value = false
   router.push({ name: item.name })
 }
 
 function handleTabClick(item: { name: string }) {
   router.push({ name: item.name })
 }
-
-function handleHomeClick() {
-  mobileMenuOpen.value = false
-  router.push('/dashboard')
-}
 </script>
 
 <template>
   <div class="default-layout">
-    <!-- 顶部导航栏 -->
-    <header class="topbar">
-      <div class="topbar-brand" @click="handleHomeClick">
-        <img src="/icon.svg" alt="Meetily AI" class="topbar-logo" />
-        <span class="topbar-name">Meetily AI</span>
+    <!-- 左侧区块：用户中心卡片 + 功能导航 -->
+    <aside class="left-rail">
+      <div class="user-card" :class="{ active: activeNav === 'profile' }" @click="router.push('/profile')">
+        <div class="user-avatar-wrap">
+          <img :src="auth.avatar || defaultAvatarUrl" class="user-avatar-img" alt="头像" />
+        </div>
+        <div class="user-card-info">
+          <div class="user-name">{{ auth.username || '未登录用户' }}</div>
+          <div class="user-phone">{{ displayPhone }}</div>
+        </div>
+        <el-icon class="user-card-arrow"><ArrowRight /></el-icon>
       </div>
 
-      <!-- 桌面端导航 -->
-      <nav class="topbar-nav desktop-nav">
+      <nav class="side-nav">
+        <div class="side-nav-label">功能</div>
         <button
           v-for="item in navItems"
-          :key="item.label"
-          class="nav-btn"
-          :class="{ active: route.name?.toString().startsWith(item.name) }"
+          :key="item.name"
+          class="side-nav-btn"
+          :class="{ active: activeNav === item.name }"
           @click="handleNavClick(item)"
         >
-          <el-icon class="nav-icon" :size="17">
-            <component :is="item.icon" />
-          </el-icon>
+          <el-icon :size="18"><component :is="item.icon" /></el-icon>
           <span>{{ item.label }}</span>
         </button>
       </nav>
 
-      <!-- 移动端汉堡按钮 -->
-      <button
-        class="hamburger-btn"
-        :class="{ open: mobileMenuOpen }"
-        @click="mobileMenuOpen = !mobileMenuOpen"
-        aria-label="切换导航菜单"
-      >
-        <span></span>
-        <span></span>
-        <span></span>
-      </button>
-
-      <div class="topbar-user">
-        <div class="user-avatar-wrap" title="个人中心" @click="router.push('/profile')">
-          <img :src="auth.avatar || defaultAvatarUrl" class="user-avatar-img" alt="头像" />
-          <span class="user-name">{{ auth.username || '用户' }}</span>
-        </div>
-        <button class="logout-btn" title="退出登录" @click="handleLogout">
-          <el-icon><SwitchButton /></el-icon>
-          <span class="logout-text">退出</span>
+      <div class="side-bottom">
+        <button class="side-nav-btn side-logout-btn" @click="handleLogout">
+          <el-icon :size="18"><SwitchButton /></el-icon>
+          <span>退出登录</span>
         </button>
       </div>
-    </header>
+    </aside>
 
-    <!-- 移动端侧滑菜单 -->
-    <Teleport to="body">
-      <Transition name="drawer-fade">
-        <div v-if="mobileMenuOpen" class="mobile-drawer-overlay" @click="mobileMenuOpen = false" />
-      </Transition>
-      <Transition name="drawer-slide">
-        <nav v-if="mobileMenuOpen" class="mobile-drawer" @click.stop>
-          <div class="drawer-header">
-            <div class="topbar-brand" @click="handleHomeClick">
-              <img src="/icon.svg" alt="Meetily AI" class="topbar-logo" />
-              <span class="topbar-name">Meetily AI</span>
-            </div>
-          </div>
-          <div class="drawer-nav">
-            <button
-              v-for="item in navItems"
-              :key="item.label"
-              class="drawer-nav-btn"
-              :class="{ active: route.name?.toString().startsWith(item.name) }"
-              @click="handleNavClick(item)"
-            >
-              <el-icon :size="20"><component :is="item.icon" /></el-icon>
-              <span>{{ item.label }}</span>
-            </button>
-          </div>
-          <div class="drawer-footer">
-            <button class="drawer-nav-btn logout" @click="confirmLogout">
-              <el-icon :size="20"><SwitchButton /></el-icon>
-              <span>退出登录</span>
-            </button>
-          </div>
-        </nav>
-      </Transition>
-    </Teleport>
-
-    <!-- 主内容区 -->
+    <!-- 右侧显示内容 -->
     <main class="main-content">
       <slot />
     </main>
-
-    <SiteFooter />
 
     <!-- 移动端底部Tab导航 -->
     <nav class="bottom-tabs">
       <button
         v-for="item in tabItems"
-        :key="item.label"
+        :key="item.name"
         class="tab-item"
-        :class="{ active: route.name?.toString().startsWith(item.name) }"
+        :class="{ active: activeNav === item.name }"
         @click="handleTabClick(item)"
       >
-        <el-icon :size="22"><component :is="item.icon" /></el-icon>
+        <el-icon :size="21"><component :is="item.icon" /></el-icon>
         <span>{{ item.label }}</span>
       </button>
     </nav>
@@ -176,426 +128,240 @@ function handleHomeClick() {
 <style scoped lang="scss">
 @use '@/styles/mixins.scss' as *;
 
+// 外层矩形：rgb(234, 236, 238)
 .default-layout {
-  min-height: 100dvh;
+  height: 100dvh;
+  display: flex;
+  background: rgb(234, 236, 238);
+  padding: 18px 16px 18px 0;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+// ============================================================
+// 左侧区块
+// ============================================================
+.left-rail {
+  width: 240px;
+  flex-shrink: 0;
+  background: transparent;
+  border-right: none;
   display: flex;
   flex-direction: column;
-  padding-bottom: var(--safe-area-bottom);
+  padding: 10px 10px 12px 14px;
+  height: 100%;
+  box-sizing: border-box;
+  overflow-y: auto;
 }
 
-// ============================================================
-// 顶部导航栏
-// ============================================================
-.topbar {
-  background: white;
-  border-bottom: 1px solid var(--color-stone-200);
-  padding: 0 $space-8;
-  height: 64px;
+.user-card {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  position: sticky;
-  top: 0;
-  z-index: 100;
-}
-
-.topbar-brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  gap: 10px;
+  padding: 12px 12px;
+  border-radius: 16px;
+  background: #F2F3F5;
+  border: 1px solid #E1E4E7;
   cursor: pointer;
-  margin-right: $space-6;
+  transition: all var(--transition-fast);
+
+  &:hover {
+    background: #EEF0F2;
+    border-color: #D6DADF;
+  }
+
+  &.active {
+    border-color: #C9CED4;
+  }
 }
 
-.topbar-logo {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  object-fit: contain;
+.user-avatar-wrap {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--color-stone-100);
+  border: 1px solid var(--color-stone-200);
+}
+
+.user-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
   display: block;
+}
+
+.user-card-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.user-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-stone-800);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-phone {
+  font-size: 12px;
+  color: var(--color-stone-400);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-card-arrow {
+  color: var(--color-stone-400);
+  font-size: 14px;
   flex-shrink: 0;
 }
 
-.topbar-name {
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 20px;
-  color: var(--color-stone-800);
-  letter-spacing: 0.01em;
-  white-space: nowrap;
+.side-nav {
+  margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-// 桌面导航
-.topbar-nav {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: $space-8;
-  height: 100%;
+.side-nav-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-stone-400);
+  letter-spacing: 0.06em;
+  padding: 0 12px 6px;
 }
 
-.nav-btn {
+.side-nav-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 14px;
-  border: none;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 18px;
+  border: 1px solid transparent;
+  border-radius: 999px;
   background: transparent;
   color: var(--color-stone-500);
   font-size: 15px;
   font-weight: 500;
   font-family: var(--font-body);
   cursor: pointer;
-  height: 100%;
-  position: relative;
-  transition: color var(--transition-fast);
-
-  &::after {
-    content: '';
-    position: absolute;
-    left: 14px;
-    right: 14px;
-    bottom: 0;
-    height: 3px;
-    border-radius: $radius-full;
-    background: var(--color-amber-400);
-    transform: scaleX(0);
-    transform-origin: center;
-    transition: transform var(--transition-normal);
-  }
+  text-align: left;
+  transition: all var(--transition-fast);
 
   &:hover {
+    background: #E0E3E6;
     color: var(--color-stone-800);
   }
 
   &.active {
-    color: var(--color-amber-600);
+    background: #DADEE2;
+    border-color: #CFD4D9;
+    color: var(--color-stone-900);
     font-weight: 600;
-
-    &::after {
-      transform: scaleX(1);
-    }
   }
 }
 
-// 用户区
-.topbar-user {
-  display: flex;
-  align-items: center;
-  gap: $space-2;
-  margin-left: auto;
+.side-bottom {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid rgba(16, 18, 22, 0.06);
 }
 
-.user-avatar-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  cursor: pointer;
-  padding: 6px 12px 6px 6px;
-  border-radius: $radius-full;
-  border: 1.5px solid transparent;
-  transition: all var(--transition-fast);
+.side-logout-btn {
+  color: var(--color-stone-500);
 
   &:hover {
-    background: var(--color-stone-50);
-    border-color: var(--color-amber-200);
-  }
-}
-
-.user-avatar-text,
-.user-avatar-img {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-}
-
-.user-avatar-text {
-  background: linear-gradient(135deg, var(--color-stone-200), var(--color-stone-300));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--color-stone-600);
-  font-family: var(--font-display);
-}
-
-.user-avatar-img {
-  object-fit: cover;
-  display: block;
-}
-
-.user-name {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-  max-width: 120px;
-  @include text-ellipsis;
-}
-
-.logout-btn {
-  height: 34px;
-  padding: 0 14px;
-  border: none;
-  background: transparent;
-  color: var(--color-stone-400);
-  cursor: pointer;
-  border-radius: $radius-full;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 500;
-  font-family: var(--font-body);
-  transition: all var(--transition-fast);
-
-  .logout-text {
-    display: none;
-  }
-
-  &:hover {
-    background: #fef2f2;
+    background: #F6E7E7;
     color: var(--color-error);
   }
 }
 
+// ============================================================
+// 右侧内容区：内层圆角矩形 rgb(245, 246, 247)
+// ============================================================
 .main-content {
   flex: 1;
-  // 移动端为底部Tab留出空间
-  padding-bottom: 0;
-}
-
-// ============================================================
-// 汉堡按钮（移动端）
-// ============================================================
-.hamburger-btn {
-  display: none;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-  gap: 5px;
-  width: 44px;
-  height: 44px;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  padding: 10px;
-  border-radius: $radius-md;
-  transition: background 0.15s;
-  @include touch-target;
-
-  span {
-    display: block;
-    width: 20px;
-    height: 2px;
-    background: var(--color-stone-700);
-    border-radius: 2px;
-    transition: all 0.3s ease;
-  }
-
-  &:hover {
-    background: var(--color-stone-100);
-  }
-
-  &.open {
-    span:nth-child(1) { transform: translateY(7px) rotate(45deg); }
-    span:nth-child(2) { opacity: 0; }
-    span:nth-child(3) { transform: translateY(-7px) rotate(-45deg); }
-  }
-}
-
-// ============================================================
-// 移动端侧滑抽屉（左侧滑入）
-// ============================================================
-.mobile-drawer-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(3px);
-  z-index: 200;
-}
-
-.drawer-fade-enter-active { transition: opacity 0.3s ease; }
-.drawer-fade-leave-active { transition: opacity 0.25s ease; }
-.drawer-fade-enter-from,
-.drawer-fade-leave-to { opacity: 0; }
-
-.mobile-drawer {
-  position: fixed;
-  top: 0;
-  left: 0;
-  bottom: 0;
-  width: min(300px, 80vw);
-  background: white;
-  z-index: 201;
-  display: flex;
-  flex-direction: column;
-  box-shadow: var(--shadow-xl);
-}
-
-.drawer-slide-enter-active { transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1); }
-.drawer-slide-leave-active { transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1); }
-.drawer-slide-enter-from,
-.drawer-slide-leave-to { transform: translateX(-100%); }
-
-.drawer-header {
-  padding: 24px 20px 16px;
-  border-bottom: 1px solid var(--color-stone-100);
-}
-
-.drawer-nav {
-  flex: 1;
-  padding: 8px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  min-width: 0;
+  margin-left: 4px;
+  height: 100%;
+  border-radius: 20px;
+  background: rgb(245, 246, 247);
   overflow-y: auto;
-}
-
-.drawer-nav-btn {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  padding: 14px 16px;
-  border: none;
-  background: transparent;
-  color: var(--color-stone-600);
-  font-size: 15px;
-  font-weight: 500;
-  font-family: var(--font-body);
-  cursor: pointer;
-  border-radius: var(--radius-md);
-  transition: all 0.15s;
-  text-align: left;
-  @include touch-target;
-
-  &:active {
-    background: var(--color-stone-100);
-  }
-
-  &.active {
-    background: var(--color-amber-50);
-    color: var(--color-amber-600);
-    font-weight: 600;
-  }
-
-  &.logout {
-    color: var(--color-error);
-
-    &:active {
-      background: #fef2f2;
-    }
-  }
-}
-
-.drawer-footer {
-  padding: 16px 12px;
-  border-top: 1px solid var(--color-stone-100);
+  overflow-x: hidden;
 }
 
 // ============================================================
-// 移动端底部Tab导航
+// 移动端底部Tab
 // ============================================================
 .bottom-tabs {
   display: none;
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 100;
-  justify-content: space-around;
-  align-items: center;
-  @include glass-nav;
-  padding: 6px 0 max(6px, var(--safe-area-bottom));
-}
-
-.tab-item {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 4px 10px;
-  color: var(--color-stone-400);
-  font-size: 10px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: color var(--transition-fast);
-  border: none;
-  background: none;
-  font-family: var(--font-body);
-  @include touch-target;
-
-  &:active { opacity: 0.7; }
-
-  &.active {
-    color: var(--color-amber-500);
-
-    :deep(.el-icon) {
-      color: var(--color-amber-400);
-    }
-  }
-}
-
-// ============================================================
-// 响应式
-// ============================================================
-@include respond-to(md) {
-  .topbar {
-    padding: 0 $space-4;
-  }
-
-  .user-avatar-wrap .user-name {
-    display: none;
-  }
-
-  .topbar-nav {
-    gap: $space-6;
-  }
-
-  .nav-btn {
-    padding: 0 12px;
-
-    span {
-      display: none;
-    }
-  }
 }
 
 @include respond-to(sm) {
-  .desktop-nav {
+  .default-layout {
+    display: block;
+    height: auto;
+    min-height: 100dvh;
+    padding: 0;
+    overflow: visible;
+  }
+
+  .left-rail {
     display: none;
   }
 
-  // 手机端去掉汉堡按钮（已有底部 Tab 导航）
-  .hamburger-btn {
-    display: none;
+  .main-content {
+    margin-left: 0;
+    height: auto;
+    min-height: 100dvh;
+    border-radius: 0;
+    overflow: visible;
+    padding-bottom: 64px;
   }
 
-  // 手机端头部同样显示 logo 文字（缩小字号适配窄屏）
-  .topbar-brand .topbar-name {
-    display: inline;
-    font-size: 17px;
-  }
-
-  .topbar-user {
-    gap: 0;
-  }
-
-  .logout-btn {
-    padding: 0 8px;
-  }
-
-  // 显示底部Tab导航
   .bottom-tabs {
     display: flex;
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 100;
+    justify-content: space-around;
+    align-items: center;
+    @include glass-nav;
+    padding: 6px 0 max(6px, var(--safe-area-bottom));
   }
 
-  // 主内容区为底部Tab留空间
-  .main-content {
-    padding-bottom: 68px;
+  .tab-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 10px;
+    color: var(--color-stone-400);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: color var(--transition-fast);
+    border: none;
+    background: none;
+    font-family: var(--font-body);
+    @include touch-target;
+
+    &.active {
+      color: var(--color-stone-900);
+    }
+  }
+}
+
+@include respond-to(md) {
+  .left-rail {
+    width: 210px;
   }
 }
 </style>

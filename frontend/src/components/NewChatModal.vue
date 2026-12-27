@@ -404,13 +404,13 @@ watch(() => props.visible, (val) => {
 
 .modal-title {
   font-family: var(--font-display);
-  font-size: 20px;
+  font-size: 22px;
   font-weight: 700;
   color: var(--color-stone-800);
 }
 
 .modal-subtitle {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--color-stone-500);
   margin-top: 4px;
 }
@@ -427,7 +427,7 @@ watch(() => props.visible, (val) => {
   justify-content: center;
   color: var(--color-stone-500);
   transition: all 0.15s;
-  font-size: 14px;
+  font-size: 15px;
 
   &:hover {
     background: var(--color-stone-200);
@@ -468,7 +468,7 @@ watch(() => props.visible, (val) => {
 }
 
 .select-section-title {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--color-stone-800);
   display: flex;
@@ -478,7 +478,7 @@ watch(() => props.visible, (val) => {
 }
 
 .select-section-count {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--color-stone-500);
   font-weight: 400;
 }
@@ -498,14 +498,14 @@ watch(() => props.visible, (val) => {
   &:focus-within {
     border-color: var(--color-amber-400);
     background: white;
-    box-shadow: 0 0 0 3px rgba(245,180,0,0.08);
+    box-shadow: 0 0 0 3px rgba(38, 42, 48, 0.08);
   }
 
   input {
     flex: 1;
     border: none;
     background: transparent;
-    font-size: 13px;
+    font-size: 14px;
     color: var(--color-stone-800);
     outline: none;
 
@@ -535,7 +535,7 @@ watch(() => props.visible, (val) => {
   border-radius: var(--radius-md);
   background: white;
   color: var(--color-stone-600);
-  font-size: 11px;
+  font-size: 12px;
   font-family: var(--font-body);
   cursor: pointer;
   transition: all 0.15s;
@@ -553,7 +553,7 @@ watch(() => props.visible, (val) => {
 }
 
 .select-pagination-text {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--color-stone-500);
   padding: 0 6px;
   white-space: nowrap;
@@ -656,7 +656,7 @@ watch(() => props.visible, (val) => {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 16px;
+  font-size: 17px;
   flex-shrink: 0;
 }
 
@@ -676,7 +676,7 @@ watch(() => props.visible, (val) => {
 }
 
 .select-option-name {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--color-stone-800);
   white-space: nowrap;
@@ -685,7 +685,7 @@ watch(() => props.visible, (val) => {
 }
 
 .select-option-desc {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--color-stone-500);
   margin-top: 2px;
   white-space: nowrap;
@@ -703,7 +703,7 @@ watch(() => props.visible, (val) => {
   border-radius: 20px;
   background: white;
   color: var(--color-stone-500);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   font-family: var(--font-body);
   cursor: pointer;
@@ -721,7 +721,7 @@ watch(() => props.visible, (val) => {
     border-color: var(--color-amber-400);
     background: var(--color-amber-50);
     color: var(--color-amber-600);
-    box-shadow: 0 0 0 2px rgba(245,180,0,0.08);
+    box-shadow: 0 0 0 2px rgba(38, 42, 48, 0.08);
   }
 
   .toggle-dot {
@@ -734,7 +734,7 @@ watch(() => props.visible, (val) => {
 
   &.active .toggle-dot {
     background: var(--color-amber-500);
-    box-shadow: 0 0 4px rgba(245,180,0,0.4);
+    box-shadow: 0 0 4px rgba(38, 42, 48, 0.4);
   }
 }
 
@@ -745,7 +745,7 @@ watch(() => props.visible, (val) => {
   border-radius: var(--radius-md);
   background: white;
   color: var(--color-stone-700);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   font-family: var(--font-body);
   cursor: pointer;
@@ -761,9 +761,9 @@ watch(() => props.visible, (val) => {
   padding: 10px 24px;
   border: none;
   border-radius: var(--radius-md);
-  background: var(--color-amber-400);
-  color: var(--color-stone-900);
-  font-size: 14px;
+  background: var(--color-stone-800);
+  color: #FFFFFF;
+  font-size: 15px;
   font-weight: 600;
   font-family: var(--font-body);
   cursor: pointer;
@@ -772,7 +772,7 @@ watch(() => props.visible, (val) => {
   &:hover:not(:disabled) {
     background: var(--color-amber-500);
     transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(245,180,0,0.25);
+    box-shadow: 0 4px 12px rgba(38, 42, 48, 0.25);
   }
 
   &:disabled {
@@ -796,7 +796,7 @@ watch(() => props.visible, (val) => {
   }
 
   p {
-    font-size: 13px;
+    font-size: 14px;
   }
 }
 
@@ -812,7 +812,7 @@ watch(() => props.visible, (val) => {
   }
 
   .modal-title {
-    font-size: 18px;
+    font-size: 20px;
   }
 
   .modal-body {

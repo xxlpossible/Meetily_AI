@@ -850,7 +850,7 @@ function toggleSidebar() {
   border-radius: 8px 0 0 8px;
   background: white;
   color: var(--color-stone-500);
-  font-size: 16px;
+  font-size: 17px;
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -896,24 +896,24 @@ function toggleSidebar() {
   width: 40px;
   height: 40px;
   border-radius: 10px;
-  background: linear-gradient(135deg, var(--color-amber-400), var(--color-amber-500));
+  background: linear-gradient(135deg, var(--color-stone-800), var(--color-stone-700));
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 18px;
-  color: white;
+  font-size: 20px;
+  color: #FFFFFF;
   font-weight: 700;
   font-family: var(--font-display);
 }
 
 .room-title-text h2 {
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 600;
   color: var(--color-stone-800);
 }
 
 .room-title-meta {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--color-stone-400);
   display: flex;
   align-items: center;
@@ -950,7 +950,7 @@ function toggleSidebar() {
 
   &:hover {
     background: var(--color-amber-50);
-    color: var(--color-amber-500);
+    color: var(--color-stone-700);
   }
 
   &:active {
@@ -959,7 +959,7 @@ function toggleSidebar() {
 
   &.copied {
     background: var(--color-amber-50);
-    color: var(--color-amber-500);
+    color: var(--color-stone-700);
   }
 }
 
@@ -978,7 +978,7 @@ function toggleSidebar() {
 
 .room-timer {
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--color-stone-600);
   background: var(--color-stone-50);
@@ -999,7 +999,7 @@ function toggleSidebar() {
 }
 
 .participants-label {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--color-stone-500);
   text-transform: uppercase;
@@ -1007,7 +1007,7 @@ function toggleSidebar() {
 }
 
 .no-participants {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--color-stone-400);
 }
 
@@ -1019,7 +1019,7 @@ function toggleSidebar() {
   border-radius: 20px;
   background: var(--color-stone-50);
   border: 1px solid var(--color-stone-200);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--color-stone-700);
   transition: all 0.2s;
@@ -1043,9 +1043,9 @@ function toggleSidebar() {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
-  color: white;
+  color: #FFFFFF;
 }
 
 .pill-avatar-0 { background: var(--color-info); }
@@ -1070,9 +1070,9 @@ function toggleSidebar() {
 }
 
 .pill-host {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--color-amber-600);
+  color: var(--color-stone-800);
   background: var(--color-amber-50);
   padding: 2px 6px;
   border-radius: 4px;
@@ -1106,14 +1106,14 @@ function toggleSidebar() {
   background: rgb(255 255 255 / 92%);
   box-shadow: var(--shadow-sm);
   color: var(--color-stone-500);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .transcript-empty {
   text-align: center;
   color: var(--color-stone-400);
   padding: 60px 20px;
-  font-size: 14px;
+  font-size: 15px;
   width: 100%;
 }
 
@@ -1160,9 +1160,9 @@ function toggleSidebar() {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 700;
-  color: white;
+  color: #FFFFFF;
 }
 
 .tl-avatar-0 { background: var(--color-info); }
@@ -1179,7 +1179,7 @@ function toggleSidebar() {
 }
 
 .tl-speaker-name {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--color-stone-500);
 }
@@ -1191,13 +1191,13 @@ function toggleSidebar() {
 
 .tl-time {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--color-stone-400);
   margin-bottom: 4px;
 }
 
 .tl-text {
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.6;
   color: var(--color-stone-800);
   white-space: pre-wrap;
@@ -1239,7 +1239,7 @@ function toggleSidebar() {
   border: 1.5px solid var(--color-stone-200);
   background: white;
   color: var(--color-stone-700);
-  font-size: 20px;
+  font-size: 22px;
   cursor: pointer;
   transition: all 0.15s;
 
@@ -1251,7 +1251,7 @@ function toggleSidebar() {
 }
 
 .ctrl-label {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-stone-500);
   text-align: center;
   line-height: 1.3;
@@ -1272,7 +1272,7 @@ function toggleSidebar() {
 .ctrl-btn-end {
   background: var(--color-error);
   border-color: var(--color-error);
-  color: white;
+  color: #FFFFFF;
 
   &:active {
     background: #dc2626;
@@ -1282,7 +1282,7 @@ function toggleSidebar() {
 .ctrl-btn-leave {
   background: var(--color-warning);
   border-color: var(--color-warning);
-  color: white;
+  color: #FFFFFF;
 
   &:active {
     background: #d97706;
@@ -1310,7 +1310,7 @@ function toggleSidebar() {
 
 .sidebar-title {
   font-family: var(--font-display);
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 600;
   color: var(--color-stone-800);
   display: flex;
@@ -1322,12 +1322,12 @@ function toggleSidebar() {
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: linear-gradient(135deg, var(--color-amber-400), var(--color-amber-500));
+  background: linear-gradient(135deg, var(--color-stone-800), var(--color-stone-700));
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
-  color: white;
+  font-size: 15px;
+  color: #FFFFFF;
   font-weight: 700;
 }
 
@@ -1343,7 +1343,7 @@ function toggleSidebar() {
   justify-content: center;
   color: var(--color-stone-500);
   transition: all 0.15s;
-  font-size: 18px;
+  font-size: 20px;
 
   &:hover {
     background: var(--color-stone-200);
@@ -1358,7 +1358,7 @@ function toggleSidebar() {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--color-stone-400);
 }
 
@@ -1370,7 +1370,7 @@ function toggleSidebar() {
   background: var(--color-info-light, #e0f2fe);
   border: 1px solid var(--color-info-border, #bae6fd);
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--color-info, #0284c7);
 }
@@ -1385,12 +1385,12 @@ function toggleSidebar() {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--color-warning, #b45309);
 
   .wip-icon {
-    font-size: 14px;
+    font-size: 15px;
     flex-shrink: 0;
   }
 }
@@ -1450,9 +1450,9 @@ function toggleSidebar() {
 }
 
 .docked-video-avatar {
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 700;
-  color: white;
+  color: #FFFFFF;
 }
 
 .docked-video-info {
@@ -1464,7 +1464,7 @@ function toggleSidebar() {
 }
 
 .docked-video-name {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--color-stone-700);
   white-space: nowrap;
@@ -1473,7 +1473,7 @@ function toggleSidebar() {
 }
 
 .docked-video-time {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--color-stone-400);
   font-family: var(--font-mono);
 }
@@ -1489,7 +1489,7 @@ function toggleSidebar() {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  font-size: 14px;
+  font-size: 15px;
   transition: all 0.15s;
 }
 
@@ -1499,7 +1499,7 @@ function toggleSidebar() {
 
   &:hover {
     background: var(--color-info, #0284c7);
-    color: white;
+    color: #FFFFFF;
   }
 }
 
@@ -1509,7 +1509,7 @@ function toggleSidebar() {
 
   &:hover {
     background: var(--color-error);
-    color: white;
+    color: #FFFFFF;
   }
 }
 
@@ -1531,13 +1531,13 @@ function toggleSidebar() {
   }
 
   p {
-    font-size: 14px;
+    font-size: 15px;
     margin: 0 0 4px;
     color: var(--color-stone-500);
   }
 
   .empty-hint {
-    font-size: 12px;
+    font-size: 13px;
     color: var(--color-stone-400);
     margin-top: 4px;
   }
@@ -1566,17 +1566,17 @@ function toggleSidebar() {
   }
 
   .room-title-text h2 {
-    font-size: 14px;
+    font-size: 15px;
   }
 
   .room-title-meta {
     flex-wrap: wrap;
     gap: 6px;
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .room-timer {
-    font-size: 12px;
+    font-size: 13px;
     padding: 3px 8px;
   }
 
@@ -1586,19 +1586,19 @@ function toggleSidebar() {
   }
 
   .participants-label {
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .participant-pill {
     padding: 4px 10px;
-    font-size: 12px;
+    font-size: 13px;
     gap: 6px;
   }
 
   .pill-avatar {
     width: 20px;
     height: 20px;
-    font-size: 9px;
+    font-size: 10px;
   }
 
   .transcript-area {
@@ -1615,7 +1615,7 @@ function toggleSidebar() {
   }
 
   .tl-text {
-    font-size: 14px;
+    font-size: 15px;
   }
 
   .room-controls {
@@ -1626,11 +1626,11 @@ function toggleSidebar() {
 
   .ctrl-btn {
     padding: 8px 14px;
-    font-size: 13px;
+    font-size: 14px;
     gap: 4px;
 
     span {
-      font-size: 14px;
+      font-size: 15px;
     }
   }
 }
@@ -1649,7 +1649,7 @@ function toggleSidebar() {
   .room-icon {
     width: 32px;
     height: 32px;
-    font-size: 14px;
+    font-size: 15px;
   }
 
   .participants-bar {
@@ -1668,11 +1668,11 @@ function toggleSidebar() {
 
     &.speaking {
       background: white;
-      border-color: var(--color-amber-400);
+      border-color: var(--color-stone-800);
 
       .pill-avatar,
       .pill-avatar-img {
-        box-shadow: 0 0 0 2px var(--color-amber-400);
+        box-shadow: 0 0 0 2px var(--color-stone-800);
       }
     }
   }
@@ -1681,7 +1681,7 @@ function toggleSidebar() {
   .pill-avatar-img {
     width: 28px;
     height: 28px;
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .transcript-area {
@@ -1701,15 +1701,15 @@ function toggleSidebar() {
   .tl-avatar {
     width: 28px;
     height: 28px;
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .tl-speaker-name {
-    font-size: 10px;
+    font-size: 11px;
   }
 
   .tl-text {
-    font-size: 13px;
+    font-size: 14px;
   }
 
   .room-controls {

@@ -101,6 +101,8 @@ async def upload_file(
             status_code=400,
             detail=f"Unsupported file type: .{suffix}，支持 PDF/Word/Excel/PPT/图片/音频/文本/代码 等格式"
         )
+    # 扩展名大小写不改变文件类型（解析链路全程按小写扩展名匹配），统一以小写含点形式记录
+    stored_suffix = f".{suffix}"
 
     # 确保知识库存在且当前用户有权（knowledge_id 为空则自动创建）
     knowledge_id = _ensure_knowledge(knowledge_id, current_user)
@@ -133,6 +135,7 @@ async def upload_file(
         id=file_id,
         knowledge_id=knowledge_id,
         file_name=file.filename,
+        suffix=stored_suffix,
         type=ktype,
         state=FileState.PROCESSING.value,
         user_id=current_user.id,

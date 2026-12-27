@@ -42,6 +42,10 @@ class MeetingBase(SQLModel):
     task_id: str | None = Field(default=None, description="结束后关联的转录任务ID")
     # 会议结束后是否需要生成纪要（默认True，False则跳过转录任务）
     need_summary: bool | None = Field(default=True, description="会议结束后是否需要生成纪要")
+    # 会议时长（秒），会议结束时记录，供会议列表展示
+    duration_seconds: int | None = Field(default=None, description="会议时长（秒）")
+    # 会议来源：realtime=实时语音会议，upload=上传文件识别
+    source: str | None = Field(default=None, description="会议来源 realtime实时语音会议 upload上传文件识别")
     is_delete: int | None = Field(default=MeetingDelete.NOT.value, description="是否被软删除 0正常 -1已删除")
     create_time: datetime | None = Field(sa_column=Column(
         DateTime, nullable=False, index=True, server_default=text('CURRENT_TIMESTAMP')))
@@ -119,6 +123,26 @@ class MeetingDao:
                 session.commit()
 
     @classmethod
+    def update_duration(cls, m_id: str, duration_seconds: int):
+        """记录会议时长（秒）。"""
+        with session_getter() as session:
+            meeting = session.get(Meeting, m_id)
+            if meeting:
+                meeting.duration_seconds = max(0, int(duration_seconds))
+                session.commit()
+
+    @classmethod
+    def update_name(cls, m_id: str, meeting_name: str) -> bool:
+        """重命名会议（仅主持人可操作）。返回是否成功。"""
+        with session_getter() as session:
+            meeting = session.get(Meeting, m_id)
+            if not meeting or meeting.is_delete == MeetingDelete.DELETED.value:
+                return False
+            meeting.meeting_name = meeting_name
+            session.commit()
+            return True
+
+    @classmethod
     def get_by_task_id(cls, task_id: str) -> Meeting | None:
         """按 task_id 查询会议（供转录任务回调更新状态使用）。"""
         with session_getter() as session:
@@ -154,7 +178,8 @@ class MeetingDao:
 
     @classmethod
     def list(cls, user_id: int, page_num: int = 1, page_size: int = 10,
-             meeting_name: str | None = None, status: int | None = None):
+             meeting_name: str | None = None, status: int | None = None,
+             source: str | None = None):
         """分页查询当前用户参加的会议列表（过滤已软删除的记录）。"""
         with session_getter() as session:
             conditions = [
@@ -165,6 +190,8 @@ class MeetingDao:
                 conditions.append(Meeting.meeting_name.contains(meeting_name))
             if status is not None:
                 conditions.append(Meeting.status == status)
+            if source in {"realtime", "upload"}:
+                conditions.append(Meeting.source == source)
             statement = select(Meeting).where(and_(*conditions)).order_by(desc(Meeting.create_time))
             offset = (page_num - 1) * page_size
             results = session.exec(statement.offset(offset).limit(page_size)).all()

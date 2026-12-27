@@ -96,6 +96,7 @@ DROP TABLE IF EXISTS `knowledgefile`;
 CREATE TABLE `knowledgefile`  (
   `id` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `file_name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
+  `suffix` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '文件后缀名（小写，含点）',
   `knowledge_id` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
   `chunks_counts` int NULL DEFAULT NULL COMMENT '文档片段数量',
   `user_id` int NULL DEFAULT 0,
@@ -122,6 +123,8 @@ CREATE TABLE `meeting`  (
   `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `need_summary` tinyint(1) NULL DEFAULT 1 COMMENT '会议结束后是否需要生成纪要 1需要 0不需要',
+  `duration_seconds` int NULL DEFAULT NULL COMMENT '会议时长（秒）',
+  `source` varchar(16) NULL DEFAULT NULL COMMENT '会议来源 realtime实时语音会议 upload上传文件识别',
   `is_delete` tinyint(1) NULL DEFAULT 0 COMMENT '软删除标记 0正常 -1已删除',
   PRIMARY KEY (`id`) USING BTREE,
   INDEX `ix_meeting_host_user_id`(`host_user_id` ASC) USING BTREE,

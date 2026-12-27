@@ -79,8 +79,8 @@ class UserDao:
         return user
 
     @classmethod
-    def update_profile(cls, user_id: int, username: str | None = None, avatar: str | None = None) -> User | None:
-        """更新用户名 / 头像，返回更新后的用户。"""
+    def update_profile(cls, user_id: int, username: str | None = None, avatar: str | None = None, phone_number: str | None = None) -> User | None:
+        """更新用户名 / 头像 / 手机号，返回更新后的用户。"""
         with session_getter() as session:
             user = session.get(User, user_id)
             if not user:
@@ -89,6 +89,8 @@ class UserDao:
                 user.username = username
             if avatar is not None:
                 user.avatar = avatar
+            if phone_number is not None:
+                user.phone_number = phone_number
             session.add(user)
             session.commit()
             session.refresh(user)

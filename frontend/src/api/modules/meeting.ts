@@ -79,13 +79,14 @@ export const meetingApi = {
    * 我的会议列表（分页）
    * 后端 POST /meeting/list，参数包在 body 中
    */
-  async list(pageNum = 1, pageSize = 6, meetingName?: string, status?: number): Promise<MeetingListData> {
+  async list(pageNum = 1, pageSize = 6, meetingName?: string, status?: number, source?: 'realtime' | 'upload'): Promise<MeetingListData> {
     const body: Record<string, any> = {
       page_num: pageNum,
       page_size: pageSize,
     }
     if (meetingName) body.meeting_name = meetingName
     if (status !== undefined) body.status = status
+    if (source) body.source = source
     const resp = await request.post<ApiResponse<MeetingListData>>('/meeting/list', body)
     if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
@@ -98,6 +99,18 @@ export const meetingApi = {
   async deleteMeeting(meetingId: string): Promise<void> {
     const resp = await request.delete<ApiResponse<void>>(`/meeting/${meetingId}`)
     if (resp.data.status_code === 200) return
+    throw new Error(resp.data.status_message)
+  },
+
+  /**
+   * 重命名会议（仅主持人）
+   * 后端 PUT /meeting/{meeting_id}
+   */
+  async renameMeeting(meetingId: string, meetingName: string): Promise<{ id: string; meeting_name: string }> {
+    const resp = await request.put<ApiResponse<{ id: string; meeting_name: string }>>(`/meeting/${meetingId}`, {
+      meeting_name: meetingName,
+    })
+    if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
   },
 

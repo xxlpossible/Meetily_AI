@@ -1,5 +1,6 @@
 """Application module coordinating transcript analysis and durable state."""
 
+import re
 from collections.abc import Callable
 from typing import Protocol
 
@@ -21,6 +22,20 @@ class MeetingRepository(Protocol):
     def get_by_task_id(self, task_id: str): ...
 
     def update_status(self, meeting_id: str, status: int): ...
+
+
+_TRANSCRIPT_RANGE_PATTERN = re.compile(r"\[\s*(\d{1,2}):(\d{2})\s*~\s*(\d{1,2}):(\d{2})\s*\]")
+
+
+def _duration_from_sentences(sentences: list[str] | None) -> int | None:
+    """从带时间戳的转录句子推导会议时长（秒）。"""
+    max_end = -1
+    for line in sentences or []:
+        for match in _TRANSCRIPT_RANGE_PATTERN.finditer(str(line)):
+            end_seconds = int(match.group(3)) * 60 + int(match.group(4))
+            if end_seconds > max_end:
+                max_end = end_seconds
+    return max_end if max_end >= 0 else None
 
 
 class MeetingProcessingService:
@@ -61,6 +76,12 @@ class MeetingProcessingService:
                 MeetingStatus.FINISH.value if succeeded else MeetingStatus.ERROR.value
             )
             self._meetings.update_status(meeting.id, meeting_status)
+            # 会议时长缺失时（如上传音频文件），从带时间戳的转录结果回填
+            if succeeded and getattr(meeting, "duration_seconds", None) is None:
+                derived = _duration_from_sentences(result.get("sentences_with_time"))
+                update_duration = getattr(self._meetings, "update_duration", None)
+                if derived is not None and callable(update_duration):
+                    update_duration(meeting.id, derived)
 
         if succeeded:
             try:

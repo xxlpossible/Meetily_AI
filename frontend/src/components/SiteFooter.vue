@@ -16,7 +16,7 @@
   width: 100%;
   padding: 14px 16px;
   text-align: center;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 20px;
   color: var(--color-stone-500);
 
@@ -24,7 +24,7 @@
     color: inherit;
 
     &:hover {
-      color: var(--color-amber-600);
+      color: var(--color-stone-800);
     }
   }
 }

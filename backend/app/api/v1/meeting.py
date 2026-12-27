@@ -80,10 +80,79 @@ class MeetingListRequest(BaseModel):
     page_size: int = 10
     meeting_name: str | None = None
     status: int | None = None  # 按会议状态过滤：0进行中 1解析中 2解析完成 -1异常
+    source: str | None = None  # 按来源过滤：realtime 实时会议 / upload 语音文件
+
+
+class MeetingRenameRequest(BaseModel):
+    meeting_name: str
 
 
 class MeetingStatusRequest(BaseModel):
     meeting_ids: list[str]
+
+
+_TRANSCRIPT_RANGE_PATTERN = re.compile(r"\[\s*(\d{1,2}):(\d{2})\s*~\s*(\d{1,2}):(\d{2})\s*\]")
+
+
+def _duration_from_transcript(result: dict | None, realtime_lines: list[str] | None) -> int | None:
+    """从转录文本的时间戳中推导会议时长（秒）；无法推导时返回 None。"""
+    candidates: list[str] = []
+    if isinstance(result, dict):
+        sentences = result.get("sentences_with_time")
+        if isinstance(sentences, list):
+            candidates.extend(str(s) for s in sentences)
+        elif isinstance(sentences, str):
+            candidates.append(sentences)
+    if isinstance(realtime_lines, list):
+        candidates.extend(str(s) for s in realtime_lines)
+
+    max_end = -1
+    for line in candidates:
+        for match in _TRANSCRIPT_RANGE_PATTERN.finditer(line):
+            end_seconds = int(match.group(3)) * 60 + int(match.group(4))
+            if end_seconds > max_end:
+                max_end = end_seconds
+    return max_end if max_end >= 0 else None
+
+
+def _resolve_meeting_duration(m, task) -> int:
+    """解析会议时长：优先使用落库字段，其次活跃房间时钟，最后回退转录时间戳。"""
+    if m.duration_seconds is not None:
+        return max(0, int(m.duration_seconds))
+    if m.status == MeetingStatus.ACTIVE.value:
+        room = meeting_manager.get_room(m.id)
+        if room is not None:
+            return max(0, int(time.time() - room.started_at))
+    if task is not None:
+        derived = _duration_from_transcript(task.task_result, task.realtime_asr_text)
+        if derived is not None:
+            return derived
+    return 0
+
+
+def _has_realtime_transcript(task) -> bool:
+    """判断转录记录是否包含非空的实时转录文本。"""
+    if task is None:
+        return False
+    raw = task.realtime_asr_text
+    if raw is None:
+        return False
+    if isinstance(raw, str):
+        text_value = raw.strip().lower()
+        return bool(text_value) and text_value not in {"null", "[]", "none"}
+    try:
+        return len(raw) > 0
+    except TypeError:
+        return bool(raw)
+
+
+def _resolve_meeting_source(m, task) -> str:
+    """解析会议来源：显式字段优先；历史数据按转录是否来自实时语音回退推断。"""
+    if m.source in {"realtime", "upload"}:
+        return m.source
+    if m.task_id and not _has_realtime_transcript(task):
+        return "upload"
+    return "realtime"
 
 
 # ----------------------------- 接口 ----------------------------- #
@@ -103,6 +172,7 @@ async def create_meeting(
         status=MeetingStatus.ACTIVE.value,
         task_id=None,
         need_summary=body.need_summary,
+        source="realtime",
     )
     MeetingDao.add(meeting)
     logger.info(f"创建会议: id={meeting_id} host={current_user.username} name={meeting.meeting_name}")
@@ -143,9 +213,11 @@ async def list_meetings(
         page_size=body.page_size,
         meeting_name=body.meeting_name,
         status=body.status,
+        source=body.source,
     )
     data = []
     for m in results:
+        task = TranscriptionDao.get_by_id(t_id=m.task_id) if m.task_id else None
         data.append({
             "id": m.id,
             "meeting_name": m.meeting_name,
@@ -154,6 +226,8 @@ async def list_meetings(
             "task_id": m.task_id,
             "need_summary": m.need_summary if m.need_summary is not None else True,
             "create_time": m.create_time.strftime("%Y-%m-%d %H:%M:%S") if m.create_time else None,
+            "duration_seconds": _resolve_meeting_duration(m, task),
+            "source": _resolve_meeting_source(m, task),
         })
     return resp_200(data={"data": data, "total": total})
 
@@ -363,6 +437,8 @@ async def end_meeting(
     meeting_manager.broadcast_meeting_ended(meeting_id, t_id)
 
     # 1. 关闭所有连接，收集录音信息（完整转录仍保存在 Redis）
+    room = meeting_manager.get_room(meeting_id)
+    room_started_at = room.started_at if room is not None else None
     participants_info = meeting_manager.end_meeting(
         meeting_id, claim_generation=claim_generation
     )
@@ -371,6 +447,10 @@ async def end_meeting(
     if not participants_info:
         MeetingDao.update_status(meeting_id, MeetingStatus.ERROR.value)
         raise HTTPException(status_code=400, detail="会议无录音数据")
+
+    # 记录会议时长（以房间时钟为准，无房间时回退转录时间戳）
+    if room_started_at is not None:
+        MeetingDao.update_duration(meeting_id, int(max(0, time.time() - room_started_at)))
 
     # 执行共享的结束会议逻辑（使用预生成的 t_id）
     task_id = await _execute_end_meeting(
@@ -384,6 +464,28 @@ async def end_meeting(
             return resp_200(data={"task_id": task_id, "need_summary": False}, message="会议已结束")
     else:
         return resp_200(data={"task_id": None, "need_summary": meeting.need_summary}, message="会议已结束")
+
+
+@router.put("/{meeting_id}", summary="重命名会议（仅主持人）")
+async def rename_meeting(
+        meeting_id: str,
+        body: MeetingRenameRequest,
+        current_user: User = Depends(get_current_user),
+):
+    """重命名会议，仅主持人可操作。"""
+    new_name = (body.meeting_name or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="会议名称不能为空")
+    if len(new_name) > 255:
+        raise HTTPException(status_code=400, detail="会议名称过长")
+    meeting = MeetingDao.get_by_id(m_id=meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail="会议不存在")
+    if meeting.host_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="仅主持人可重命名会议")
+    if not MeetingDao.update_name(meeting_id, new_name):
+        raise HTTPException(status_code=500, detail="重命名失败")
+    return resp_200(data={"id": meeting_id, "meeting_name": new_name}, message="重命名成功")
 
 
 @router.delete("/{meeting_id}", summary="软删除会议（仅主持人）")
@@ -468,6 +570,7 @@ async def upload_file(
             status=MeetingStatus.END_AND_ANALYZE.value,
             task_id=t_id,
             need_summary=True,
+            source="upload",
         ))
         logger.info(f"已同步创建 Meeting 与 Transcription 对象: meeting_id={meeting_id} task_id={t_id}")
 
@@ -823,10 +926,15 @@ async def auto_end_meeting(
         return False
     
     # 收集录音信息（如果房间还存在，end_meeting 会清理房间录音）
+    room = meeting_manager.get_room(meeting_id)
+    room_started_at = room.started_at if room is not None else None
     participants_info = meeting_manager.end_meeting(
         meeting_id, claim_generation=claim_generation
     )
     logger.info(f"[AutoEnd] 会议 {meeting_id} 自动结束，收集到 {len(participants_info)} 路录音")
+
+    if room_started_at is not None:
+        MeetingDao.update_duration(meeting_id, int(max(0, time.time() - room_started_at)))
     
     if not participants_info:
         logger.warning(f"[AutoEnd] 会议无录音数据，标为异常: {meeting_id}")
@@ -856,6 +964,12 @@ async def _execute_end_meeting(
         realtime_lines = await asyncio.to_thread(
             _get_realtime_transcript, meeting_id
         )
+
+    # 房间时钟未记录时，回退用实时转录时间戳推导会议时长
+    if meeting.duration_seconds is None:
+        derived_duration = _duration_from_transcript(None, realtime_lines)
+        if derived_duration is not None:
+            MeetingDao.update_duration(meeting_id, derived_duration)
 
     # 检查是否需要生成纪要
     if not meeting.need_summary:

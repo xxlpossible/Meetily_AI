@@ -41,6 +41,10 @@ export interface UserProfile {
   username: string
   /** 头像地址（OSS 公共 URL 或 base64 data URL） */
   avatar: string | null
+  /** 脱敏后的手机号（如 138****8000），未绑定时为空字符串 */
+  phone_number?: string
+  /** 是否已绑定手机号 */
+  phone_bound?: boolean
 }
 
 /** 更新用户资料请求（仅用户名；头像通过 POST /user/avatar 单独上传） */
@@ -73,6 +77,10 @@ export interface MeetingItem {
   task_id: string | null
   need_summary: boolean | null // 是否需要生成纪要（null 表示旧数据，默认为 true）
   create_time: string | null
+  /** 会议时长（秒） */
+  duration_seconds?: number | null
+  /** 会议来源：realtime 实时语音会议 / upload 上传文件识别 */
+  source?: 'realtime' | 'upload' | null
 }
 
 export interface MeetingListData {
@@ -175,6 +183,10 @@ export interface KnowledgeItem {
   name: string
   description: string | null
   creater?: number
+  /** 创建人用户名 */
+  creater_name?: string | null
+  /** 知识库下的文件数量 */
+  file_count?: number
   user_ids?: number[]
   accept_users?: number[]
   create_time: string | null
@@ -215,6 +227,8 @@ export interface KnowledgeFileItem {
   id: string
   knowledge_id: string
   file_name: string
+  /** 文件后缀名（后端统一记录为小写，含点，如 .pdf） */
+  suffix?: string | null
   type: number // 0文本 1音频 2图片
   state: number // 0解析中 1成功 2失败
   fail_reason: string | null

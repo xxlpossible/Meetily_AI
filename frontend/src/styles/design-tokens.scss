@@ -1,29 +1,28 @@
 // ============================================================
-// Meetily 设计系统 Token — "温暖工作室 (Warm Workspace)"
-// 来源：design/design-system.md
+// Meetily 设计系统 Token — "灰白极简 (Neutral Gray)"
 // 双层架构：SCSS 变量(编译时) + CSS 变量(运行时)
 // ============================================================
 
-// ---- 暖石灰 (Warm Stone) ----
-$color-stone-50: #FAF9F7;
-$color-stone-100: #F3F1ED;
-$color-stone-200: #E8E4DC;
-$color-stone-300: #D6D0C4;
-$color-stone-400: #A89F8C;
-$color-stone-500: #787165;
-$color-stone-600: #57534A;
-$color-stone-700: #44403A;
-$color-stone-800: #292522;
-$color-stone-900: #1C1917;
+// ---- 中性灰 (Neutral Gray) ----
+$color-stone-50: #F7F7F8;
+$color-stone-100: #F1F2F4;
+$color-stone-200: #E6E8EC;
+$color-stone-300: #D4D7DD;
+$color-stone-400: #A5AAB4;
+$color-stone-500: #7C828D;
+$color-stone-600: #5B616C;
+$color-stone-700: #3F444D;
+$color-stone-800: #262A30;
+$color-stone-900: #16181C;
 
-// ---- 琥珀暖光 (Amber Glow) ----
-$color-amber-50: #FFFBF0;
-$color-amber-100: #FFF3D6;
-$color-amber-200: #FFE089;
-$color-amber-300: #FFD046;
-$color-amber-400: #F5B400;
-$color-amber-500: #D99A00;
-$color-amber-600: #B37B00;
+// ---- 主强调色：深炭灰 (保留 amber-* 变量名以兼容已有页面) ----
+$color-amber-50: #F5F6F8;
+$color-amber-100: #ECEEF1;
+$color-amber-200: #DDE0E5;
+$color-amber-300: #C5C9D0;
+$color-amber-400: #32363D;
+$color-amber-500: #262A30;
+$color-amber-600: #1A1D21;
 
 // ---- 语义色 ----
 $color-success: #10B981;
@@ -40,7 +39,7 @@ $color-speaker-4: #EF4444;
 $color-speaker-5: #06B6D4;
 
 // ---- 字体家族 ----
-$font-display: 'Noto Serif SC', 'Source Han Serif CN', serif;
+$font-display: 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif;
 $font-body: 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif;
 $font-mono: 'JetBrains Mono', 'Consolas', monospace;
 
@@ -73,17 +72,17 @@ $space-16: 4rem;
 $space-20: 5rem;
 
 // ---- 圆角 ----
-$radius-sm: 4px;
-$radius-md: 8px;
-$radius-lg: 12px;
-$radius-xl: 16px;
+$radius-sm: 6px;
+$radius-md: 10px;
+$radius-lg: 14px;
+$radius-xl: 18px;
 $radius-full: 9999px;
 
 // ---- 阴影 ----
-$shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-$shadow-md: 0 2px 8px rgba(0, 0, 0, 0.06);
-$shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.08);
-$shadow-xl: 0 8px 32px rgba(0, 0, 0, 0.12);
+$shadow-sm: 0 1px 2px rgba(16, 18, 22, 0.04);
+$shadow-md: 0 4px 14px rgba(16, 18, 22, 0.06);
+$shadow-lg: 0 8px 24px rgba(16, 18, 22, 0.08);
+$shadow-xl: 0 16px 40px rgba(16, 18, 22, 0.14);
 
 // ---- 动效 ----
 $transition-fast: 150ms ease-out;
@@ -98,7 +97,7 @@ $breakpoint-xl: 1280px;
 
 // ---- 导出为 CSS 变量 ----
 :root {
-  // Warm Stone
+  // Neutral Gray
   --color-stone-50: #{$color-stone-50};
   --color-stone-100: #{$color-stone-100};
   --color-stone-200: #{$color-stone-200};
@@ -110,7 +109,7 @@ $breakpoint-xl: 1280px;
   --color-stone-800: #{$color-stone-800};
   --color-stone-900: #{$color-stone-900};
 
-  // Amber Glow
+  // Accent (Charcoal)
   --color-amber-50: #{$color-amber-50};
   --color-amber-100: #{$color-amber-100};
   --color-amber-200: #{$color-amber-200};

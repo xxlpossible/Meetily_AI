@@ -481,7 +481,7 @@ onMounted(loadDetail)
   align-items: center;
   gap: 16px;
   margin-bottom: 24px;
-  font-size: 14px;
+  font-size: 15px;
   color: var(--color-stone-500);
 }
 
@@ -502,7 +502,7 @@ onMounted(loadDetail)
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   padding: 5px 12px;
   border-radius: 20px;
@@ -557,7 +557,7 @@ onMounted(loadDetail)
   padding: 12px 20px;
   border: none;
   border-radius: $radius-lg;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   font-family: var(--font-body);
   cursor: pointer;
@@ -576,14 +576,14 @@ onMounted(loadDetail)
   }
 
   &.active {
-    background: var(--color-amber-400);
-    color: var(--color-stone-900);
-    box-shadow: 0 2px 8px rgba(245, 180, 0, 0.3);
+    background: var(--color-stone-800);
+    color: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(38, 42, 48, 0.3);
   }
 }
 
 .module-tab-icon {
-  font-size: 16px;
+  font-size: 17px;
 }
 
 .module-tab-label {
@@ -591,7 +591,7 @@ onMounted(loadDetail)
 }
 
 .module-tab-count {
-  font-size: 12px;
+  font-size: 13px;
   padding: 2px 8px;
   border-radius: 12px;
   background: var(--color-stone-100);
@@ -599,8 +599,8 @@ onMounted(loadDetail)
 }
 
 .module-tab.active .module-tab-count {
-  background: rgba(0, 0, 0, 0.1);
-  color: var(--color-stone-900);
+  background: rgba(255, 255, 255, 0.16);
+  color: #FFFFFF;
 }
 
 // ---- 模块内容区域 ----
@@ -619,7 +619,7 @@ onMounted(loadDetail)
 }
 
 .section-count {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--color-stone-500);
 }
 
@@ -643,7 +643,7 @@ onMounted(loadDetail)
 
 .section-title {
   font-family: var(--font-display);
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 600;
   color: var(--color-stone-800);
   display: flex;
@@ -658,12 +658,12 @@ onMounted(loadDetail)
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .section-icon-amber {
   background: var(--color-amber-50);
-  color: var(--color-amber-600);
+  color: var(--color-stone-800);
 }
 .section-icon-green {
   background: #ecfdf5;
@@ -684,12 +684,12 @@ onMounted(loadDetail)
 
 // ---- Markdown 渲染 ----
 .markdown-content {
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.8;
   color: var(--color-stone-700);
   :deep(h1) {
     font-family: var(--font-display);
-    font-size: 24px;
+    font-size: 26px;
     margin: 32px 0 16px;
     padding-bottom: 8px;
     border-bottom: 2px solid var(--color-amber-200);
@@ -698,19 +698,19 @@ onMounted(loadDetail)
   }
   :deep(h2) {
     font-family: var(--font-display);
-    font-size: 20px;
+    font-size: 22px;
     margin: 28px 0 12px;
     color: var(--color-stone-800);
   }
   :deep(h3) {
-    font-size: 17px;
+    font-size: 18px;
     margin: 24px 0 10px;
     color: var(--color-stone-800);
   }
   :deep(p) { margin-bottom: 14px; }
   :deep(ul), :deep(ol) { margin: 12px 0 16px; padding-left: 24px; }
   :deep(li) { margin-bottom: 8px; }
-  :deep(li::marker) { color: var(--color-amber-500); }
+  :deep(li::marker) { color: var(--color-stone-700); }
   :deep(strong) { color: var(--color-stone-800); font-weight: 600; }
   :deep(blockquote) {
     border-left: 3px solid var(--color-amber-300);
@@ -722,7 +722,7 @@ onMounted(loadDetail)
   }
   :deep(code) {
     font-family: var(--font-mono);
-    font-size: 13px;
+    font-size: 14px;
     background: var(--color-stone-100);
     padding: 2px 6px;
     border-radius: 4px;
@@ -736,7 +736,7 @@ onMounted(loadDetail)
     overflow-x: auto;
     margin: 16px 0;
     font-family: var(--font-mono);
-    font-size: 13px;
+    font-size: 14px;
     line-height: 1.6;
     code { background: transparent; padding: 0; color: inherit; }
   }
@@ -744,7 +744,7 @@ onMounted(loadDetail)
     width: 100%;
     border-collapse: collapse;
     margin: 16px 0;
-    font-size: 14px;
+    font-size: 15px;
   }
   :deep(th) {
     background: var(--color-stone-100);
@@ -787,7 +787,7 @@ onMounted(loadDetail)
   transition: all $transition-fast;
 
   &:hover {
-    border-color: var(--color-amber-400);
+    border-color: var(--color-stone-800);
   }
 }
 
@@ -796,7 +796,7 @@ onMounted(loadDetail)
 }
 
 .action-text {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   color: var(--color-stone-800);
   line-height: 1.5;
@@ -830,8 +830,8 @@ onMounted(loadDetail)
   height: 32px;
   border-radius: 50%;
   background: var(--color-amber-100);
-  color: var(--color-amber-600);
-  font-size: 14px;
+  color: var(--color-stone-800);
+  font-size: 15px;
   font-weight: 700;
   display: flex;
   align-items: center;
@@ -840,7 +840,7 @@ onMounted(loadDetail)
 }
 
 .theme-name {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 500;
   color: var(--color-stone-800);
 }
@@ -859,7 +859,7 @@ onMounted(loadDetail)
   background: var(--color-stone-50);
   border-radius: $radius-md;
   border-left: 3px solid var(--color-amber-300);
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.6;
 
   > div {
@@ -869,7 +869,7 @@ onMounted(loadDetail)
 
 .ts-time {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--color-stone-500);
   flex-shrink: 0;
   min-width: 140px;
@@ -877,7 +877,7 @@ onMounted(loadDetail)
 
 .ts-speaker {
   font-weight: 600;
-  color: var(--color-amber-600);
+  color: var(--color-stone-800);
   flex-shrink: 0;
   min-width: 80px;
 }
@@ -900,7 +900,7 @@ onMounted(loadDetail)
   background: var(--color-stone-50);
   border-radius: $radius-md;
   border-left: 3px solid var(--color-info);
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.6;
 
   > div {
@@ -910,7 +910,7 @@ onMounted(loadDetail)
 
 .rt-time {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--color-stone-500);
   flex-shrink: 0;
   min-width: 140px;
@@ -931,7 +931,7 @@ onMounted(loadDetail)
 @include respond-to(md) {
   .detail-page { padding: 24px 16px; }
   .content-section { padding: 20px; }
-  .detail-title { font-size: 24px; }
+  .detail-title { font-size: 26px; }
   .detail-meta { flex-wrap: wrap; gap: 12px; }
   .ts-line {
     flex-direction: column;
@@ -961,7 +961,7 @@ onMounted(loadDetail)
   }
 
   .detail-title {
-    font-size: 20px;
+    font-size: 22px;
     margin: 12px 0;
   }
 
@@ -977,36 +977,36 @@ onMounted(loadDetail)
   }
 
   .section-title {
-    font-size: 16px;
+    font-size: 17px;
   }
 
   .module-tab {
     padding: 10px 14px;
-    font-size: 13px;
+    font-size: 14px;
     gap: 6px;
   }
 
   .module-tab-icon {
-    font-size: 14px;
+    font-size: 15px;
   }
 
   .markdown-content {
-    font-size: 14px;
+    font-size: 15px;
     line-height: 1.7;
   }
 
   .rt-time, .ts-time {
     min-width: auto;
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .rt-speaker, .ts-speaker {
     min-width: auto;
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .rt-text, .ts-text {
-    font-size: 13px;
+    font-size: 14px;
   }
 }
 </style>

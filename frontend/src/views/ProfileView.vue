@@ -1,9 +1,9 @@
 <script setup lang="ts">
 // ============================================================
-// ProfileView — 个人中心
-// 功能：编辑头像 / 修改用户名 / 修改密码
+// ProfileView — 用户信息编辑
+// 功能：可编辑用户头像、昵称、修改密码、绑定的电话号码
 // ============================================================
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules, UploadRequestOptions } from 'element-plus'
@@ -14,25 +14,25 @@ import defaultAvatarUrl from '@/assets/default-avatar.png'
 const router = useRouter()
 const auth = useAuthStore()
 
-/** 提取后端返回的错误信息（避免显示 axios 的通用状态码文案） */
 function getErrorMessage(e: any, fallback: string): string {
   return e?.response?.data?.detail || e?.message || fallback
 }
 
+const activeTab = ref<'profile' | 'password' | 'phone'>('profile')
+
 // ========== 资料编辑 ==========
 const profileFormRef = ref<FormInstance>()
-const profileForm = reactive({ username: '', avatar: '' })
+const profileForm = reactive({ username: '' })
 const savingProfile = ref(false)
 const uploadingAvatar = ref(false)
 
 const profileRules: FormRules = {
   username: [
-    { required: true, message: '请输入用户名', trigger: 'blur' },
+    { required: true, message: '请输入昵称', trigger: 'blur' },
     { pattern: /^[a-zA-Z][a-zA-Z0-9_]{2,19}$/, message: '3-20位，字母开头，仅含字母、数字、下划线', trigger: 'blur' },
   ],
 }
 
-// 选图前置校验（返回 false 取消上传）
 function beforeAvatarUpload(file: File): boolean {
   if (!/^image\/(png|jpe?g|gif|webp)$/.test(file.type)) {
     ElMessage.error('请上传 png/jpg/gif/webp 格式图片')
@@ -45,13 +45,10 @@ function beforeAvatarUpload(file: File): boolean {
   return true
 }
 
-// 自定义上传：直接把图片文件传给后端，后端上传 OSS 后返回 URL
 async function handleAvatarUpload(options: UploadRequestOptions) {
   uploadingAvatar.value = true
   try {
     await auth.uploadAvatar(options.file as File)
-    // 上传成功后，用最新的头像 URL 更新预览
-    profileForm.avatar = auth.avatar || ''
     ElMessage.success('头像已更新')
     options.onSuccess?.({})
   } catch (e: any) {
@@ -87,7 +84,6 @@ const pwdFormRef = ref<FormInstance>()
 const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
 const changingPwd = ref(false)
 
-/** 新密码安全要求：8-20 位，含字母和数字 */
 const newPasswordValidator = (_rule: any, value: string, cb: (err?: Error) => void) => {
   if (!value) {
     cb(new Error('请输入新密码'))
@@ -109,10 +105,13 @@ const pwdRules: FormRules = {
   newPassword: [{ validator: newPasswordValidator, trigger: 'blur' }],
   confirmPassword: [
     { required: true, message: '请再次输入新密码', trigger: 'blur' },
-    { validator: (_rule, value, cb) => {
+    {
+      validator: (_rule, value, cb) => {
         if (value !== pwdForm.newPassword) cb(new Error('两次输入的新密码不一致'))
         else cb()
-      }, trigger: 'blur' },
+      },
+      trigger: 'blur',
+    },
   ],
 }
 
@@ -140,9 +139,39 @@ async function handleChangePassword() {
   }
 }
 
+// ========== 绑定手机号 ==========
+const phoneFormRef = ref<FormInstance>()
+const phoneForm = reactive({ phoneNumber: '' })
+const bindingPhone = ref(false)
+const phoneRules: FormRules = {
+  phoneNumber: [
+    { required: true, message: '请输入手机号', trigger: 'blur' },
+    { pattern: /^1[3-9]\d{9}$/, message: '请输入正确的 11 位手机号', trigger: 'blur' },
+  ],
+}
+
+const displayPhone = computed(() => auth.phoneMasked || '未绑定手机号')
+const phoneActionLabel = computed(() => (auth.phoneBound ? '更换手机号' : '绑定手机号'))
+
+async function handleBindPhone() {
+  const valid = await phoneFormRef.value?.validate().catch(() => false)
+  if (!valid) return
+  bindingPhone.value = true
+  try {
+    await auth.updatePhone(phoneForm.phoneNumber.trim())
+    ElMessage.success(auth.phoneBound ? '手机号已更新' : '手机号已绑定')
+    phoneForm.phoneNumber = ''
+    phoneFormRef.value?.resetFields()
+  } catch (e: any) {
+    ElMessage.error(getErrorMessage(e, '手机号更新失败，请稍后重试'))
+  } finally {
+    bindingPhone.value = false
+  }
+}
+
 onMounted(() => {
   profileForm.username = auth.username
-  profileForm.avatar = auth.avatar || ''
+  auth.fetchProfile()
 })
 </script>
 
@@ -150,76 +179,156 @@ onMounted(() => {
   <DefaultLayout>
     <div class="profile-page">
       <!-- ========== 页头 ========== -->
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">个人中心</h1>
-          <p class="page-subtitle">管理您的头像、用户名与密码</p>
-        </div>
+      <div class="page-head">
+        <h1 class="page-title">用户中心</h1>
+        <p class="page-subtitle">管理您的头像、昵称、密码与绑定手机号</p>
       </div>
 
-      <!-- ========== 主体卡片 ========== -->
-      <div class="profile-card">
-        <!-- ===== 基础资料 ===== -->
-        <div class="section">
-          <h2 class="section-title">基础资料</h2>
-          <el-form ref="profileFormRef" :model="profileForm" :rules="profileRules" label-position="top">
-            <!-- 头像 -->
-            <div class="avatar-row">
-              <div class="avatar-preview">
-                <img :src="profileForm.avatar || defaultAvatarUrl" class="avatar-img" alt="头像" />
+      <div class="profile-grid">
+        <!-- 左侧：用户资料摘要卡 -->
+        <aside class="profile-summary">
+          <div class="summary-avatar">
+            <img :src="auth.avatar || defaultAvatarUrl" alt="头像" />
+          </div>
+          <div class="summary-name">{{ auth.username || '未登录用户' }}</div>
+          <div class="summary-phone">{{ displayPhone }}</div>
+          <div class="summary-badges">
+            <span class="summary-badge" :class="{ on: auth.phoneBound }">
+              {{ auth.phoneBound ? '已绑定手机号' : '未绑定手机号' }}
+            </span>
+          </div>
+        </aside>
+
+        <!-- 右侧：编辑区 -->
+        <section class="profile-content">
+          <nav class="profile-tabs">
+            <button
+              type="button"
+              class="profile-tab"
+              :class="{ active: activeTab === 'profile' }"
+              @click="activeTab = 'profile'"
+            >
+              基础资料
+            </button>
+            <button
+              type="button"
+              class="profile-tab"
+              :class="{ active: activeTab === 'password' }"
+              @click="activeTab = 'password'"
+            >
+              修改密码
+            </button>
+            <button
+              type="button"
+              class="profile-tab"
+              :class="{ active: activeTab === 'phone' }"
+              @click="activeTab = 'phone'"
+            >
+              绑定手机号
+            </button>
+          </nav>
+
+          <!-- ===== 基础资料 ===== -->
+          <div v-show="activeTab === 'profile'" class="tab-panel">
+            <div class="panel-section">
+              <h2 class="section-title">头像</h2>
+              <div class="avatar-row">
+                <div class="avatar-preview">
+                  <img :src="auth.avatar || defaultAvatarUrl" class="avatar-img" alt="头像" />
+                </div>
+                <div class="avatar-actions">
+                  <el-upload
+                    :show-file-list="false"
+                    :auto-upload="true"
+                    accept=".png,.jpg,.jpeg,.gif,.webp"
+                    :before-upload="beforeAvatarUpload"
+                    :http-request="handleAvatarUpload"
+                  >
+                    <el-button :loading="uploadingAvatar">更换头像</el-button>
+                  </el-upload>
+                  <p class="avatar-tip">支持 png/jpg/gif/webp，大小不超过 2MB</p>
+                </div>
               </div>
-              <div class="avatar-actions">
-                <el-upload
-                  :show-file-list="false"
-                  :auto-upload="true"
-                  accept=".png,.jpg,.jpeg,.gif,.webp"
-                  :before-upload="beforeAvatarUpload"
-                  :http-request="handleAvatarUpload"
-                >
-                  <el-button :loading="uploadingAvatar">更换头像</el-button>
-                </el-upload>
-                <p class="avatar-tip">支持 png/jpg/gif/webp，大小不超过 2MB</p>
+            </div>
+
+            <div class="panel-section">
+              <h2 class="section-title">昵称</h2>
+              <el-form ref="profileFormRef" :model="profileForm" :rules="profileRules" label-position="top">
+                <el-form-item prop="username">
+                  <template #label><span class="form-label">昵称</span></template>
+                  <el-input v-model="profileForm.username" placeholder="3-20位，字母开头" />
+                </el-form-item>
+                <div class="form-actions">
+                  <el-button type="primary" :loading="savingProfile" @click="handleSaveProfile">
+                    保存资料
+                  </el-button>
+                </div>
+              </el-form>
+            </div>
+          </div>
+
+          <!-- ===== 修改密码 ===== -->
+          <div v-show="activeTab === 'password'" class="tab-panel">
+            <div class="panel-section">
+              <h2 class="section-title">修改密码</h2>
+              <el-form ref="pwdFormRef" :model="pwdForm" :rules="pwdRules" label-position="top">
+                <el-form-item prop="oldPassword">
+                  <template #label><span class="form-label">原密码</span></template>
+                  <el-input v-model="pwdForm.oldPassword" type="password" show-password placeholder="请输入原密码" />
+                </el-form-item>
+                <el-form-item prop="newPassword">
+                  <template #label><span class="form-label">新密码</span></template>
+                  <el-input v-model="pwdForm.newPassword" type="password" show-password placeholder="8-20位，含字母和数字" />
+                </el-form-item>
+                <el-form-item prop="confirmPassword">
+                  <template #label><span class="form-label">确认新密码</span></template>
+                  <el-input
+                    v-model="pwdForm.confirmPassword"
+                    type="password"
+                    show-password
+                    placeholder="再次输入新密码"
+                    @keyup.enter="handleChangePassword"
+                  />
+                </el-form-item>
+                <div class="form-actions">
+                  <el-button type="primary" :loading="changingPwd" @click="handleChangePassword">
+                    确认修改
+                  </el-button>
+                </div>
+              </el-form>
+            </div>
+          </div>
+
+          <!-- ===== 绑定手机号 ===== -->
+          <div v-show="activeTab === 'phone'" class="tab-panel">
+            <div class="panel-section">
+              <h2 class="section-title">绑定的电话号码</h2>
+              <div class="current-phone-box">
+                <div class="current-phone-label">当前绑定号码</div>
+                <div class="current-phone-value" :class="{ unbound: !auth.phoneBound }">
+                  {{ displayPhone }}
+                </div>
               </div>
+              <el-form ref="phoneFormRef" :model="phoneForm" :rules="phoneRules" label-position="top">
+                <el-form-item prop="phoneNumber">
+                  <template #label><span class="form-label">{{ phoneActionLabel }}</span></template>
+                  <el-input
+                    v-model="phoneForm.phoneNumber"
+                    maxlength="11"
+                    placeholder="请输入 11 位手机号"
+                    @keyup.enter="handleBindPhone"
+                  />
+                </el-form-item>
+                <p class="phone-tip">手机号仅用于账号安全验证与通知，页面中只展示脱敏后的号码。</p>
+                <div class="form-actions">
+                  <el-button type="primary" :loading="bindingPhone" @click="handleBindPhone">
+                    {{ auth.phoneBound ? '更换手机号' : '绑定手机号' }}
+                  </el-button>
+                </div>
+              </el-form>
             </div>
-
-            <!-- 用户名 -->
-            <el-form-item prop="username">
-              <template #label><span class="form-label">用户名</span></template>
-              <el-input v-model="profileForm.username" placeholder="3-20位，字母开头" />
-            </el-form-item>
-
-            <div class="form-actions">
-              <el-button type="primary" :loading="savingProfile" @click="handleSaveProfile">
-                保存资料
-              </el-button>
-            </div>
-          </el-form>
-        </div>
-
-        <!-- ===== 修改密码 ===== -->
-        <div class="section">
-          <h2 class="section-title">修改密码</h2>
-          <el-form ref="pwdFormRef" :model="pwdForm" :rules="pwdRules" label-position="top">
-            <el-form-item prop="oldPassword">
-              <template #label><span class="form-label">原密码</span></template>
-              <el-input v-model="pwdForm.oldPassword" type="password" show-password placeholder="请输入原密码" />
-            </el-form-item>
-            <el-form-item prop="newPassword">
-              <template #label><span class="form-label">新密码</span></template>
-              <el-input v-model="pwdForm.newPassword" type="password" show-password placeholder="8-20位，含字母和数字" />
-            </el-form-item>
-            <el-form-item prop="confirmPassword">
-              <template #label><span class="form-label">确认新密码</span></template>
-              <el-input v-model="pwdForm.confirmPassword" type="password" show-password placeholder="再次输入新密码" @keyup.enter="handleChangePassword" />
-            </el-form-item>
-
-            <div class="form-actions">
-              <el-button type="primary" :loading="changingPwd" @click="handleChangePassword">
-                确认修改
-              </el-button>
-            </div>
-          </el-form>
-        </div>
+          </div>
+        </section>
       </div>
     </div>
   </DefaultLayout>
@@ -229,26 +338,20 @@ onMounted(() => {
 @use '@/styles/mixins.scss' as *;
 
 .profile-page {
-  max-width: 720px;
+  max-width: 980px;
   margin: 0 auto;
-  padding: $space-8;
+  padding: 28px 32px 48px;
 }
 
-// ============================================================
-// 页头 — 与 Dashboard 等页面保持一致的 page-header 规范
-// ============================================================
-.page-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: $space-8;
+.page-head {
+  margin-bottom: 22px;
 }
 
 .page-title {
-  font-size: 28px;
+  font-family: var(--font-body);
+  font-size: 22px;
   font-weight: 700;
   color: var(--color-stone-800);
-  font-family: var(--font-display);
 }
 
 .page-subtitle {
@@ -257,78 +360,148 @@ onMounted(() => {
   margin-top: 4px;
 }
 
-.quick-actions {
-  display: flex;
-  gap: $space-3;
+.profile-grid {
+  display: grid;
+  grid-template-columns: 260px 1fr;
+  gap: 18px;
+  align-items: start;
 }
 
 // ============================================================
-// 主体卡片
+// 左侧摘要卡
 // ============================================================
-.profile-card {
-  background: white;
+.profile-summary {
+  background: #FFFFFF;
   border: 1px solid var(--color-stone-200);
   border-radius: var(--radius-xl);
-  padding: $space-8;
-  box-shadow: var(--shadow-md);
-  @include card-hover;
+  padding: 26px 20px;
+  text-align: center;
+  box-shadow: var(--shadow-sm);
 }
 
-// 分区
-.section {
-  margin-bottom: $space-8;
+.summary-avatar {
+  width: 78px;
+  height: 78px;
+  border-radius: 50%;
+  overflow: hidden;
+  margin: 0 auto 14px;
+  border: 2px solid var(--color-stone-100);
+  background: var(--color-stone-100);
 
-  &:last-child {
-    margin-bottom: 0;
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
   }
+}
+
+.summary-name {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--color-stone-800);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.summary-phone {
+  font-size: 13px;
+  color: var(--color-stone-500);
+  margin-top: 4px;
+}
+
+.summary-badges {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+}
+
+.summary-badge {
+  padding: 4px 12px;
+  border-radius: 20px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--color-stone-100);
+  color: var(--color-stone-500);
+
+  &.on {
+    background: #ECFDF5;
+    color: #065F46;
+  }
+}
+
+// ============================================================
+// 右侧编辑区
+// ============================================================
+.profile-content {
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.profile-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 14px 18px 0;
+  border-bottom: 1px solid var(--color-stone-100);
+}
+
+.profile-tab {
+  padding: 10px 16px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--color-stone-500);
+  font-size: 15px;
+  font-weight: 500;
+  font-family: var(--font-body);
+  cursor: pointer;
+  transition: all 0.15s;
+  margin-bottom: -1px;
+
+  &:hover { color: var(--color-stone-800); }
+
+  &.active {
+    color: var(--color-stone-900);
+    font-weight: 600;
+    border-bottom-color: var(--color-stone-900);
+  }
+}
+
+.tab-panel {
+  padding: 24px 26px 28px;
+}
+
+.panel-section {
+  margin-bottom: 26px;
+
+  &:last-child { margin-bottom: 0; }
 }
 
 .section-title {
-  font-size: 18px;
+  font-family: var(--font-body);
+  font-size: 15px;
   font-weight: 600;
-  color: var(--color-stone-800);
-  font-family: var(--font-display);
-  margin-bottom: $space-6;
-  padding-bottom: $space-3;
-  border-bottom: 1px solid var(--color-stone-100);
-  position: relative;
-
-  &::after {
-    content: '';
-    position: absolute;
-    left: 0;
-    bottom: -1px;
-    width: 48px;
-    height: 2px;
-    background: var(--color-amber-400);
-    border-radius: $radius-full;
-  }
+  color: var(--color-stone-700);
+  margin-bottom: 14px;
 }
 
-.form-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-stone-600);
-  letter-spacing: 0.02em;
-}
-
-// ============================================================
-// 头像
-// ============================================================
 .avatar-row {
   display: flex;
   align-items: center;
-  gap: $space-6;
-  margin-bottom: $space-6;
+  gap: 20px;
 }
 
 .avatar-preview {
-  width: 88px;
-  height: 88px;
+  width: 72px;
+  height: 72px;
   border-radius: 50%;
   overflow: hidden;
   flex-shrink: 0;
-  border: 2px solid var(--color-amber-200);
+  border: 1px solid var(--color-stone-200);
   background: var(--color-stone-50);
 }
 
@@ -339,73 +512,101 @@ onMounted(() => {
   display: block;
 }
 
-.avatar-placeholder {
-  width: 100%;
-  height: 100%;
-  background: var(--color-stone-100);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 32px;
-  font-weight: 700;
-  color: var(--color-stone-500);
-  font-family: var(--font-display);
+.avatar-tip {
+  font-size: 13px;
+  color: var(--color-stone-400);
+  margin-top: 8px;
 }
 
-.avatar-tip {
-  font-size: 12px;
-  color: var(--color-stone-400);
-  margin-top: $space-2;
+.form-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-stone-600);
 }
 
 .form-actions {
-  margin-top: $space-2;
-  padding-top: $space-4;
-  border-top: 1px solid var(--color-stone-100);
+  margin-top: 4px;
 }
 
-// ============================================================
-// Element Plus 覆盖 — 与登录页表单风格一致
-// ============================================================
-::deep(.el-form-item) {
-  margin-bottom: $space-6;
+.current-phone-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--color-stone-50);
+  border: 1px solid var(--color-stone-200);
+  margin-bottom: 16px;
 }
 
-::deep(.el-form-item__label) {
+.current-phone-label {
+  font-size: 13px;
+  color: var(--color-stone-500);
+}
+
+.current-phone-value {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-stone-800);
+  letter-spacing: 0.04em;
+
+  &.unbound {
+    color: var(--color-stone-400);
+    font-weight: 500;
+    font-size: 14px;
+    letter-spacing: 0;
+  }
+}
+
+.phone-tip {
+  font-size: 13px;
+  color: var(--color-stone-400);
+  margin: -6px 0 14px;
+}
+
+:deep(.el-form-item) {
+  margin-bottom: 20px;
+}
+
+:deep(.el-form-item__label) {
   margin-bottom: 6px;
   padding-bottom: 0;
 }
 
-::deep(.el-input__wrapper) {
-  border-radius: var(--radius-lg) !important;
-  border: 1.5px solid var(--color-stone-200) !important;
+:deep(.el-input__wrapper) {
+  border-radius: 12px !important;
+  border: 1px solid var(--color-stone-200) !important;
   background: var(--color-stone-50) !important;
   box-shadow: none !important;
-  padding: 4px 16px !important;
+  padding: 4px 14px !important;
   transition: all 0.2s;
 }
 
-::deep(.el-input.is-focus .el-input__wrapper) {
-  border-color: var(--color-amber-400) !important;
-  background: white !important;
-  box-shadow: 0 0 0 3px rgba(245, 180, 0, 0.08) !important;
+:deep(.el-input.is-focus .el-input__wrapper) {
+  border-color: var(--color-stone-500) !important;
+  background: #FFFFFF !important;
+  box-shadow: 0 0 0 3px rgba(16, 18, 22, 0.05) !important;
 }
 
-::deep(.el-input__inner) {
-  font-size: 14px !important;
+:deep(.el-input__inner) {
+  font-size: 15px !important;
   font-family: var(--font-body) !important;
   color: var(--color-stone-800) !important;
-  height: 42px !important;
-  line-height: 42px !important;
+  height: 40px !important;
+  line-height: 40px !important;
 
-  &::placeholder {
-    color: var(--color-stone-400) !important;
-  }
+  &::placeholder { color: var(--color-stone-400) !important; }
 }
 
-::deep(.el-form-item__error) {
-  font-size: 12px;
+:deep(.el-form-item__error) {
+  font-size: 13px;
   padding-top: 4px;
+}
+
+:deep(.el-button--primary) {
+  border-radius: 10px;
+  padding: 9px 22px;
+  font-weight: 600;
 }
 
 // ============================================================
@@ -413,48 +614,67 @@ onMounted(() => {
 // ============================================================
 @include respond-to(md) {
   .profile-page {
-    padding: $space-4;
+    padding: 22px 20px 40px;
   }
 
-  .page-header {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: $space-4;
+  .profile-grid {
+    grid-template-columns: 1fr;
   }
 
-  .profile-card {
-    padding: $space-6;
+  .profile-summary {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    text-align: left;
+    padding: 18px;
   }
 
-  .page-title {
-    font-size: 22px;
+  .summary-avatar {
+    width: 56px;
+    height: 56px;
+    margin: 0;
+    flex-shrink: 0;
+  }
+
+  .summary-badges {
+    margin-top: 0;
+    margin-left: auto;
   }
 }
 
 @include respond-to(sm) {
   .profile-page {
-    padding: $space-3;
+    padding: 16px 14px 30px;
   }
 
-  .profile-card {
-    padding: $space-4;
-    border-radius: var(--radius-lg);
+  .profile-tabs {
+    overflow-x: auto;
+    @include scroll-x;
+  }
+
+  .profile-tab {
+    flex-shrink: 0;
+    padding: 9px 12px;
+    font-size: 14px;
+  }
+
+  .tab-panel {
+    padding: 18px 16px 22px;
   }
 
   .avatar-row {
     flex-direction: column;
     align-items: flex-start;
-    gap: $space-4;
+    gap: 12px;
   }
 
   .avatar-preview {
-    width: 72px;
-    height: 72px;
+    width: 64px;
+    height: 64px;
   }
 
-  .section-title {
-    font-size: 16px;
-    margin-bottom: $space-4;
+  .summary-badges {
+    display: none;
   }
 }
 </style>

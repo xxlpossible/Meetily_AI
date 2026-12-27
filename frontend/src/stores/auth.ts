@@ -15,6 +15,23 @@ export const useAuthStore = defineStore('auth', () => {
   const username = ref<string>(localStorage.getItem('username') || '')
   const userId = ref<number | null>(null)
   const avatar = ref<string | null>(localStorage.getItem('avatar') || null)
+  const phoneMasked = ref<string>('')
+  const phoneBound = ref<boolean>(false)
+
+  function applyProfile(profile: { username: string; avatar: string | null; phone_number?: string; phone_bound?: boolean }) {
+    username.value = profile.username
+    avatar.value = profile.avatar
+    localStorage.setItem('username', profile.username)
+    if (profile.avatar) {
+      localStorage.setItem('avatar', profile.avatar)
+    } else {
+      localStorage.removeItem('avatar')
+    }
+    if (profile.phone_number !== undefined) {
+      phoneMasked.value = profile.phone_number
+      phoneBound.value = profile.phone_bound ?? !!profile.phone_number
+    }
+  }
 
   // ---- Getters ----
   const isLoggedIn = computed(() => !!accessToken.value)
@@ -50,18 +67,11 @@ export const useAuthStore = defineStore('auth', () => {
     await authApi.register(data)
   }
 
-  /** 拉取当前用户资料（更新用户名/头像） */
+  /** 拉取当前用户资料（更新用户名/头像/手机号） */
   async function fetchProfile(): Promise<void> {
     try {
       const profile = await userApi.getProfile()
-      username.value = profile.username
-      avatar.value = profile.avatar
-      localStorage.setItem('username', profile.username)
-      if (profile.avatar) {
-        localStorage.setItem('avatar', profile.avatar)
-      } else {
-        localStorage.removeItem('avatar')
-      }
+      applyProfile(profile)
       if (profile.id != null) userId.value = profile.id
     } catch {
       // 拉取失败不阻断登录流程
@@ -71,25 +81,20 @@ export const useAuthStore = defineStore('auth', () => {
   /** 更新用户资料（用户名） */
   async function updateProfile(data: UpdateProfileRequest): Promise<void> {
     const profile = await userApi.updateProfile(data)
-    username.value = profile.username
-    avatar.value = profile.avatar
-    localStorage.setItem('username', profile.username)
-    if (profile.avatar) {
-      localStorage.setItem('avatar', profile.avatar)
-    } else {
-      localStorage.removeItem('avatar')
-    }
+    applyProfile(profile)
   }
 
   /** 上传头像（文件直接上传，返回并保存 OSS URL） */
   async function uploadAvatar(file: File): Promise<void> {
     const profile = await userApi.uploadAvatar(file)
-    avatar.value = profile.avatar
-    if (profile.avatar) {
-      localStorage.setItem('avatar', profile.avatar)
-    } else {
-      localStorage.removeItem('avatar')
-    }
+    applyProfile(profile)
+  }
+
+  /** 绑定/修改手机号（只保留脱敏号码） */
+  async function updatePhone(phoneNumber: string): Promise<void> {
+    const profile = await userApi.updatePhone(phoneNumber)
+    phoneMasked.value = profile.phone_number || ''
+    phoneBound.value = profile.phone_bound ?? !!profile.phone_number
   }
 
   /** 修改密码 */
@@ -104,6 +109,8 @@ export const useAuthStore = defineStore('auth', () => {
     username.value = ''
     userId.value = null
     avatar.value = null
+    phoneMasked.value = ''
+    phoneBound.value = false
     localStorage.removeItem('avatar')
   }
 
@@ -118,12 +125,15 @@ export const useAuthStore = defineStore('auth', () => {
     username,
     userId,
     avatar,
+    phoneMasked,
+    phoneBound,
     isLoggedIn,
     login,
     register,
     fetchProfile,
     updateProfile,
     uploadAvatar,
+    updatePhone,
     changePassword,
     logout,
     parseUserId,

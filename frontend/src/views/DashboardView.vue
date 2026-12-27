@@ -1,235 +1,203 @@
 <script setup lang="ts">
 // ============================================================
-// DashboardView — 会议工作空间
-// 功能：仪表盘统计卡 / 会议列表 / 状态门控 / 自动轮询
+// DashboardView — 首页
+// 布局：入口区（开始会议/上传文件/加入会议）→ 会议列表（标题+搜索）
+//      → 会议卡片列表（每页10条，支持多选/重命名/删除/下载）→ 总数与分页
 // ============================================================
-import { ref, reactive, onMounted, onUnmounted, computed } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 import { meetingApi } from '@/api'
-import type { MeetingItem, MeetingStatusItem, MeetingStatisticsData } from '@/api/types'
+import type { MeetingItem, MeetingStatusItem } from '@/api/types'
 import { MeetingStatus } from '@/api/types'
-import { useAuthStore } from '@/stores'
+import mascotUrl from '@/assets/mascot.png'
 
 const router = useRouter()
-const auth = useAuthStore()
 
-// ---- 状态 ----
-const loading = ref(false)     // 首次加载（无数据时的全屏骨架）
-const isFetching = ref(false)  // 翻页/搜索中的数据请求（不遮挡现有内容）
+// ---- 列表状态 ----
+const loading = ref(false)
+const isFetching = ref(false)
 const meetingList = ref<MeetingItem[]>([])
 const meetingStatusMap = reactive<Map<string, MeetingStatusItem>>(new Map())
-const activeFilter = ref('all') // all | active | analyzing | finish | error
-const joinDialogVisible = ref(false)
-const joinMeetingId = ref('')
 const currentPage = ref(1)
-const pageSize = ref(6)
+const pageSize = 6
 const totalCount = ref(0)
 const searchKeyword = ref('')
 const searchInput = ref('')
+const searchExpanded = ref(false)
+const searchInputRef = ref<HTMLInputElement | null>(null)
 
-// ---- 删除会议弹窗 ----
-const deleteDialogVisible = ref(false)
-const deleteTarget = ref<MeetingItem | null>(null)
+// ---- 筛选状态 ----
+type FilterType = 'all' | 'realtime' | 'upload'
+type FilterStatus = 'all' | 'finish' | 'analyzing' | 'error'
+const filterType = ref<FilterType>('all')
+const filterStatus = ref<FilterStatus>('all')
+const filterOpen = ref(false)
+const statusCodeMap: Record<Exclude<FilterStatus, 'all'>, number> = {
+  finish: MeetingStatus.FINISH,
+  analyzing: MeetingStatus.END_AND_ANALYZE,
+  error: MeetingStatus.ERROR,
+}
+const hasActiveFilter = computed(
+  () => filterType.value !== 'all' || filterStatus.value !== 'all'
+)
+const activeFilterCount = computed(
+  () => (filterType.value !== 'all' ? 1 : 0) + (filterStatus.value !== 'all' ? 1 : 0)
+)
 
-// ---- 创建会议弹窗 ----
+// ---- 多选状态 ----
+const selectedIds = ref<string[]>([])
+// 多选模式开关：任一 checkbox 被选中即进入，只有点击「取消」才退出
+const selectionActive = ref(false)
+const selectionMode = computed(() => selectionActive.value)
+const allCurrentSelected = computed(
+  () => meetingList.value.length > 0 && meetingList.value.every((m) => selectedIds.value.includes(m.id))
+)
+
+// ---- 卡片菜单 ----
+const openMenuId = ref<string | null>(null)
+const menuPos = ref({ top: 0, left: 0 })
+
+// ---- 弹窗状态 ----
+const joinDialogVisible = ref(false)
+const joinMeetingId = ref('')
+
 const createDialogVisible = ref(false)
 const createMeetingName = ref('')
-const createNeedSummary = ref(false)
+const createNeedSummary = ref(true)
 const createLoading = ref(false)
 
-// ---- 自动轮询 ----
-const POLL_INTERVAL = 10000 // 10 秒
+const renameDialogVisible = ref(false)
+const renameTarget = ref<MeetingItem | null>(null)
+const renameValue = ref('')
+const renameLoading = ref(false)
+
+const deleteDialogVisible = ref(false)
+const deleteTargets = ref<MeetingItem[]>([])
+const deleting = ref(false)
+
+// ---- 轮询 ----
+const POLL_INTERVAL = 10000
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
-// ---- 仪表盘统计 ----
-const stats = reactive({
-  total: 0,
-  finish: 0,
-  analyzing: 0,
-  active: 0,
-  error: 0,
-})
-
 // ---- 计算属性 ----
-const filteredMeetings = computed(() => {
-  if (activeFilter.value === 'all') return meetingList.value
-  return meetingList.value.filter((m) => {
-    const statusCode = resolveStatus(m)
-    if (activeFilter.value === 'active') return statusCode === MeetingStatus.ACTIVE
-    if (activeFilter.value === 'analyzing') return statusCode === MeetingStatus.END_AND_ANALYZE
-    if (activeFilter.value === 'finish') return statusCode === MeetingStatus.FINISH
-    if (activeFilter.value === 'error') return statusCode === MeetingStatus.ERROR
-    return true
-  })
-})
-
-/** 当前页是否有解析中/进行中的会议（决定是否启动轮询） */
-const hasCurrentPageProcessing = computed(
-  () => meetingList.value.some((m) => {
+const hasCurrentPageProcessing = computed(() =>
+  meetingList.value.some((m) => {
     const s = resolveStatus(m)
     return s === MeetingStatus.ACTIVE || s === MeetingStatus.END_AND_ANALYZE
   })
 )
 
-/**
- * 解析会议状态：优先使用 meetingStatusMap 中最新状态，否则用列表中的 status
- */
 function resolveStatus(m: MeetingItem): number {
   const latest = meetingStatusMap.get(m.id)
-  if (latest !== undefined) return latest.status
+  if (latest !== undefined && latest !== null) return latest.status
   return m.status
 }
 
-function getStatusInfo(
-  m: MeetingItem
-): { label: string; type: 'active' | 'analyzing' | 'finish' | 'error' } {
+function getStatusType(m: MeetingItem): 'active' | 'analyzing' | 'finish' | 'error' {
   const s = resolveStatus(m)
-  if (s === MeetingStatus.FINISH) return { label: '解析完成', type: 'finish' }
-  if (s === MeetingStatus.ERROR) return { label: '解析异常', type: 'error' }
-  if (s === MeetingStatus.END_AND_ANALYZE) return { label: '解析中', type: 'analyzing' }
-  if (s === MeetingStatus.ACTIVE) return { label: '进行中', type: 'active' }
-  return { label: '未知', type: 'active' }
+  if (s === MeetingStatus.FINISH) return 'finish'
+  if (s === MeetingStatus.ERROR) return 'error'
+  if (s === MeetingStatus.END_AND_ANALYZE) return 'analyzing'
+  return 'active'
+}
+
+function getStatusLabel(m: MeetingItem): string {
+  switch (getStatusType(m)) {
+    case 'finish': return '已完成'
+    case 'error': return '解析异常'
+    case 'analyzing': return '解析中'
+    default: return '进行中'
+  }
+}
+
+function getSourceType(m: MeetingItem): 'realtime' | 'upload' {
+  return m.source === 'upload' ? 'upload' : 'realtime'
+}
+
+// ---- 格式化 ----
+function formatDuration(seconds?: number | null): string {
+  if (seconds === null || seconds === undefined) return '--:--'
+  const total = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`
+}
+
+function formatDate(time: string | null): string {
+  if (!time) return '--'
+  return time.length > 16 ? time.slice(0, 16) : time
 }
 
 // ---- 数据加载 ----
 async function loadData() {
-  // 首次加载：显示骨架屏；翻页/搜索：仅显示顶部加载条，保留旧数据
   if (meetingList.value.length === 0) {
     loading.value = true
   } else {
     isFetching.value = true
   }
-
   try {
-    // 将前端筛选映射为后端 status 参数
-    const statusParam = filterToStatus(activeFilter.value)
-    const listData = await meetingApi.list(currentPage.value, pageSize.value, searchKeyword.value || undefined, statusParam)
-
-    // 先赋值列表，确保 refreshStatuses 读取的是新 ID
+    const listData = await meetingApi.list(
+      currentPage.value,
+      pageSize,
+      searchKeyword.value || undefined,
+      filterStatus.value === 'all' ? undefined : statusCodeMap[filterStatus.value],
+      filterType.value === 'all' ? undefined : filterType.value
+    )
     meetingList.value = listData.data
     totalCount.value = listData.total
 
-    // 批量查询所有会议最新状态
-    const meetingIds = listData.data.map((m) => m.id)
+    const ids = new Set(listData.data.map((m) => m.id))
+    selectedIds.value = selectedIds.value.filter((id) => ids.has(id))
+
+    const meetingIds = listData.data
+      .filter((m) => {
+        const s = resolveStatus(m)
+        return s === MeetingStatus.ACTIVE || s === MeetingStatus.END_AND_ANALYZE
+      })
+      .map((m) => m.id)
     if (meetingIds.length > 0) {
       await refreshStatuses(meetingIds)
     }
-
-    // 用后端统计接口刷新仪表盘
-    await loadStatistics()
   } catch (e: any) {
     ElMessage.error(e.message || '加载失败，请稍后重试')
   } finally {
     loading.value = false
     isFetching.value = false
-    // 启动/停止轮询
     togglePolling()
   }
 }
 
-/** 搜索 */
-function handleSearch() {
-  searchKeyword.value = searchInput.value.trim()
-  currentPage.value = 1
-  loadData()
-}
-
-/** 将前端筛选映射为后端 status 参数 */
-function filterToStatus(filter: string): number | undefined {
-  if (filter === 'active') return MeetingStatus.ACTIVE         // 0
-  if (filter === 'analyzing') return MeetingStatus.END_AND_ANALYZE // 1
-  if (filter === 'finish') return MeetingStatus.FINISH          // 2
-  if (filter === 'error') return MeetingStatus.ERROR            // -1
-  return undefined // 'all' → 不传 status，由后端返回全部
-}
-
-/** 切换筛选并重新加载 */
-function setActiveFilter(filter: string) {
-  activeFilter.value = filter
-  currentPage.value = 1
-  loadData()
-}
-
-/** 删除会议 */
-async function handleDeleteMeeting(meeting: MeetingItem, event: Event) {
-  event.stopPropagation()
-  deleteTarget.value = meeting
-  deleteDialogVisible.value = true
-}
-
-function confirmDelete() {
-  if (!deleteTarget.value) return
-  const meeting = deleteTarget.value
-  deleteDialogVisible.value = false
-  deleteTarget.value = null
-  
-  meetingApi.deleteMeeting(meeting.id).then(() => {
-    ElMessage.success('会议已删除')
-    loadData()
-  }).catch((e: any) => {
-    ElMessage.error(e.message || '删除失败')
-  })
-}
-
-/** 刷新会议状态（不加载列表，仅查询状态并更新 map） */
 async function refreshStatuses(ids?: string[]) {
-  let meetingIds = ids || meetingList.value.map((m) => m.id)
-
-  // 只轮询未完成解析的会议（进行中或解析中）
-  meetingIds = meetingIds.filter((id) => {
-    const m = meetingList.value.find((item) => item.id === id)
-    if (m) {
-      const statusCode = resolveStatus(m)
-      return statusCode === MeetingStatus.ACTIVE || statusCode === MeetingStatus.END_AND_ANALYZE
-    }
-    // 如果不在列表中（外部传入的 ID），也包含进来
-    return true
-  })
-
+  const meetingIds = ids || meetingList.value
+    .filter((m) => {
+      const s = resolveStatus(m)
+      return s === MeetingStatus.ACTIVE || s === MeetingStatus.END_AND_ANALYZE
+    })
+    .map((m) => m.id)
   if (meetingIds.length === 0) return
-
-  const statusList = await meetingApi.getStatus(meetingIds)
-  statusList.forEach((s) => meetingStatusMap.set(s.meeting_id, s))
-
-  // 状态可能已变化，重新拉取统计（用于仪表盘数字实时更新）
-  loadStatistics()
-}
-
-/**
- * 从后端统计接口拉取会议状态分布，填充仪表盘数字。
- * 取代原先基于列表前端统计的方式，避免只统计到当前分页的会议。
- */
-async function loadStatistics() {
   try {
-    const data: MeetingStatisticsData = await meetingApi.statistics()
-    stats.total = data.total
-    stats.active = data.active
-    stats.analyzing = data.analyzing
-    stats.finish = data.finished
-    stats.error = data.error
+    const statusList = await meetingApi.getStatus(meetingIds)
+    statusList.forEach((s) => meetingStatusMap.set(s.meeting_id, s))
   } catch {
-    // 统计失败不应阻断会议列表展示，静默忽略
+    // 状态轮询失败不打断页面
   }
 }
 
-// ---- 自动轮询 ----
 function togglePolling() {
   if (hasCurrentPageProcessing.value && !pollTimer) {
-    pollTimer = setInterval(() => {
-      // 每次轮询前重新检查当前页是否有处理中的会议
+    pollTimer = setInterval(async () => {
       if (hasCurrentPageProcessing.value) {
-        refreshStatuses()
+        await refreshStatuses()
       } else {
-        // 停止轮询
-        clearInterval(pollTimer!)
-        pollTimer = null
+        stopPolling()
       }
     }, POLL_INTERVAL)
   } else if (!hasCurrentPageProcessing.value && pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
+    stopPolling()
   }
 }
 
@@ -240,30 +208,279 @@ function stopPolling() {
   }
 }
 
-// ---- 状态门控 ----
+// ---- 搜索 ----
+function handleSearch() {
+  searchKeyword.value = searchInput.value.trim()
+  currentPage.value = 1
+  selectedIds.value = []
+  selectionActive.value = false
+  openMenuId.value = null
+  loadData()
+}
+
+function toggleSearch() {
+  if (!searchExpanded.value) {
+    searchExpanded.value = true
+    nextTick(() => searchInputRef.value?.focus())
+    return
+  }
+  if (searchInput.value.trim() || searchKeyword.value) {
+    handleSearch()
+    return
+  }
+  searchExpanded.value = false
+}
+
+function closeSearch() {
+  if (!searchInput.value.trim()) searchExpanded.value = false
+}
+
+function clearSearch() {
+  searchInput.value = ''
+  if (searchKeyword.value) handleSearch()
+  searchExpanded.value = false
+}
+
+function handlePageChange() {
+  selectedIds.value = []
+  selectionActive.value = false
+  openMenuId.value = null
+  loadData()
+}
+
+// ---- 卡片点击 ----
 function handleCardClick(m: MeetingItem) {
-  const statusInfo = getStatusInfo(m)
-  if (statusInfo.type === 'active') {
-    // 会议进行中，允许中途重新进入
+  if (selectionMode.value) {
+    toggleSelect(m.id)
+    return
+  }
+  const type = getStatusType(m)
+  if (type === 'active') {
     router.push(`/meeting/room/${m.id}`)
     return
   }
-  if (statusInfo.type === 'analyzing') {
+  if (type === 'analyzing') {
     ElMessage.warning('会议正在解析中，请稍后再试')
     return
   }
-  if (statusInfo.type === 'error') {
+  if (type === 'error') {
     ElMessage.error('会议解析出错，无法查看详情')
     return
   }
-  // 解析完成 → 跳转详情页（need_summary=false 显示实时转录，need_summary=true 显示 AI 纪要）
   router.push(`/meeting/detail/${m.id}`)
 }
 
-// ---- 快速操作 ----
+// ---- 多选 ----
+function toggleSelect(id: string) {
+  const idx = selectedIds.value.indexOf(id)
+  if (idx === -1) {
+    selectedIds.value.push(id)
+  } else {
+    selectedIds.value.splice(idx, 1)
+  }
+  if (selectedIds.value.length > 0) selectionActive.value = true
+  openMenuId.value = null
+}
+
+function toggleSelectAll() {
+  if (allCurrentSelected.value) {
+    selectedIds.value = []
+  } else {
+    selectedIds.value = meetingList.value.map((m) => m.id)
+  }
+  if (selectedIds.value.length > 0) selectionActive.value = true
+}
+
+function cancelSelection() {
+  selectedIds.value = []
+  selectionActive.value = false
+  openMenuId.value = null
+}
+
+// ---- 卡片三点菜单 ----
+function toggleMenu(id: string, event: MouseEvent) {
+  event.stopPropagation()
+  if (selectionMode.value) return
+  if (openMenuId.value === id) {
+    openMenuId.value = null
+    return
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const menuWidth = 132
+  const menuHeight = 100
+  let top = rect.bottom + 6
+  let left = rect.right - menuWidth
+  if (top + menuHeight > window.innerHeight - 12) top = rect.top - menuHeight - 6
+  if (left < 12) left = 12
+  if (left + menuWidth > window.innerWidth - 12) left = window.innerWidth - menuWidth - 12
+  menuPos.value = { top: Math.max(12, top), left }
+  openMenuId.value = id
+}
+
+function closeMenu() {
+  openMenuId.value = null
+  filterOpen.value = false
+}
+
+// ---- 筛选 ----
+function toggleFilterPanel() {
+  filterOpen.value = !filterOpen.value
+  if (filterOpen.value) openMenuId.value = null
+}
+
+function selectFilterType(value: FilterType) {
+  if (filterType.value === value) return
+  filterType.value = value
+  applyFilter()
+}
+
+function selectFilterStatus(value: FilterStatus) {
+  if (filterStatus.value === value) return
+  filterStatus.value = value
+  applyFilter()
+}
+
+function applyFilter() {
+  currentPage.value = 1
+  selectedIds.value = []
+  selectionActive.value = false
+  openMenuId.value = null
+  loadData()
+}
+
+function resetFilters() {
+  if (!hasActiveFilter.value) return
+  filterType.value = 'all'
+  filterStatus.value = 'all'
+  applyFilter()
+}
+
+// ---- 重命名 ----
+function openRenameDialog(m: MeetingItem) {
+  openMenuId.value = null
+  renameTarget.value = m
+  renameValue.value = m.meeting_name || ''
+  renameDialogVisible.value = true
+}
+
+async function confirmRename() {
+  const name = renameValue.value.trim()
+  if (!renameTarget.value) return
+  if (!name) {
+    ElMessage.warning('会议名称不能为空')
+    return
+  }
+  renameLoading.value = true
+  try {
+    await meetingApi.renameMeeting(renameTarget.value.id, name)
+    ElMessage.success('重命名成功')
+    renameDialogVisible.value = false
+    const target = meetingList.value.find((m) => m.id === renameTarget.value!.id)
+    if (target) target.meeting_name = name
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || e.message || '重命名失败')
+  } finally {
+    renameLoading.value = false
+  }
+}
+
+// ---- 删除 ----
+function openDeleteDialog(m: MeetingItem) {
+  openMenuId.value = null
+  deleteTargets.value = [m]
+  deleteDialogVisible.value = true
+}
+
+function openBatchDeleteDialog() {
+  deleteTargets.value = meetingList.value.filter((m) => selectedIds.value.includes(m.id))
+  if (deleteTargets.value.length === 0) return
+  deleteDialogVisible.value = true
+}
+
+async function confirmDelete() {
+  if (deleteTargets.value.length === 0) return
+  deleting.value = true
+  const targets = [...deleteTargets.value]
+  let success = 0
+  let lastError = ''
+  for (const m of targets) {
+    try {
+      await meetingApi.deleteMeeting(m.id)
+      success++
+    } catch (e: any) {
+      lastError = e?.response?.data?.detail || e.message || '删除失败'
+    }
+  }
+  deleting.value = false
+  deleteDialogVisible.value = false
+  deleteTargets.value = []
+  if (success > 0) {
+    ElMessage.success(targets.length > 1 ? `已删除 ${success} 个会议` : '会议已删除')
+    selectedIds.value = []
+    selectionActive.value = false
+    if (meetingList.value.length === success && currentPage.value > 1) {
+      currentPage.value -= 1
+    }
+    loadData()
+  } else {
+    ElMessage.error(lastError || '删除失败')
+  }
+}
+
+// ---- 下载 ----
+function triggerDownload(href: string, filename?: string) {
+  const a = document.createElement('a')
+  a.href = href
+  if (filename) a.download = filename
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+}
+
+function safeFileName(name: string) {
+  return (name || '会议').replace(/[\\/:*?"<>|]/g, '_')
+}
+
+async function downloadMeeting(m: MeetingItem) {
+  const baseName = safeFileName(m.meeting_name)
+  const result = await meetingApi.getResult(m.id)
+  if (result.file_url) {
+    triggerDownload(result.file_url, `${baseName}.mp3`)
+    return
+  }
+  const tr: any = result.task_result && typeof result.task_result === 'object' ? result.task_result : {}
+  const parts: string[] = [`# ${m.meeting_name || '会议记录'}`, `开始时间：${formatDate(m.create_time)}`]
+  if (tr.summary) parts.push(`## 摘要\n${tr.summary}`)
+  if (tr.action) parts.push(`## 行动项\n${tr.action}`)
+  if (tr.theme_segmentation) parts.push(`## 讨论主题\n${tr.theme_segmentation}`)
+  if (tr.complete_text) parts.push(`## 完整转写\n${tr.complete_text}`)
+  if (result.realtime_asr_text?.length) parts.push(`## 实时转录\n${result.realtime_asr_text.join('\n')}`)
+  const blob = new Blob([parts.join('\n\n')], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  triggerDownload(url, `${baseName}.txt`)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+async function handleBatchDownload() {
+  const targets = meetingList.value.filter((m) => selectedIds.value.includes(m.id))
+  if (targets.length === 0) return
+  let ok = 0
+  for (const m of targets) {
+    try {
+      await downloadMeeting(m)
+      ok++
+    } catch {
+      // 单个失败继续下载其余
+    }
+  }
+  if (ok > 0) ElMessage.success(`已开始下载 ${ok} 个会议`)
+}
+
+// ---- 入口操作 ----
 function handleCreateMeeting() {
   createMeetingName.value = ''
-  createNeedSummary.value = false
+  createNeedSummary.value = true
   createDialogVisible.value = true
 }
 
@@ -275,363 +492,575 @@ async function handleCreateConfirm() {
     ElMessage.success('会议已创建')
     router.push(`/meeting/room/${data.meeting_id}`)
   } catch (e: any) {
-    ElMessage.error(e.message || '创建会议失败')
+    ElMessage.error(e?.response?.data?.detail || e.message || '创建会议失败')
   } finally {
     createLoading.value = false
   }
 }
 
-async function handleJoinMeeting() {
-  if (!joinMeetingId.value.trim()) {
+function handleJoinMeeting() {
+  const id = joinMeetingId.value.trim()
+  if (!id) {
     ElMessage.warning('请输入会议 ID')
     return
   }
-  const id = joinMeetingId.value.trim()
   joinDialogVisible.value = false
   router.push(`/meeting/room/${id}`)
 }
 
-async function handleUploadAudio(uploadFile: File) {
-  try {
-    loading.value = true
-    await meetingApi.uploadFile(uploadFile, uploadFile.name)
-    ElMessage.success('录音已上传，正在解析中...')
-    // 上传成功后刷新列表，不跳转到详情页（任务尚未解析完成）
-    loadData()
-  } catch (e: any) {
-    ElMessage.error(e.message || '上传失败')
-  } finally {
-    loading.value = false
-  }
+function handleUploadAudio(uploadFile: File) {
+  meetingApi
+    .uploadFile(uploadFile, uploadFile.name)
+    .then(async () => {
+      ElMessage.success('文件已上传，正在解析中...')
+      currentPage.value = 1
+      await loadData()
+    })
+    .catch((e: any) => {
+      ElMessage.error(e?.response?.data?.detail || e.message || '上传失败')
+    })
+  return false
 }
 
-onMounted(loadData)
-onUnmounted(stopPolling)
+onMounted(() => {
+  loadData()
+  document.addEventListener('click', closeMenu)
+})
+
+onUnmounted(() => {
+  stopPolling()
+  document.removeEventListener('click', closeMenu)
+})
 </script>
 
 <template>
   <DefaultLayout>
-    <div class="dashboard">
-      <!-- ========== 移动端英雄区（仅小屏显示，参照 mobile-responsive 设计） ========== -->
-      <div class="mobile-hero">
-        <div class="dashboard-greeting">
-          早上好<span v-if="auth.username">，{{ auth.username }}</span>
+    <div class="home-page" @click="closeMenu">
+      <!-- ========== 欢迎区：动漫形象 + 大小标题 ========== -->
+      <section class="hero">
+        <div class="hero-mascot">
+          <span class="hero-mascot-glow" aria-hidden="true"></span>
+          <img :src="mascotUrl" alt="Yanyouji 助手" class="hero-mascot-img" />
         </div>
-        <div class="dashboard-subtitle">今天有 {{ stats.active }} 场会议待处理</div>
-        <div class="dashboard-quick-actions">
-          <button type="button" class="quick-action-btn quick-action-primary" @click="handleCreateMeeting">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            新建会议
+        <div class="hero-text">
+          <p class="hero-eyebrow">HELLO, 欢迎回来</p>
+          <h1 class="hero-title">
+            聆听回声
+            <span class="hero-title-accent">让每一次会议被记住</span>
+          </h1>
+          <p class="hero-subtitle">
+            实时记录会议、智能整理纪要、一键沉淀知识库，让沟通留痕，让灵感回响。
+          </p>
+        </div>
+        <span class="hero-deco hero-deco-1" aria-hidden="true"></span>
+        <span class="hero-deco hero-deco-2" aria-hidden="true"></span>
+      </section>
+
+      <!-- ========== 第一块：会议入口 ========== -->
+      <section class="entry-row">
+        <button type="button" class="entry-card entry-dark" @click="handleCreateMeeting">
+          <span class="entry-text">
+            <span class="entry-title">开始会议</span>
+            <span class="entry-desc">实时录音并生成纪要</span>
+          </span>
+          <span class="entry-art" aria-hidden="true">
+            <span class="art-doc art-doc-back"></span>
+            <span class="art-doc art-doc-front">
+              <span class="art-lines">
+                <i></i>
+                <i class="short"></i>
+              </span>
+              <span class="art-mic">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <rect x="9" y="2" width="6" height="11" rx="3" fill="currentColor" stroke="none" />
+                  <path d="M6 11a6 6 0 0 0 12 0M12 17v4M9 21h6" stroke-linecap="round" />
+                </svg>
+              </span>
+            </span>
+          </span>
+        </button>
+
+        <button type="button" class="entry-card entry-light" @click="joinDialogVisible = true">
+          <span class="entry-text">
+            <span class="entry-title">加入会议</span>
+            <span class="entry-desc">通过会议 ID 进入会议</span>
+          </span>
+          <span class="entry-art" aria-hidden="true">
+            <span class="art-doc art-doc-join">
+              <span class="art-card-badge">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+                  <path d="M10 17l5-5-5-5M15 12H3" />
+                </svg>
+              </span>
+              <span class="art-lines">
+                <i></i>
+                <i class="short"></i>
+              </span>
+            </span>
+          </span>
+        </button>
+
+        <el-upload
+          class="entry-upload"
+          :show-file-list="false"
+          :before-upload="handleUploadAudio"
+          accept=".mp3,.wav,.m4a,.ogg,.flac"
+        >
+          <button type="button" class="entry-card entry-light">
+            <span class="entry-text">
+              <span class="entry-title">上传文件</span>
+              <span class="entry-desc">上传录音，AI 自动整理</span>
+            </span>
+            <span class="entry-art" aria-hidden="true">
+              <span class="art-doc art-doc-upload">
+                <span class="art-arrow">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 4v11M7 10l5 5 5-5" />
+                    <path d="M5 20h14" />
+                  </svg>
+                </span>
+                <span class="art-lines">
+                  <i></i>
+                  <i class="short"></i>
+                </span>
+              </span>
+            </span>
           </button>
-          <button type="button" class="quick-action-btn quick-action-secondary" @click="joinDialogVisible = true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/></svg>
-            加入
-          </button>
-          <el-upload
-            class="quick-action-upload"
-            :show-file-list="false"
-            :before-upload="handleUploadAudio"
-            accept=".mp3,.wav,.m4a,.ogg,.flac"
-          >
-            <button type="button" class="quick-action-btn quick-action-secondary" :disabled="loading">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/></svg>
-              上传
-            </button>
-          </el-upload>
-        </div>
-      </div>
+        </el-upload>
+      </section>
 
-      <!-- ========== 页头（桌面/平板显示） ========== -->
-      <div class="page-header desktop-only">
-        <div>
-          <h1 class="page-title">会议工作空间</h1>
-          <p class="page-subtitle">管理您的会议记录、追踪处理进度</p>
-        </div>
-        <div class="quick-actions">
-          <el-upload
-            :show-file-list="false"
-            :before-upload="handleUploadAudio"
-            accept=".mp3,.wav,.m4a,.ogg,.flac"
-          >
-            <el-button size="large" :disabled="loading">⬆ 上传录音</el-button>
-          </el-upload>
-          <el-button type="primary" size="large" @click="handleCreateMeeting"
-            >+ 创建会议</el-button
-          >
-          <el-button type="success" size="large" @click="joinDialogVisible = true"
-            >↗ 加入会议</el-button
-          >
-        </div>
-      </div>
-
-      <!-- ========== 仪表盘统计 ========== -->
-      <div class="stats-row">
-        <div class="stat-card stat-card-total" @click="setActiveFilter('all')">
-          <div class="stat-icon stat-icon-amber">📋</div>
-          <div class="stat-value">{{ stats.total }}</div>
-          <div class="stat-label">全部会议</div>
-        </div>
-        <div class="stat-card stat-card-finish" @click="setActiveFilter('finish')">
-          <div class="stat-icon stat-icon-green">✅</div>
-          <div class="stat-value">{{ stats.finish }}</div>
-          <div class="stat-label">解析完成</div>
-        </div>
-        <div class="stat-card stat-card-analyzing" @click="setActiveFilter('analyzing')">
-          <div class="stat-icon stat-icon-blue">⏳</div>
-          <div class="stat-value">{{ stats.analyzing }}</div>
-          <div class="stat-label">解析中</div>
-        </div>
-        <div class="stat-card stat-card-error" @click="setActiveFilter('error')">
-          <div class="stat-icon stat-icon-red">⚠</div>
-          <div class="stat-value">{{ stats.error }}</div>
-          <div class="stat-label">解析异常</div>
-        </div>
-      </div>
-
-      <!-- ========== 会议列表 ========== -->
-      <div class="meeting-list">
-        <!-- 顶部加载条（翻页/搜索时显示，不遮挡内容） -->
-        <div v-if="isFetching" class="fetching-bar"></div>
-
-        <div class="section-header">
-          <div class="title-row">
-            <h2 class="section-title">最近会议</h2>
-            <div class="search-box">
+      <!-- ========== 第二块：会议列表标题 + 搜索 + 筛选 ========== -->
+      <section class="list-head">
+        <h2 class="list-title">会议列表</h2>
+        <div class="list-head-actions">
+          <div class="search-box" :class="{ expanded: searchExpanded }">
+            <div class="search-input-wrap">
               <input
+                ref="searchInputRef"
                 v-model="searchInput"
                 type="text"
-                placeholder="搜索会议名称..."
+                placeholder="搜索会议名称"
+                tabindex="0"
+                :aria-hidden="!searchExpanded"
                 @keyup.enter="handleSearch"
+                @blur="closeSearch"
               />
-              <button class="search-btn" @click="handleSearch">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                  <circle cx="11" cy="11" r="8"/>
-                  <path d="m21 21-4.3-4.3"/>
-                </svg>
-              </button>
             </div>
-          </div>
-          <div class="filter-tabs">
             <button
-              class="filter-tab"
-              :class="{ active: activeFilter === 'all' }"
-              @click="setActiveFilter('all')"
+              type="button"
+              class="search-btn"
+              aria-label="搜索会议名称"
+              @mousedown.prevent
+              @click="toggleSearch"
             >
-              全部
-            </button>
-            <button
-              class="filter-tab"
-              :class="{ active: activeFilter === 'active' }"
-              @click="setActiveFilter('active')"
-            >
-              进行中
-            </button>
-            <button
-              class="filter-tab"
-              :class="{ active: activeFilter === 'analyzing' }"
-              @click="setActiveFilter('analyzing')"
-            >
-              解析中
-            </button>
-            <button
-              class="filter-tab"
-              :class="{ active: activeFilter === 'finish' }"
-              @click="setActiveFilter('finish')"
-            >
-              已完成
-            </button>
-            <button
-              class="filter-tab"
-              :class="{ active: activeFilter === 'error' }"
-              @click="setActiveFilter('error')"
-            >
-              异常
-            </button>
-          </div>
-        </div>
-
-        <!-- 加载骨架（仅首次加载、列表为空时显示） -->
-        <div v-if="loading" class="meeting-grid">
-          <el-skeleton v-for="i in 4" :key="i" :rows="3" animated class="meeting-card-skeleton" />
-        </div>
-
-        <!-- 空状态 -->
-        <div v-else-if="filteredMeetings.length === 0" class="empty-state">
-          <div class="empty-state-icon">📭</div>
-          <h3>暂无会议记录</h3>
-          <p>
-            {{
-              activeFilter === 'all'
-                ? '点击"创建会议"或"上传录音"开始'
-                : '该筛选条件下没有记录'
-            }}
-          </p>
-          <el-button
-            v-if="activeFilter !== 'all'"
-            @click="setActiveFilter('all')"
-            type="primary"
-            plain
-            >查看全部</el-button
-          >
-        </div>
-
-        <!-- 卡片网格 -->
-        <div v-else class="meeting-grid">
-          <article
-            v-for="item in filteredMeetings"
-            :key="item.id"
-            class="meeting-card"
-            :class="{
-              'meeting-card-disabled': getStatusInfo(item).type === 'analyzing'
-            }"
-            @click="handleCardClick(item)"
-          >
-            <button
-              class="card-delete-btn"
-              title="删除会议"
-              @click="handleDeleteMeeting(item, $event)"
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+              <svg v-if="!searchExpanded" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.2-3.2" />
+              </svg>
+              <svg v-else-if="searchInput.trim()" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" @click.stop="clearSearch">
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+              <svg v-else width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.2-3.2" />
               </svg>
             </button>
-            <div class="card-top">
-              <span class="card-type-badge" :class="`type-${getStatusInfo(item).type}`">
-                <span class="status-dot"></span> {{ getStatusInfo(item).label }}
-              </span>
-            </div>
+          </div>
 
-            <div class="card-main">
-              <div class="card-avatar" :class="getStatusInfo(item).type === 'error' ? 'stone' : 'amber'">
-                {{ (item.meeting_name || '会').charAt(0) }}
-              </div>
-              <div class="card-info">
-                <h3 class="card-title">{{ item.meeting_name || '未命名会议' }}</h3>
+          <!-- 筛选按钮 + 下拉面板 -->
+          <div class="filter-wrap">
+            <button
+              type="button"
+              class="filter-btn"
+              :class="{ active: filterOpen, 'has-filter': hasActiveFilter }"
+              aria-label="筛选会议"
+              title="筛选"
+              @click.stop="toggleFilterPanel"
+            >
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 5h18l-7 8.2V19l-4 2v-7.8L3 5z" />
+              </svg>
+              <span v-if="hasActiveFilter" class="filter-badge">{{ activeFilterCount }}</span>
+            </button>
 
-                <div class="card-meta">
-                  <span class="card-meta-item">📅 {{ item.create_time || '未知时间' }}</span>
+            <Transition name="filter-pop">
+              <div v-if="filterOpen" class="filter-panel" @click.stop>
+                <div class="filter-panel-head">
+                  <span class="filter-panel-title">筛选</span>
+                  <button
+                    type="button"
+                    class="filter-reset"
+                    :disabled="!hasActiveFilter"
+                    @click="resetFilters"
+                  >
+                    重置
+                  </button>
+                </div>
+
+                <div class="filter-group">
+                  <div class="filter-group-label">类型</div>
+                  <div class="filter-options">
+                    <button
+                      type="button"
+                      class="filter-option"
+                      :class="{ selected: filterType === 'all' }"
+                      @click="selectFilterType('all')"
+                    >全部</button>
+                    <button
+                      type="button"
+                      class="filter-option"
+                      :class="{ selected: filterType === 'realtime' }"
+                      @click="selectFilterType('realtime')"
+                    >实时会议</button>
+                    <button
+                      type="button"
+                      class="filter-option"
+                      :class="{ selected: filterType === 'upload' }"
+                      @click="selectFilterType('upload')"
+                    >语音文件</button>
+                  </div>
+                </div>
+
+                <div class="filter-group">
+                  <div class="filter-group-label">解析状态</div>
+                  <div class="filter-options">
+                    <button
+                      type="button"
+                      class="filter-option"
+                      :class="{ selected: filterStatus === 'all' }"
+                      @click="selectFilterStatus('all')"
+                    >全部</button>
+                    <button
+                      type="button"
+                      class="filter-option"
+                      :class="{ selected: filterStatus === 'finish' }"
+                      @click="selectFilterStatus('finish')"
+                    >完成</button>
+                    <button
+                      type="button"
+                      class="filter-option"
+                      :class="{ selected: filterStatus === 'analyzing' }"
+                      @click="selectFilterStatus('analyzing')"
+                    >解析中</button>
+                    <button
+                      type="button"
+                      class="filter-option"
+                      :class="{ selected: filterStatus === 'error' }"
+                      @click="selectFilterStatus('error')"
+                    >解析失败</button>
+                  </div>
                 </div>
               </div>
+            </Transition>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 第三块：会议列表 ========== -->
+      <section class="meeting-list" :class="{ 'selection-mode': selectionMode }">
+        <div v-if="isFetching" class="fetching-bar"></div>
+
+        <div v-if="loading" class="skeleton-list">
+          <div v-for="i in 4" :key="i" class="skeleton-card">
+            <el-skeleton :rows="2" animated />
+          </div>
+        </div>
+
+        <div v-else-if="meetingList.length === 0" class="empty-state">
+          <div class="empty-icon">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+              <rect x="3" y="5" width="18" height="16" rx="3" />
+              <path d="M8 3v4M16 3v4M3 10h18" />
+            </svg>
+          </div>
+          <h3>{{ searchKeyword ? '没有找到相关会议' : '暂无会议记录' }}</h3>
+          <p>{{ searchKeyword ? '换个关键词试试' : '点击上方“开始会议”或“上传文件”开始' }}</p>
+        </div>
+
+        <div v-else class="card-list">
+          <article
+            v-for="item in meetingList"
+            :key="item.id"
+            class="meeting-card"
+            :class="[`source-${getSourceType(item)}`, `status-${getStatusType(item)}`, { selected: selectedIds.includes(item.id) }]"
+            @click="handleCardClick(item)"
+          >
+            <!-- 卡片背景装饰：按来源区分 -->
+            <span class="card-bg" aria-hidden="true">
+              <template v-if="getSourceType(item) === 'realtime'">
+                <span class="card-bg-doc card-bg-doc--realtime">
+                  <span class="card-bg-wave">
+                    <i></i><i></i><i></i><i></i><i></i>
+                  </span>
+                </span>
+              </template>
+              <template v-else>
+                <span class="card-bg-sheet card-bg-sheet--back"></span>
+                <span class="card-bg-doc card-bg-doc--upload">
+                  <span class="card-bg-fold"></span>
+                  <span class="card-bg-file-tag">FILE</span>
+                  <span class="card-bg-lines">
+                    <b></b>
+                    <b></b>
+                    <b class="short"></b>
+                  </span>
+                </span>
+              </template>
+            </span>
+
+            <div class="card-check" @click.stop="toggleSelect(item.id)">
+              <span class="check-circle" :class="{ checked: selectedIds.includes(item.id) }">
+                <svg v-if="selectedIds.includes(item.id)" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              </span>
             </div>
 
-            <div class="card-footer">
-              <span class="status-badge" :class="`status-${getStatusInfo(item).type}`">
-                <span class="status-dot"></span> {{ getStatusInfo(item).label }}
-              </span>
-              <span v-if="item.need_summary === false" class="no-summary-badge">
-                🎙 实时转录
-              </span>
+            <div class="card-body">
+              <div class="card-title-row">
+                <span class="card-icon" :class="getSourceType(item) === 'realtime' ? 'icon-realtime' : 'icon-upload'">
+                  <svg v-if="getSourceType(item) === 'realtime'" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <rect x="9" y="2.5" width="6" height="11" rx="3" />
+                    <path d="M6 11a6 6 0 0 0 12 0M12 17v4M9 21h6" stroke-linecap="round" />
+                  </svg>
+                  <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+                    <path d="M14 3v5h5" />
+                  </svg>
+                </span>
+                <h3 class="card-title">{{ item.meeting_name || '未命名会议' }}</h3>
+                <span v-if="getStatusType(item) !== 'finish'" class="status-text" :class="`text-${getStatusType(item)}`">
+                  {{ getStatusLabel(item) }}
+                </span>
+              </div>
+              <div class="card-meta">
+                <span class="meta-item">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M12 7v5l3 2" />
+                  </svg>
+                  {{ formatDuration(item.duration_seconds) }}
+                </span>
+                <span class="meta-sep"></span>
+                <span class="meta-item">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="5" width="18" height="16" rx="3" />
+                    <path d="M8 3v4M16 3v4M3 10h18" />
+                  </svg>
+                  {{ formatDate(item.create_time) }}
+                </span>
+              </div>
+            </div>
+
+            <div class="card-menu-wrap" @click.stop>
+              <button
+                type="button"
+                class="card-menu-btn"
+                :disabled="selectionMode"
+                title="更多操作"
+                @click.stop="toggleMenu(item.id, $event)"
+              >
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                  <circle cx="5" cy="12" r="1.8" />
+                  <circle cx="12" cy="12" r="1.8" />
+                  <circle cx="19" cy="12" r="1.8" />
+                </svg>
+              </button>
+              <Teleport to="body">
+                <div
+                  v-if="openMenuId === item.id"
+                  class="card-menu"
+                  :style="{ top: `${menuPos.top}px`, left: `${menuPos.left}px` }"
+                  @click.stop
+                >
+                  <button type="button" class="card-menu-item" @click="openRenameDialog(item)">重命名</button>
+                  <button type="button" class="card-menu-item danger" @click="openDeleteDialog(item)">删除</button>
+                </div>
+              </Teleport>
             </div>
           </article>
         </div>
+      </section>
 
-        <!-- 分页器 -->
-        <div v-if="totalCount > pageSize" class="pagination-wrapper">
-          <el-pagination
-            v-model:current-page="currentPage"
-            :total="totalCount"
-            :page-size="pageSize"
-            layout="prev, pager, next"
-            @current-change="loadData"
-          />
-        </div>
-      </div>
+      <!-- ========== 第四块：分页（含总条数展示，居右） ========== -->
+      <section v-if="!loading && totalCount > 0" class="list-footer">
+        <el-pagination
+          v-if="Math.ceil(totalCount / pageSize) > 1"
+          v-model:current-page="currentPage"
+          :total="totalCount"
+          :page-size="pageSize"
+          layout="total, prev, pager, next"
+          background
+          @current-change="handlePageChange"
+        />
+        <span v-else class="total-text">共 {{ totalCount }} 条</span>
+      </section>
 
-      <!-- 加入会议对话框 -->
-      <div v-if="joinDialogVisible" class="modal-overlay" @click.self="joinDialogVisible = false">
-        <div class="modal">
-          <div class="modal-header">
-            <div>
-              <h2 class="modal-title">加入会议</h2>
-              <p class="modal-subtitle">输入会议 ID 加入已有会议</p>
-            </div>
-            <button class="modal-close" @click="joinDialogVisible = false">✕</button>
-          </div>
-          <div class="modal-body">
-            <div class="form-group">
-              <label class="form-label">会议 ID</label>
-              <input
-                v-model="joinMeetingId"
-                type="text"
-                placeholder="请输入会议 ID"
-                class="form-input"
-                @keyup.enter="handleJoinMeeting"
-              />
-            </div>
-          </div>
-          <div class="modal-footer">
-            <button class="btn-secondary" @click="joinDialogVisible = false">取消</button>
-            <button class="btn-primary" @click="handleJoinMeeting">加入</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 创建会议对话框 -->
-      <div v-if="createDialogVisible" class="modal-overlay" @click.self="createDialogVisible = false">
-        <div class="modal">
-          <div class="modal-header">
-            <div>
-              <h2 class="modal-title">创建会议</h2>
-              <p class="modal-subtitle">创建一场新会议并邀请他人加入</p>
-            </div>
-            <button class="modal-close" @click="createDialogVisible = false">✕</button>
-          </div>
-          <div class="modal-body">
-            <div class="form-group">
-              <label class="form-label">会议名称（选填）</label>
-              <input
-                v-model="createMeetingName"
-                type="text"
-                placeholder="请输入会议名称"
-                class="form-input"
-              />
-            </div>
-            <div class="form-group">
-              <label class="form-label">会议结束后生成纪要</label>
-              <div class="switch-row">
-                <button
-                  class="switch-toggle"
-                  :class="{ active: createNeedSummary }"
-                  @click="createNeedSummary = !createNeedSummary"
-                >
-                  <span class="switch-dot"></span>
-                </button>
-                <span class="switch-label">{{ createNeedSummary ? '需要生成纪要' : '无需生成纪要' }}</span>
-              </div>
-            </div>
-          </div>
-          <div class="modal-footer">
-            <button class="btn-secondary" @click="createDialogVisible = false">取消</button>
-            <button class="btn-primary" :disabled="createLoading" @click="handleCreateConfirm">
-              <span v-if="createLoading" class="loading-spinner"></span>
-              {{ createLoading ? '创建中...' : '创建' }}
+      <!-- ========== 底部多选操作区 ========== -->
+      <Transition name="sel-bar">
+        <div v-if="selectionMode" class="selection-bar" @click.stop>
+          <div class="selection-info">已选：{{ selectedIds.length }} 个会议</div>
+          <div class="selection-actions">
+            <button type="button" class="sel-btn" @click="toggleSelectAll">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="18" height="18" rx="4" />
+                <polyline points="8 12 11 15 16 9" />
+              </svg>
+              <span>{{ allCurrentSelected ? '取消全选' : '全选' }}</span>
+            </button>
+            <button type="button" class="sel-btn" @click="handleBatchDownload">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 4v11M7 11l5 5 5-5" />
+                <path d="M4 19h16" />
+              </svg>
+              <span>下载</span>
+            </button>
+            <button type="button" class="sel-btn danger" @click="openBatchDeleteDialog">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
+              </svg>
+              <span>删除</span>
+            </button>
+            <button type="button" class="sel-btn" @click="cancelSelection">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+              <span>取消</span>
             </button>
           </div>
         </div>
-      </div>
+      </Transition>
+    </div>
 
-      <!-- 删除会议对话框 -->
-      <div v-if="deleteDialogVisible" class="modal-overlay" @click.self="deleteDialogVisible = false">
-        <div class="modal modal-sm">
-          <div class="modal-header">
-            <div>
-              <h2 class="modal-title">删除会议</h2>
-              <p class="modal-subtitle">此操作不可恢复，请确认</p>
+    <!-- ========== 加入会议弹窗 ========== -->
+    <div v-if="joinDialogVisible" class="modal-overlay" @click.self="joinDialogVisible = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2 class="modal-title">加入会议</h2>
+            <p class="modal-subtitle">输入会议 ID 加入已有会议</p>
+          </div>
+          <button class="modal-close" @click="joinDialogVisible = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label class="form-label">会议 ID</label>
+            <input
+              v-model="joinMeetingId"
+              type="text"
+              placeholder="请输入会议 ID"
+              class="form-input"
+              @keyup.enter="handleJoinMeeting"
+            />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-secondary" @click="joinDialogVisible = false">取消</button>
+          <button class="btn-primary" @click="handleJoinMeeting">加入</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== 开始会议弹窗 ========== -->
+    <div v-if="createDialogVisible" class="modal-overlay" @click.self="createDialogVisible = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2 class="modal-title">开始会议</h2>
+            <p class="modal-subtitle">创建一场新会议并邀请他人加入</p>
+          </div>
+          <button class="modal-close" @click="createDialogVisible = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label class="form-label">会议名称（选填）</label>
+            <input
+              v-model="createMeetingName"
+              type="text"
+              placeholder="请输入会议名称"
+              class="form-input"
+              @keyup.enter="handleCreateConfirm"
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label">会议结束后生成纪要</label>
+            <div class="switch-row">
+              <button
+                type="button"
+                class="switch-toggle"
+                :class="{ active: createNeedSummary }"
+                @click="createNeedSummary = !createNeedSummary"
+              >
+                <span class="switch-dot"></span>
+              </button>
+              <span class="switch-label">{{ createNeedSummary ? '需要生成纪要' : '无需生成纪要' }}</span>
             </div>
-            <button class="modal-close" @click="deleteDialogVisible = false">✕</button>
           </div>
-          <div class="modal-body">
-            <div class="delete-content">
-              <div class="delete-icon">⚠</div>
-              <p class="delete-text">
-                确定要删除会议「<span class="delete-name">{{ deleteTarget?.meeting_name }}</span>」吗？删除后将无法恢复。
-              </p>
-            </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-secondary" @click="createDialogVisible = false">取消</button>
+          <button class="btn-primary" :disabled="createLoading" @click="handleCreateConfirm">
+            {{ createLoading ? '创建中...' : '开始' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== 重命名弹窗 ========== -->
+    <div v-if="renameDialogVisible" class="modal-overlay" @click.self="renameDialogVisible = false">
+      <div class="modal modal-sm">
+        <div class="modal-header">
+          <div>
+            <h2 class="modal-title">重命名会议</h2>
+            <p class="modal-subtitle">修改该会议显示的名称</p>
           </div>
-          <div class="modal-footer">
-            <button class="btn-secondary" @click="deleteDialogVisible = false">取消</button>
-            <button class="btn-danger" @click="confirmDelete">删除</button>
+          <button class="modal-close" @click="renameDialogVisible = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label class="form-label">会议名称</label>
+            <input
+              v-model="renameValue"
+              type="text"
+              placeholder="请输入会议名称"
+              class="form-input"
+              @keyup.enter="confirmRename"
+            />
           </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-secondary" @click="renameDialogVisible = false">取消</button>
+          <button class="btn-primary" :disabled="renameLoading" @click="confirmRename">
+            {{ renameLoading ? '保存中...' : '保存' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== 删除确认弹窗 ========== -->
+    <div v-if="deleteDialogVisible" class="modal-overlay" @click.self="deleteDialogVisible = false">
+      <div class="modal modal-sm">
+        <div class="modal-header">
+          <div>
+            <h2 class="modal-title">删除会议</h2>
+            <p class="modal-subtitle">此操作不可恢复，请确认</p>
+          </div>
+          <button class="modal-close" @click="deleteDialogVisible = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <p v-if="deleteTargets.length === 1" class="delete-text">
+            确定要删除会议「<span class="delete-name">{{ deleteTargets[0].meeting_name }}</span>」吗？删除后将无法恢复。
+          </p>
+          <p v-else class="delete-text">
+            确定要删除选中的 <span class="delete-name">{{ deleteTargets.length }}</span> 个会议吗？删除后将无法恢复。
+          </p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn-secondary" @click="deleteDialogVisible = false">取消</button>
+          <button class="btn-danger" :disabled="deleting" @click="confirmDelete">
+            {{ deleting ? '删除中...' : '删除' }}
+          </button>
         </div>
       </div>
     </div>
@@ -641,181 +1070,680 @@ onUnmounted(stopPolling)
 <style scoped lang="scss">
 @use '@/styles/mixins.scss' as *;
 
-.dashboard {
-  max-width: 1200px;
+.home-page {
+  max-width: 980px;
   margin: 0 auto;
-  padding: $space-8;
-}
-
-// ---- 页头 ----
-.page-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: $space-8;
-}
-
-.page-title {
-  font-size: 28px;
-  font-weight: 700;
-  color: var(--color-stone-800);
-  font-family: var(--font-display);
-}
-
-.page-subtitle {
-  font-size: 14px;
-  color: var(--color-stone-500);
-  margin-top: 4px;
-}
-
-.quick-actions {
-  display: flex;
-  gap: 12px;
-}
-
-// ---- 统计卡 ----
-.stats-row {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 20px;
-  margin-bottom: 36px;
-}
-
-.stat-card {
-  background: white;
-  border: 1px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  padding: 24px;
-  cursor: pointer;
-  transition: all $transition-normal;
-
-  &:hover {
-    box-shadow: $shadow-md;
-    transform: translateY(-2px);
-  }
-
-  &.stat-card-finish:hover {
-    border-color: var(--color-success);
-  }
-  &.stat-card-analyzing:hover {
-    border-color: var(--color-info);
-  }
-  &.stat-card-error:hover {
-    border-color: var(--color-error);
-  }
-  &.stat-card-total:hover {
-    border-color: var(--color-amber-400);
-  }
-}
-
-.stat-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  margin-bottom: 14px;
-}
-
-.stat-icon-amber {
-  background: var(--color-amber-50);
-  color: var(--color-amber-600);
-}
-.stat-icon-green {
-  background: #ecfdf5;
-  color: var(--color-success);
-}
-.stat-icon-blue {
-  background: #eff6ff;
-  color: var(--color-info);
-}
-.stat-icon-red {
-  background: #fef2f2;
-  color: var(--color-error);
-}
-
-.stat-value {
-  font-size: 28px;
-  font-weight: 700;
-  color: var(--color-stone-800);
-  line-height: 1;
-  margin-bottom: 4px;
-}
-
-.stat-label {
-  font-size: 13px;
-  color: var(--color-stone-500);
-  font-weight: 500;
-}
-
-// ---- 列表区 ----
-.meeting-list {
-  min-height: 300px;
+  padding: 28px 32px 120px;
   position: relative;
 }
 
-// 翻页/搜索加载条（顶部细条不遮挡内容）
-.fetching-bar {
+// ============================================================
+// 欢迎区：动漫形象 + 大小标题
+// ============================================================
+.hero {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 18px 6px 6px;
+  margin-bottom: 16px;
+  min-height: 146px;
+  overflow: hidden;
+}
+
+.hero-mascot {
+  position: relative;
+  flex-shrink: 0;
+  width: 162px;
+  height: 146px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hero-mascot-glow {
   position: absolute;
-  top: 0;
-  left: 0;
+  inset: 6px 2px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 46%, rgba(59, 130, 246, 0.16) 0%, rgba(59, 130, 246, 0.05) 46%, rgba(59, 130, 246, 0) 72%);
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+.hero-mascot-img {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 14px 22px rgba(16, 18, 22, 0.14));
+  animation: mascotFloat 4.6s ease-in-out infinite;
+}
+
+@keyframes mascotFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+
+.hero-text {
+  flex: 1;
+  min-width: 0;
+  padding-left: 6px;
+}
+
+.hero-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: #4B7FE3;
+  margin-bottom: 8px;
+
+  &::before {
+    content: '';
+    width: 20px;
+    height: 2.5px;
+    border-radius: 2px;
+    background: #4B7FE3;
+  }
+}
+
+.hero-title {
+  font-family: var(--font-body);
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: var(--color-stone-900);
+  letter-spacing: 0.01em;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 12px;
+}
+
+.hero-title-accent {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-stone-500);
+  letter-spacing: 0.02em;
+}
+
+.hero-subtitle {
+  margin-top: 6px;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--color-stone-500);
+  max-width: 560px;
+}
+
+.hero-deco {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.hero-deco-1 {
+  right: 26px;
+  top: 14px;
+  width: 9px;
+  height: 9px;
+  background: rgba(75, 127, 227, 0.28);
+}
+
+.hero-deco-2 {
+  right: 78px;
+  bottom: 20px;
+  width: 5px;
+  height: 5px;
+  background: rgba(75, 127, 227, 0.22);
+}
+
+// ============================================================
+// 入口区
+// ============================================================
+.entry-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  margin-bottom: 28px;
+}
+
+.entry-upload {
+  display: block;
+  width: 100%;
+
+  :deep(.el-upload) {
+    display: block;
+    width: 100%;
+  }
+}
+
+.entry-card {
+  position: relative;
+  width: 100%;
+  height: 106px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 0 0 22px;
+  border-radius: 20px;
+  border: 1px solid transparent;
+  background: #FFFFFF;
+  cursor: pointer;
+  text-align: left;
+  transition: all var(--transition-fast);
+  font-family: var(--font-body);
+  overflow: hidden;
+  isolation: isolate;
+
+  &:hover {
+    box-shadow: var(--shadow-md);
+    transform: translateY(-1px);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+}
+
+// 开始会议：深炭灰渐变 + 右侧麦克风文档插画
+.entry-dark {
+  background: linear-gradient(120deg, #16181C 0%, #20242A 55%, #2B3038 100%);
+  border-color: rgba(255, 255, 255, 0.06);
+  box-shadow: 0 6px 18px rgba(16, 18, 22, 0.18);
+
+  &::before {
+    content: '';
+    position: absolute;
+    top: -40px;
+    left: -30px;
+    width: 160px;
+    height: 160px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0) 70%);
+    pointer-events: none;
+  }
+
+  &:hover {
+    box-shadow: 0 10px 24px rgba(16, 18, 22, 0.24);
+  }
+
+  .entry-title { color: #FFFFFF; }
+  .entry-desc { color: rgba(255, 255, 255, 0.78); }
+
+  .art-doc-back {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .art-doc-front {
+    background: linear-gradient(165deg, #FFFFFF 0%, #EDEFF2 100%);
+    box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
+  }
+
+  .art-lines i {
+    background: #E3E6EA;
+  }
+
+  .art-mic {
+    background: #3B82F6;
+    box-shadow: 0 4px 10px rgba(59, 130, 246, 0.45);
+  }
+}
+
+// 加入会议 / 上传文件：加深灰渐变 + 右侧图标文档插画
+.entry-light {
+  background: linear-gradient(135deg, #E7E9EC 0%, #DCE0E4 55%, #D1D6DB 100%);
+  border-color: rgb(207, 212, 218);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 2px 6px rgba(16, 18, 22, 0.05);
+
+  &::before {
+    content: '';
+    position: absolute;
+    right: -28px;
+    bottom: -46px;
+    width: 140px;
+    height: 140px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0) 70%);
+    pointer-events: none;
+  }
+
+  &:hover {
+    background: linear-gradient(135deg, #E1E4E8 0%, #D6DADF 55%, #CBD0D6 100%);
+    border-color: rgb(198, 204, 210);
+  }
+
+  .art-doc-front,
+  .art-doc-upload,
+  .art-doc-join {
+    background: linear-gradient(165deg, #FFFFFF 0%, #F6F7F8 100%);
+    border-color: rgb(234, 236, 238);
+    box-shadow: 0 8px 16px rgba(16, 18, 22, 0.10);
+  }
+
+  .art-lines i {
+    background: #E6E9ED;
+  }
+
+  .art-arrow,
+  .art-card-badge {
+    background: #3B82F6;
+    box-shadow: 0 4px 10px rgba(59, 130, 246, 0.38);
+  }
+}
+
+.entry-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  position: relative;
+  z-index: 2;
+}
+
+.entry-title {
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--color-stone-900);
+  letter-spacing: 0.01em;
+}
+
+.entry-desc {
+  font-size: 14px;
+  font-weight: 500;
+  color: #59616B;
+}
+
+// ---------------- 右侧插画 ----------------
+.entry-art {
+  position: absolute;
   right: 0;
-  height: 3px;
-  background: linear-gradient(90deg, transparent, var(--color-amber-400), transparent);
-  border-radius: 0 0 2px 2px;
-  z-index: 10;
-  animation: fetchingSlide 0.8s ease-in-out infinite;
+  top: 0;
+  bottom: 0;
+  width: 54%;
+  pointer-events: none;
+  z-index: 1;
 }
 
-@keyframes fetchingSlide {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(100%); }
+.art-doc {
+  position: absolute;
+  display: block;
+  border-radius: 14px;
+  box-sizing: border-box;
 }
 
-.section-header {
+// 开始会议：两层叠放的文档 + 麦克风圆徽标
+.art-doc-back {
+  right: 22px;
+  bottom: -12px;
+  width: 84px;
+  height: 70px;
+  border: 1px solid transparent;
+  transform: rotate(-7deg);
+}
+
+.art-doc-front {
+  right: -26px;
+  bottom: -14px;
+  width: 118px;
+  height: 86px;
+  border-radius: 16px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  transform: rotate(-2deg);
+}
+
+.art-doc-front .art-lines {
+  flex: 1;
+  padding-left: 40px;
+}
+
+.art-mic {
+  position: absolute;
+  left: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+// 上传文件：带箭头徽标的文档
+.art-doc-upload {
+  right: -14px;
+  bottom: -12px;
+  width: 112px;
+  height: 84px;
+  border-radius: 16px;
+  border: 1px solid transparent;
+  display: flex;
+  align-items: center;
+  padding: 0 16px 0 0;
+  transform: rotate(-4deg);
+}
+
+.art-arrow {
+  flex-shrink: 0;
+  margin-left: 10px;
+  margin-bottom: 16px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.art-doc-upload .art-lines {
+  flex: 1;
+  margin-left: 8px;
+}
+
+// 加入会议：带进入徽标的文档
+.art-doc-join {
+  right: -18px;
+  bottom: -12px;
+  width: 112px;
+  height: 84px;
+  border-radius: 16px;
+  border: 1px solid transparent;
+  display: flex;
+  align-items: center;
+  padding: 0 16px 0 0;
+  transform: rotate(3deg);
+}
+
+.art-card-badge {
+  flex-shrink: 0;
+  margin-left: 10px;
+  margin-bottom: 16px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.art-doc-join .art-lines {
+  flex: 1;
+  margin-left: 8px;
+}
+
+.art-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+
+  i {
+    display: block;
+    height: 6px;
+    border-radius: 3px;
+
+    &.short {
+      width: 58%;
+    }
+  }
+}
+
+// ============================================================
+// 标题 + 搜索
+// ============================================================
+.list-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 20px;
   gap: 16px;
-  flex-wrap: wrap;
+  margin-bottom: 14px;
+  position: relative;
 }
 
-.title-row {
+.list-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--color-stone-700);
+  font-family: var(--font-body);
+}
+
+.list-head-actions {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 10px;
 }
 
+// ---------------- 筛选按钮与面板 ----------------
+.filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.filter-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 50%;
+  background: #FFFFFF;
+  color: var(--color-stone-600);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+
+  &:hover {
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
+  }
+
+  &:active {
+    transform: scale(0.94);
+  }
+
+  &.active {
+    background: var(--color-stone-900);
+    border-color: var(--color-stone-900);
+    color: #FFFFFF;
+  }
+
+  &.has-filter:not(.active) {
+    border-color: #B9C3D2;
+    background: #F4F7FC;
+    color: #2F62C9;
+  }
+}
+
+.filter-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: #2F62C9;
+  color: #FFFFFF;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
+  border: 2px solid #F5F6F7;
+  box-sizing: content-box;
+}
+
+.filter-panel {
+  position: absolute;
+  top: 48px;
+  right: 0;
+  z-index: 120;
+  width: 336px;
+  max-width: calc(100vw - 32px);
+  padding: 14px 18px 16px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 16px;
+  box-shadow: var(--shadow-xl);
+}
+
+.filter-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--color-stone-100);
+}
+
+.filter-panel-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--color-stone-800);
+}
+
+.filter-reset {
+  border: none;
+  background: transparent;
+  color: #2F62C9;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--font-body);
+  cursor: pointer;
+  padding: 2px 4px;
+
+  &:disabled {
+    color: var(--color-stone-300);
+    cursor: not-allowed;
+  }
+}
+
+.filter-group {
+  & + & {
+    margin-top: 14px;
+  }
+}
+
+.filter-group-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-stone-400);
+  margin-bottom: 8px;
+  letter-spacing: 0.02em;
+}
+
+.filter-options {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.filter-option {
+  padding: 5px 11px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 999px;
+  background: #FFFFFF;
+  color: var(--color-stone-600);
+  font-size: 13px;
+  font-weight: 500;
+  font-family: var(--font-body);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.15s;
+
+  &:hover {
+    border-color: var(--color-stone-400);
+    color: var(--color-stone-900);
+  }
+
+  &.selected {
+    background: var(--color-stone-900);
+    border-color: var(--color-stone-900);
+    color: #FFFFFF;
+    font-weight: 600;
+  }
+}
+
+.filter-pop-enter-active,
+.filter-pop-leave-active {
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.filter-pop-enter-from,
+.filter-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+}
+
+// 可展开搜索框：默认仅显示图标按钮，点击后向左展开输入框
 .search-box {
   display: flex;
   align-items: center;
-  border: 1.5px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  background: var(--color-stone-50);
-  overflow: hidden;
-  transition: all 0.2s;
+  justify-content: flex-end;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  transition: background 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
 
-  &:focus-within {
-    border-color: var(--color-amber-400);
-    background: white;
-    box-shadow: 0 0 0 3px rgba(245,180,0,0.08);
+  &.expanded {
+    padding: 0 4px 0 6px;
+    border-color: var(--color-stone-200);
+    background: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(16, 18, 22, 0.05);
+
+    .search-input-wrap {
+      width: 200px;
+      opacity: 1;
+      transform: translateX(0);
+      pointer-events: auto;
+    }
+
+    .search-btn {
+      background: var(--color-stone-900);
+      color: #FFFFFF;
+
+      &:hover {
+        background: var(--color-stone-700);
+        color: #FFFFFF;
+      }
+    }
   }
+}
+
+.search-input-wrap {
+  width: 0;
+  opacity: 0;
+  overflow: hidden;
+  transform: translateX(14px);
+  pointer-events: none;
+  transition: width 0.3s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.22s ease, transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 
   input {
-    width: 160px;
-    padding: 8px 12px;
+    width: 100%;
     border: none;
-    background: transparent;
-    font-size: 13px;
-    color: var(--color-stone-800);
     outline: none;
+    background: transparent;
+    padding: 8px 10px;
+    font-size: 15px;
+    color: var(--color-stone-800);
+    font-family: var(--font-body);
 
-    &::placeholder {
-      color: var(--color-stone-400);
-    }
+    &::placeholder { color: var(--color-stone-400); }
   }
 }
 
@@ -823,663 +1751,596 @@ onUnmounted(stopPolling)
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 8px 10px;
-  border: none;
-  background: transparent;
-  color: var(--color-stone-500);
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 50%;
+  background: #FFFFFF;
+  color: var(--color-stone-600);
   cursor: pointer;
-  transition: color 0.15s;
+  flex-shrink: 0;
+  transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
 
   &:hover {
-    color: var(--color-amber-500);
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
+  }
+
+  &:active {
+    transform: scale(0.94);
   }
 }
 
-.section-title {
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-  font-family: var(--font-display);
+// ============================================================
+// 会议列表
+// ============================================================
+.meeting-list {
+  position: relative;
+  min-height: 200px;
 }
 
-.filter-tabs {
-  display: flex;
-  gap: 4px;
-  background: var(--color-stone-100);
-  padding: 4px;
-  border-radius: $radius-md;
+.fetching-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--color-stone-500), transparent);
+  animation: fetchingSlide 0.8s ease-in-out infinite;
+  z-index: 5;
 }
 
-.filter-tab {
-  padding: 6px 16px;
-  border: none;
-  background: transparent;
-  color: var(--color-stone-500);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  border-radius: 6px;
-  transition: all $transition-fast;
-
-  &.active {
-    background: white;
-    color: var(--color-stone-800);
-    box-shadow: $shadow-sm;
-  }
-
-  &:hover:not(.active) {
-    color: var(--color-stone-700);
-  }
+@keyframes fetchingSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
-// ---- 会议卡片网格 ----
-.meeting-grid {
+.card-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
-  gap: 20px;
-}
-
-.meeting-card-skeleton {
-  background: white;
-  border-radius: $radius-lg;
-  padding: 24px;
-  min-height: 180px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 }
 
 .meeting-card {
-  background: white;
-  border: 1px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  padding: 24px;
-  cursor: pointer;
   position: relative;
-  overflow: hidden;
-  @include card-hover;
-  @include card-top-border-hover;
-
-  &.meeting-card-disabled {
-    cursor: not-allowed;
-
-    &:hover {
-      border-color: var(--color-error);
-    }
-  }
-}
-
-.card-top {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  margin-bottom: 14px;
-}
-
-.card-delete-btn {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  width: 28px;
-  height: 28px;
-  border: none;
-  background: transparent;
-  color: var(--color-stone-400);
+  gap: 8px;
+  min-height: 104px;
+  padding: 14px 16px 14px 10px;
+  border-radius: 18px;
+  border: 1px solid #E4E7EB;
   cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  transition: all 0.15s;
-  opacity: 0;
-  z-index: 2;
+  transition: all var(--transition-fast);
+  box-shadow: 0 2px 6px rgba(16, 18, 22, 0.04);
+  overflow: hidden;
+  isolation: isolate;
 
   &:hover {
-    background: #fef2f2;
-    color: var(--color-error);
+    border-color: #D3D8DE;
+    box-shadow: 0 8px 18px rgba(16, 18, 22, 0.10);
+    transform: translateY(-2px);
+  }
+
+  &.selected {
+    border-color: var(--color-stone-500);
+    box-shadow: 0 6px 16px rgba(16, 18, 22, 0.10);
+  }
+
+  // 来源差异化背景：实时语音会议（蓝色系 + 声波）
+  &.source-realtime {
+    background: linear-gradient(135deg, #F8FBFF 0%, #EDF3FD 55%, #DFE9F9 100%);
+    border-color: #D5E1F3;
+
+    .card-bg::before {
+      background: radial-gradient(circle, rgba(59, 130, 227, 0.15) 0%, rgba(59, 130, 227, 0) 68%);
+    }
+
+    .card-bg-doc--realtime {
+      background: linear-gradient(160deg, #FFFFFF 0%, #EDF3FE 100%);
+      border-color: #D4E0F4;
+    }
+
+    .card-bg-wave i { background: #8FB4EE; }
+  }
+
+  // 来源差异化背景：文件上传识别（绿色系 + 文件纸张造型）
+  &.source-upload {
+    background: linear-gradient(135deg, #F8FDFA 0%, #ECF7F0 55%, #DEF0E6 100%);
+    border-color: #D3E8DC;
+
+    .card-bg::before {
+      background: radial-gradient(circle, rgba(16, 185, 129, 0.14) 0%, rgba(16, 185, 129, 0) 68%);
+    }
+
+    .card-bg-doc--upload {
+      background: linear-gradient(160deg, #FFFFFF 0%, #EAF6F0 100%);
+      border-color: #CDE3D8;
+    }
+
+    .card-bg-lines b { background: #CFE2D8; }
+    .card-bg-fold { background: #BFDCCD; }
+    .card-bg-file-tag { color: #0B7A55; }
+  }
+
+  &.status-analyzing {
+    .card-bg-wave i { background: #D9B65C; }
+  }
+
+  &.status-error {
+    .card-bg-wave i { background: #E5A3A3; }
   }
 }
 
-.meeting-card:hover .card-delete-btn {
-  opacity: 1;
-}
+// ---------------- 卡片背景装饰 ----------------
+.card-bg {
+  position: absolute;
+  right: -2px;
+  bottom: -8px;
+  width: 132px;
+  height: 100px;
+  z-index: 0;
+  pointer-events: none;
 
-.card-type-badge {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-
-  .status-dot {
-    width: 7px;
-    height: 7px;
+  &::before {
+    content: '';
+    position: absolute;
+    right: 8px;
+    top: 0;
+    width: 100px;
+    height: 100px;
     border-radius: 50%;
   }
 }
 
-.type-finish {
-  background: #ecfdf5;
-  color: #065f46;
-  .status-dot {
-    background: var(--color-success);
+// 实时语音：斜放的语音条卡片；文件识别：带折角的纸张文件
+.card-bg-doc {
+  position: absolute;
+  right: -6px;
+  bottom: -12px;
+  width: 88px;
+  height: 78px;
+  border-radius: 13px;
+  border: 1px solid #E4E7EB;
+  box-shadow: 0 8px 16px rgba(16, 18, 22, 0.07);
+  box-sizing: border-box;
+}
+
+.card-bg-doc--realtime {
+  transform: rotate(-5deg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.card-bg-doc--upload {
+  right: -4px;
+  bottom: -10px;
+  width: 78px;
+  height: 88px;
+  border-radius: 10px;
+  transform: rotate(4deg);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 12px 14px;
+  overflow: hidden;
+}
+
+.card-bg-fold {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 24px;
+  height: 24px;
+  border-bottom-left-radius: 8px;
+}
+
+.card-bg-file-tag {
+  font-family: var(--font-body);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1;
+}
+
+// 文件识别背后再叠一张纸张，强化“文件”意象
+.card-bg-sheet {
+  position: absolute;
+  right: 34px;
+  bottom: 2px;
+  width: 58px;
+  height: 70px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px solid #CFE3D8;
+  transform: rotate(-7deg);
+  z-index: -1;
+}
+
+.card-bg-wave {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  width: 100%;
+  transform: translateY(-3px);
+
+  i {
+    display: block;
+    width: 4px;
+    border-radius: 2px;
+
+    &:nth-child(1) { height: 8px; }
+    &:nth-child(2) { height: 15px; }
+    &:nth-child(3) { height: 22px; }
+    &:nth-child(4) { height: 13px; }
+    &:nth-child(5) { height: 9px; }
   }
 }
 
-.type-analyzing {
-  background: #fff8e1;
-  color: #f57f17;
-  .status-dot {
-    background: var(--color-warning);
-    animation: pulse 1.5s infinite;
+.card-bg-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+
+  b {
+    display: block;
+    height: 4px;
+    border-radius: 3px;
+
+    &.short {
+      width: 55%;
+    }
   }
 }
 
-.type-error {
-  background: #fef2f2;
-  color: #991b1b;
-  .status-dot {
-    background: var(--color-error);
+.card-check {
+  position: relative;
+  z-index: 2;
+  width: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+
+.meeting-card:hover .card-check,
+.selection-mode .meeting-card .card-check {
+  opacity: 1;
+}
+
+.check-circle {
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  border: 1.5px solid #B9BFC7;
+  background: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #FFFFFF;
+  transition: all var(--transition-fast);
+
+  &:hover {
+    border-color: var(--color-stone-500);
+  }
+
+  &.checked {
+    background: var(--color-stone-900);
+    border-color: var(--color-stone-900);
   }
 }
 
-.type-active {
-  background: #eff6ff;
-  color: var(--color-info);
-  .status-dot {
-    background: var(--color-info);
+.card-body {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-width: 0;
+  padding-right: 74px;
+}
+
+.card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.card-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+
+  &.icon-realtime {
+    background: #E1ECFC;
+    color: #3B72D9;
+  }
+
+  &.icon-upload {
+    background: #DDF3E8;
+    color: #0E9F6E;
   }
 }
 
 .card-title {
-  font-size: 16px;
+  font-family: var(--font-body);
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--color-stone-900);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-text {
+  font-size: 13px;
   font-weight: 600;
-  color: var(--color-stone-800);
-  margin-bottom: 8px;
-  line-height: 1.4;
+  flex-shrink: 0;
+
+  &.text-active { color: var(--color-error); }
+  &.text-analyzing { color: #B45309; }
+  &.text-error { color: var(--color-error); }
 }
 
 .card-meta {
   display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  font-size: 13px;
-  color: var(--color-stone-500);
-  margin-bottom: 12px;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 15px;
+  font-weight: 500;
+  color: #4B535E;
+  white-space: nowrap;
 }
 
-.card-meta-item {
+.meta-item {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
-.card-footer {
-  padding-top: 16px;
-  border-top: 1px solid var(--color-stone-100);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
+.meta-sep {
+  width: 1px;
+  height: 12px;
+  background: #C5CAD1;
 }
 
-// 状态徽章
-.status-badge {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 5px 10px;
-  border-radius: 20px;
-
-  .status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-  }
+.card-menu-wrap {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 3;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
 }
 
-.status-finish {
-  background: #ecfdf5;
-  color: #065f46;
-  .status-dot {
-    background: var(--color-success);
-  }
+.meeting-card:hover .card-menu-wrap {
+  opacity: 1;
 }
 
-.status-analyzing {
-  background: #fff8e1;
-  color: #f57f17;
-  .status-dot {
-    background: var(--color-warning);
-    animation: pulse 1.5s infinite;
-  }
+.selection-mode .card-menu-wrap {
+  opacity: 1;
 }
 
-.status-error {
-  background: #fef2f2;
-  color: #991b1b;
-  .status-dot {
-    background: var(--color-error);
-  }
+.selection-mode .card-menu-btn {
+  cursor: not-allowed;
+  opacity: 0.35;
 }
 
-.status-active {
-  background: #eff6ff;
-  color: var(--color-info);
-  .status-dot {
-    background: var(--color-info);
-  }
-}
-
-// 未生成纪要徽章
-.no-summary-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 600;
+.card-menu-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.7);
+  backdrop-filter: blur(6px);
   color: var(--color-stone-500);
-  background: var(--color-stone-100);
-  padding: 4px 8px;
-  border-radius: 12px;
-}
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s;
 
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
+  &:hover:not(:disabled) {
+    background: #FFFFFF;
+    border-color: var(--color-stone-200);
+    color: var(--color-stone-800);
   }
-  50% {
+
+  &:disabled {
+    cursor: not-allowed;
     opacity: 0.4;
   }
 }
 
-// ---- 分页 ----
-.pagination-wrapper {
+.card-menu {
+  position: fixed;
+  z-index: 2000;
+  min-width: 132px;
+  padding: 6px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
   display: flex;
-  justify-content: center;
-  margin-top: 32px;
-  padding: 16px 0;
+  flex-direction: column;
+  gap: 2px;
 }
 
-// ---- 空状态 ----
+.card-menu-item {
+  padding: 9px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  font-size: 14px;
+  color: var(--color-stone-700);
+  font-family: var(--font-body);
+  cursor: pointer;
+  transition: background 0.15s;
+
+  &:hover {
+    background: var(--color-stone-100);
+  }
+
+  &.danger {
+    color: var(--color-error);
+
+    &:hover { background: #FEF2F2; }
+  }
+}
+
+.skeleton-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.skeleton-card {
+  background: #FFFFFF;
+  border-radius: 18px;
+  padding: 20px;
+  border: 1px solid #E4E7EB;
+}
+
 .empty-state {
   text-align: center;
-  padding: 60px 20px;
+  padding: 56px 20px;
   color: var(--color-stone-400);
 }
 
-.empty-state-icon {
-  font-size: 48px;
-  margin-bottom: 16px;
-  opacity: 0.6;
+.empty-icon {
+  width: 68px;
+  height: 68px;
+  margin: 0 auto 14px;
+  border-radius: 20px;
+  background: var(--color-stone-100);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-stone-400);
 }
 
 .empty-state h3 {
-  font-size: 18px;
+  font-family: var(--font-body);
+  font-size: 16px;
+  font-weight: 600;
   color: var(--color-stone-600);
-  margin-bottom: 8px;
-  font-family: var(--font-display);
+  margin-bottom: 6px;
 }
 
 .empty-state p {
   font-size: 14px;
-  margin-bottom: 20px;
 }
 
 // ============================================================
-// 响应式 — 参照 design/mockups/mobile-responsive/index.html 设计
-// 断点：sm ≤640px 手机 / md ≤768px 平板（max-width 语义）
+// 总数与分页
 // ============================================================
-
-// ---- 移动端英雄区（默认隐藏） ----
-.mobile-hero {
-  display: none;
+.list-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 18px;
+  padding: 0 4px;
 }
 
-// ---- 会议卡片头像（默认隐藏，小屏显示） ----
-.card-avatar {
-  display: none;
+.total-text {
+  font-size: 14px;
+  color: var(--color-stone-500);
 }
 
-@include respond-to(md) {
-  .dashboard {
-    padding: $space-4;
-  }
-
-  // 统计卡：单行4列紧凑样式（设计规范）
-  .stats-row {
-    grid-template-columns: repeat(4, 1fr);
-    gap: $space-2;
-    margin-bottom: $space-6;
-  }
-
-  .stat-card {
-    padding: $space-3 $space-2;
-    border-radius: $radius-md;
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    aspect-ratio: 1 / 1;
-
-    &:hover {
-      transform: none;
-      box-shadow: none;
-    }
-  }
-
-  .stat-icon {
-    display: none;
-  }
-
-  .stat-value {
-    font-family: var(--font-mono);
-    font-size: var(--text-xl);
-    font-weight: 700;
-    line-height: 1;
-    margin-bottom: 0;
-  }
-
-  .stat-label {
-    font-size: 10px;
-    white-space: nowrap;
-  }
-
-  .page-header {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 16px;
-  }
+// ============================================================
+// 底部多选操作区
+// ============================================================
+.selection-bar {
+  position: fixed;
+  left: calc(244px + (100vw - 252px - 980px) / 2 + 32px);
+  bottom: 22px;
+  width: min(916px, calc(100vw - 252px - 64px));
+  background: #FFFFFF;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+  padding: 12px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  z-index: 60;
 }
 
-@include respond-to(sm) {
-  .dashboard {
-    padding: 0;
-    max-width: none;
-  }
+.selection-info {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--color-stone-700);
+  white-space: nowrap;
+}
 
-  // ---- 页头 → 移动端英雄区 ----
-  .page-header.desktop-only {
-    display: none;
-  }
+.selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 
-  .mobile-hero {
-    display: block;
-    background: linear-gradient(160deg, var(--color-amber-50) 0%, var(--color-stone-50) 100%);
-    padding: $space-6 $space-4;
-    border-bottom: 1px solid var(--color-stone-100);
-  }
+.sel-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 14px;
+  min-width: 56px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-stone-600);
+  font-size: 13px;
+  font-family: var(--font-body);
+  cursor: pointer;
+  transition: all 0.15s;
 
-  .dashboard-greeting {
-    font-family: var(--font-display);
-    font-size: var(--text-2xl);
-    font-weight: 700;
+  &:hover {
+    background: var(--color-stone-100);
     color: var(--color-stone-900);
-    line-height: 1.3;
-
-    span {
-      color: var(--color-amber-500);
-    }
   }
 
-  .dashboard-subtitle {
-    font-size: var(--text-sm);
-    color: var(--color-stone-500);
-    margin-top: 4px;
-  }
-
-  .dashboard-quick-actions {
-    display: flex;
-    gap: $space-2;
-    margin-top: $space-4;
-    overflow-x: auto;
-    @include scroll-x;
-  }
-
-  .quick-action-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 10px 18px;
-    border-radius: $radius-full;
-    font-size: var(--text-sm);
-    font-weight: 600;
-    font-family: var(--font-body);
-    cursor: pointer;
-    border: none;
-    min-height: 44px;
-    white-space: nowrap;
-    flex-shrink: 0;
-    transition: all var(--transition-fast);
-
-    &:active {
-      transform: scale(0.97);
-    }
-
-    &:disabled {
-      opacity: 0.5;
-    }
-  }
-
-  .quick-action-upload {
-    display: inline-flex;
-    flex-shrink: 0;
-  }
-
-  .quick-action-primary {
-    background: var(--color-amber-400);
-    color: var(--color-stone-900);
-    box-shadow: 0 2px 8px rgba(245, 180, 0, 0.25);
-
-    &:active {
-      background: var(--color-amber-500);
-    }
-  }
-
-  .quick-action-secondary {
-    background: white;
-    color: var(--color-stone-700);
-    border: 1.5px solid var(--color-stone-200);
-
-    &:active {
-      background: var(--color-stone-100);
-    }
-  }
-
-  // ---- 统计卡 ----
-  .stats-row {
-    padding: 0 $space-4;
-    margin-top: $space-4;
-    margin-bottom: $space-2;
-    gap: $space-2;
-  }
-
-  // ---- 列表区 ----
-  .meeting-list {
-    padding: 0 $space-4;
-  }
-
-  .section-header {
-    flex-direction: column;
-    align-items: stretch;
-    gap: $space-2;
-    margin-bottom: $space-3;
-  }
-
-  .title-row {
-    justify-content: space-between;
-    width: 100%;
-  }
-
-  .section-title {
-    font-size: 18px;
-  }
-
-  .search-box {
-    flex: 1;
-    max-width: 220px;
-
-    input {
-      width: 100%;
-    }
-  }
-
-  // 筛选 → 横向滚动胶囊（设计规范 filter-chip）
-  .filter-tabs {
-    display: flex;
-    gap: $space-2;
-    background: transparent;
-    border-radius: 0;
-    padding: 2px 0;
-    @include scroll-x;
-  }
-
-  .filter-tab {
-    flex-shrink: 0;
-    padding: 5px 14px;
-    font-size: var(--text-xs);
-    font-weight: 500;
-    border-radius: $radius-full;
-    border: 1.5px solid var(--color-stone-200);
-    background: white;
-    color: var(--color-stone-600);
-    min-height: 34px;
-    display: flex;
-    align-items: center;
-
-    &.active {
-      background: var(--color-amber-400);
-      color: var(--color-stone-900);
-      border-color: var(--color-amber-400);
-      box-shadow: none;
-    }
-  }
-
-  // ---- 会议卡片 → 移动端列表样式 ----
-  .meeting-grid {
-    grid-template-columns: 1fr;
-    gap: $space-3;
-  }
-
-  .meeting-card {
-    padding: $space-4;
-    @include card-active;
-
-    &:hover {
-      transform: none;
-      box-shadow: none;
-    }
-  }
-
-  // 删除按钮移动端常显（无 hover）
-  .card-delete-btn {
-    opacity: 1;
-  }
-
-  // 状态徽章 → 右上角
-  .card-top {
-    position: absolute;
-    top: 14px;
-    right: 46px;
-    margin-bottom: 0;
-  }
-
-  .card-type-badge {
-    font-size: 10px;
-    padding: 4px 8px;
-  }
-
-  .card-main {
-    display: flex;
-    align-items: flex-start;
-    gap: $space-3;
-  }
-
-  .card-avatar {
-    display: flex;
-    width: 44px;
-    height: 44px;
-    border-radius: $radius-md;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    font-weight: 700;
-    font-size: var(--text-lg);
-    font-family: var(--font-display);
-
-    &.amber {
-      background: var(--color-amber-100);
-      color: var(--color-amber-600);
-    }
-
-    &.stone {
-      background: var(--color-stone-100);
-      color: var(--color-stone-600);
-    }
-  }
-
-  .card-info {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .card-title {
-    font-size: 15px;
-    padding-right: 84px;
-  }
-
-  .card-meta {
-    margin-bottom: 0;
-  }
-
-  .card-footer .status-badge {
-    font-size: 11px;
-    padding: 4px 8px;
-  }
-
-  // 弹窗：移动端禁止拉伸开关
-  .modal-overlay {
-    align-items: flex-end;
-  }
-
-  .modal {
-    border-radius: 20px 20px 0 0;
-    max-width: none;
-    max-height: 90vh;
-    overflow-y: auto;
-  }
-
-  .switch-toggle {
-    flex-shrink: 0;
-    min-width: 50px;
-    min-height: 28px;
-  }
-
-  .switch-dot {
-    width: 22px;
-    height: 22px;
-  }
-
-  .switch-toggle.active .switch-dot {
-    transform: translateX(22px);
+  &.danger:hover {
+    background: #FEF2F2;
+    color: var(--color-error);
   }
 }
 
-// ============================================================
-// 弹窗样式 — 与系统风格保持一致
-// ============================================================
+.sel-bar-enter-active,
+.sel-bar-leave-active {
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
 
-// 遮罩层
+.sel-bar-enter-from,
+.sel-bar-leave-to {
+  opacity: 0;
+  transform: translateY(12px);
+}
+
+// ============================================================
+// 弹窗
+// ============================================================
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.45);
+  background: rgba(16, 18, 22, 0.4);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1487,38 +2348,33 @@ onUnmounted(stopPolling)
   backdrop-filter: blur(3px);
 }
 
-// 弹窗主体
 .modal {
-  background: white;
-  border-radius: 20px;
-  padding: 0;
+  background: #FFFFFF;
+  border-radius: 18px;
   width: 100%;
-  max-width: 480px;
+  max-width: 460px;
   box-shadow: var(--shadow-xl);
-  animation: modalIn 0.25s ease-out;
+  animation: modalIn 0.22s ease-out;
   overflow: hidden;
 
-  &.modal-sm {
-    max-width: 400px;
-  }
+  &.modal-sm { max-width: 400px; }
 }
 
 @keyframes modalIn {
-  from { opacity: 0; transform: scale(0.95) translateY(10px); }
+  from { opacity: 0; transform: scale(0.96) translateY(8px); }
   to { opacity: 1; transform: scale(1) translateY(0); }
 }
 
-// 弹窗头部
 .modal-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 24px 28px 16px;
+  padding: 22px 24px 12px;
 }
 
 .modal-title {
-  font-family: var(--font-display);
-  font-size: 20px;
+  font-family: var(--font-body);
+  font-size: 18px;
   font-weight: 700;
   color: var(--color-stone-800);
 }
@@ -1530,18 +2386,15 @@ onUnmounted(stopPolling)
 }
 
 .modal-close {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border: none;
   background: var(--color-stone-100);
   border-radius: 8px;
   cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   color: var(--color-stone-500);
-  transition: all 0.15s;
   font-size: 14px;
+  transition: all 0.15s;
 
   &:hover {
     background: var(--color-stone-200);
@@ -1549,34 +2402,30 @@ onUnmounted(stopPolling)
   }
 }
 
-// 弹窗内容
 .modal-body {
-  padding: 0 28px 24px;
+  padding: 4px 24px 20px;
 }
 
-// 表单
 .form-group {
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 
-  &:last-child {
-    margin-bottom: 0;
-  }
+  &:last-child { margin-bottom: 0; }
 }
 
 .form-label {
   display: block;
   font-size: 13px;
   font-weight: 600;
-  color: var(--color-stone-700);
+  color: var(--color-stone-600);
   margin-bottom: 8px;
 }
 
 .form-input {
   width: 100%;
-  padding: 12px 16px;
-  border: 1.5px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  font-size: 14px;
+  padding: 11px 14px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 10px;
+  font-size: 15px;
   font-family: var(--font-body);
   color: var(--color-stone-800);
   background: var(--color-stone-50);
@@ -1584,41 +2433,32 @@ onUnmounted(stopPolling)
   transition: all 0.2s;
 
   &:focus {
-    border-color: var(--color-amber-400);
-    background: white;
-    box-shadow: 0 0 0 3px rgba(245, 180, 0, 0.08);
+    border-color: var(--color-stone-500);
+    background: #FFFFFF;
+    box-shadow: 0 0 0 3px rgba(16, 18, 22, 0.05);
   }
 
-  &::placeholder {
-    color: var(--color-stone-400);
-  }
+  &::placeholder { color: var(--color-stone-400); }
 }
 
-// 开关
 .switch-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
 .switch-toggle {
   position: relative;
-  width: 44px;
+  width: 42px;
   height: 24px;
-  min-width: 44px;
-  min-height: 24px;
-  flex-shrink: 0;
-  flex-grow: 0;
   border: none;
   border-radius: 12px;
   background: var(--color-stone-300);
   cursor: pointer;
   transition: background 0.2s;
-  padding: 0;
+  flex-shrink: 0;
 
-  &.active {
-    background: var(--color-amber-400);
-  }
+  &.active { background: var(--color-stone-800); }
 }
 
 .switch-dot {
@@ -1628,36 +2468,32 @@ onUnmounted(stopPolling)
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: white;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  background: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
   transition: transform 0.2s;
 
-  .switch-toggle.active & {
-    transform: translateX(20px);
-  }
+  .switch-toggle.active & { transform: translateX(18px); }
 }
 
 .switch-label {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--color-stone-600);
 }
 
-// 弹窗底部
 .modal-footer {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   justify-content: flex-end;
-  padding: 16px 28px;
+  padding: 14px 24px;
   border-top: 1px solid var(--color-stone-100);
   background: var(--color-stone-50);
 }
 
-// 按钮
 .btn-secondary {
-  padding: 10px 20px;
-  border: 1.5px solid var(--color-stone-200);
-  border-radius: var(--radius-md);
-  background: white;
+  padding: 9px 18px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 9px;
+  background: #FFFFFF;
   color: var(--color-stone-700);
   font-size: 14px;
   font-weight: 500;
@@ -1672,87 +2508,259 @@ onUnmounted(stopPolling)
 }
 
 .btn-primary {
-  padding: 10px 24px;
+  padding: 9px 22px;
   border: none;
-  border-radius: var(--radius-md);
-  background: var(--color-amber-400);
-  color: var(--color-stone-900);
+  border-radius: 9px;
+  background: var(--color-stone-800);
+  color: #FFFFFF;
   font-size: 14px;
   font-weight: 600;
   font-family: var(--font-body);
   cursor: pointer;
-  transition: all 0.2s;
+  transition: all 0.15s;
 
-  &:hover:not(:disabled) {
-    background: var(--color-amber-500);
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(245, 180, 0, 0.25);
-  }
-
-  &:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-    transform: none;
-    box-shadow: none;
-  }
+  &:hover:not(:disabled) { background: var(--color-stone-900); }
+  &:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 
 .btn-danger {
-  padding: 10px 24px;
+  padding: 9px 22px;
   border: none;
-  border-radius: var(--radius-md);
+  border-radius: 9px;
   background: var(--color-error);
-  color: white;
+  color: #FFFFFF;
   font-size: 14px;
   font-weight: 600;
   font-family: var(--font-body);
   cursor: pointer;
-  transition: all 0.2s;
+  transition: all 0.15s;
 
-  &:hover {
-    background: #dc2626;
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(220, 38, 38, 0.25);
-  }
-}
-
-// 加载动画
-.loading-spinner {
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  border: 2px solid rgba(0, 0, 0, 0.1);
-  border-top-color: var(--color-stone-900);
-  border-radius: 50%;
-  animation: spin 0.6s linear infinite;
-  margin-right: 6px;
-  vertical-align: middle;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
-// 删除确认
-.delete-content {
-  text-align: center;
-  padding: 20px 0;
-}
-
-.delete-icon {
-  font-size: 40px;
-  margin-bottom: 12px;
-  opacity: 0.6;
+  &:hover:not(:disabled) { background: #dc2626; }
+  &:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 
 .delete-text {
-  font-size: 14px;
+  font-size: 15px;
   color: var(--color-stone-600);
-  line-height: 1.6;
+  line-height: 1.7;
 }
 
 .delete-name {
   font-weight: 600;
   color: var(--color-stone-800);
+}
+
+// ============================================================
+// 响应式
+// ============================================================
+@include respond-to(md) {
+  .home-page {
+    padding: 22px 20px 120px;
+  }
+
+  .card-list,
+  .skeleton-list {
+    grid-template-columns: 1fr;
+  }
+
+  .hero {
+    padding: 2px 10px 6px 0;
+    min-height: 126px;
+  }
+
+  .hero-mascot {
+    width: 140px;
+    height: 126px;
+  }
+
+  .hero-title {
+    font-size: 23px;
+  }
+
+  .entry-row {
+    gap: 10px;
+  }
+
+  .entry-card {
+    height: 100px;
+    padding-left: 18px;
+  }
+
+  .entry-desc {
+    display: none;
+  }
+
+  .selection-bar {
+    left: 24px;
+    right: 24px;
+    width: auto;
+  }
+}
+
+@include respond-to(sm) {
+  .home-page {
+    padding: 16px 14px 110px;
+  }
+
+  .hero {
+    flex-direction: column;
+    text-align: center;
+    padding: 4px 8px 8px;
+    margin-bottom: 14px;
+    gap: 2px;
+    min-height: 0;
+  }
+
+  .hero-mascot {
+    width: 118px;
+    height: 112px;
+  }
+
+  .hero-text {
+    padding-left: 0;
+  }
+
+  .hero-eyebrow {
+    justify-content: center;
+    font-size: 14px;
+  }
+
+  .hero-title {
+    font-size: 22px;
+    justify-content: center;
+    gap: 4px 10px;
+  }
+
+  .hero-title-accent {
+    font-size: 13.5px;
+  }
+
+  .hero-subtitle {
+    margin: 5px auto 0;
+    max-width: 100%;
+    font-size: 13.5px;
+  }
+
+  .hero-deco {
+    display: none;
+  }
+
+  .meeting-card {
+    min-height: 96px;
+    padding: 12px 12px 12px 8px;
+  }
+
+  .card-body {
+    padding-right: 50px;
+  }
+
+  .card-title {
+    font-size: 16px;
+  }
+
+  .card-meta {
+    font-size: 13px;
+    gap: 7px;
+  }
+
+  .card-icon {
+    width: 32px;
+    height: 32px;
+  }
+
+  .card-bg {
+    width: 100px;
+    height: 86px;
+    right: -8px;
+    bottom: -12px;
+
+    .card-bg-doc {
+      width: 68px;
+      height: 64px;
+    }
+
+    .card-bg-doc--upload {
+      width: 62px;
+      height: 72px;
+      padding: 0 8px 10px;
+    }
+
+    .card-bg-sheet {
+      right: 26px;
+      width: 44px;
+      height: 54px;
+    }
+  }
+
+  .entry-row {
+    grid-template-columns: 1fr;
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+
+  .entry-card {
+    height: 96px;
+    padding-left: 20px;
+  }
+
+  .entry-desc {
+    display: inline;
+  }
+
+  .list-head {
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .list-head-actions {
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  .search-box.expanded {
+    flex: 1;
+
+    .search-input-wrap { width: auto; flex: 1; }
+  }
+
+  .filter-panel {
+    width: min(336px, calc(100vw - 32px));
+    padding: 12px 12px 14px;
+    right: -4px;
+  }
+
+  .filter-options {
+    gap: 5px;
+  }
+
+  .filter-option {
+    padding: 5px 9px;
+    font-size: 12.5px;
+  }
+
+  .card-menu-wrap {
+    opacity: 1;
+  }
+
+  .card-check {
+    opacity: 1;
+  }
+
+  .selection-bar {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    bottom: 74px;
+    width: auto;
+    padding: 10px 12px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .selection-actions {
+    justify-content: space-around;
+  }
 }
 </style>

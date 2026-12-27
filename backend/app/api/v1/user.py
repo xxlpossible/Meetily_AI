@@ -1,5 +1,9 @@
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+from pydantic import field_validator
+from sqlmodel import Field, SQLModel
 
 from app.api.schemas import resp_200
 from app.api.request import PasswordChange, UserProfileUpdate
@@ -11,17 +15,66 @@ from utils.security import verify_password
 
 router = APIRouter(prefix='/user', tags=['user'])
 
+PHONE_PATTERN = re.compile(r"^1[3-9]\d{9}$")
+
+
+class PhoneBindRequest(SQLModel):
+    """绑定/修改手机号请求体"""
+    phone_number: str = Field(..., description="手机号")
+
+    @field_validator("phone_number")
+    @classmethod
+    def validate_phone(cls, v):
+        v = str(v or "").strip()
+        if not PHONE_PATTERN.match(v):
+            raise ValueError("请输入正确的 11 位手机号")
+        return v
+
+
+def mask_phone(phone_number: str | None) -> str:
+    """手机号脱敏：保留前三位与后四位，中间以 **** 替代。"""
+    if not phone_number:
+        return ""
+    digits = re.sub(r"\D", "", phone_number)
+    if len(digits) < 7:
+        return "****"
+    return f"{digits[:3]}****{digits[-4:]}"
+
+
+def _profile_payload(user: User) -> dict:
+    """用户资料响应体：包含脱敏手机号，绝不返回完整号码。"""
+    return {
+        "id": user.id,
+        "username": user.username,
+        "avatar": user.avatar,
+        "phone_number": mask_phone(user.phone_number),
+        "phone_bound": bool(user.phone_number),
+    }
+
 
 @router.get('/profile', summary="获取当前用户信息")
 async def get_my_profile(
     current_user: User = Depends(get_current_user)
 ):
-    """获取当前登录用户的资料（用户名、头像等）。"""
-    return resp_200(data={
-        "id": current_user.id,
-        "username": current_user.username,
-        "avatar": current_user.avatar,
-    })
+    """获取当前登录用户的资料（用户名、头像、脱敏手机号等）。"""
+    return resp_200(data=_profile_payload(current_user))
+
+
+@router.put('/phone', summary="绑定/修改手机号")
+async def update_my_phone(
+    body: PhoneBindRequest,
+    current_user: User = Depends(get_current_user)
+):
+    """绑定或修改当前用户的手机号，返回脱敏后的手机号。"""
+    updated = UserDao.update_profile(
+        user_id=current_user.id,
+        username=None,
+        avatar=None,
+        phone_number=body.phone_number,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return resp_200(data=_profile_payload(updated), message="手机号已更新")
 
 
 @router.put('/profile', summary="更新用户资料（用户名）")
@@ -31,11 +84,7 @@ async def update_my_profile(
 ):
     """更新当前用户的用户名。头像请使用 POST /user/avatar 单独上传。"""
     if body.username is None or body.username == current_user.username:
-        return resp_200(data={
-            "id": current_user.id,
-            "username": current_user.username,
-            "avatar": current_user.avatar,
-        }, message="资料更新成功")
+        return resp_200(data=_profile_payload(current_user), message="资料更新成功")
 
     # 修改用户名前，校验是否与其他用户冲突
     existing = UserDao.get_by_username(body.username)
@@ -50,11 +99,7 @@ async def update_my_profile(
     if not updated:
         raise HTTPException(status_code=404, detail="用户不存在")
 
-    return resp_200(data={
-        "id": updated.id,
-        "username": updated.username,
-        "avatar": updated.avatar,
-    }, message="资料更新成功")
+    return resp_200(data=_profile_payload(updated), message="资料更新成功")
 
 
 @router.post('/avatar', summary="上传头像")
@@ -100,11 +145,7 @@ async def upload_my_avatar(
         if old_key:
             oss_client.delete_file(key=old_key)
 
-    return resp_200(data={
-        "id": updated.id,
-        "username": updated.username,
-        "avatar": updated.avatar,
-    }, message="头像上传成功")
+    return resp_200(data=_profile_payload(updated), message="头像上传成功")
 
 
 @router.put('/password', summary="修改密码")
