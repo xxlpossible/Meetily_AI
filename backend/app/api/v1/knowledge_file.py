@@ -12,9 +12,10 @@ from core.database.models.user import User
 from task.tasks import parse_knowledge_file
 from app.api.deps import get_current_user
 from services.document_service import get_knowledge_type, get_supported_extensions
-from rag.embedding import db_manager
+from services.kb_indexing_service import KbIndexingService
 
 router = APIRouter(prefix='/knowledge', tags=['knowledge'])
+_kb_indexing = KbIndexingService()
 
 # 支持的文件类型白名单（扩展名不含点），从 markitdown_converter 动态获取，保持单一数据源
 SUPPORTED_SUFFIXES = {ext.lstrip(".") for ext in get_supported_extensions()}
@@ -56,20 +57,13 @@ def _ensure_knowledge(knowledge_id: str, user: User) -> str:
         return knowledge_id
     # 查不到，判断是不存在还是无权
     if KnowledgeDao.get_by_id_raw(k_id=knowledge_id) is None:
-        # 不存在，创建知识库
+        # 不存在，创建知识库（不再预建 Chroma 集合：统一写入 kb_chunks）
         KnowledgeDao.add(Knowledge(
             id=knowledge_id,
             name=knowledge_id,
             creater=user.id,
             accept_users=[],
         ))
-        # 在 Chroma 中创建知识库对应的向量集合
-        try:
-            collection_name = f"collection_kb_{knowledge_id}"
-            db_manager.get_or_create_collection(name=collection_name)
-            logger.info(f"知识库向量集合创建成功，集合名称：{collection_name}")
-        except Exception:
-            logger.error("知识库向量集合创建失败", exc_info=True)
         return knowledge_id
     # 存在但无权
     raise HTTPException(status_code=403, detail="无权访问该知识库")
@@ -233,13 +227,9 @@ async def get_file_chunks(
 ):
     _check_knowledge_permission(knowledge_id, current_user)
     try:
-        results = db_manager.get_by_file_id_and_knowledge_id(
-            file_id=file_id, knowledge_id=knowledge_id
-        )
+        chunks = _kb_indexing.get_file_chunks(knowledge_id=knowledge_id, file_id=file_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"查询向量库失败: {e}")
-
-    chunks = results.get("documents") or []
 
     if not chunks:
         raise HTTPException(status_code=404, detail=f"未找到 file_id={file_id} 的文档片段")
@@ -254,23 +244,18 @@ async def delete_file(
     current_user: User = Depends(get_current_user),
 ):
     _check_knowledge_permission(knowledge_id, current_user)
-    # 1. 先查询文件是否存在（需要获取 knowledge_id 来定位集合）
+    # 1. 先查询文件是否存在
     knowledge_file = KnowledgeFileDao.get_by_id(file_id=file_id)
     if not knowledge_file:
         raise HTTPException(status_code=404, detail="文件不存在或已被删除")
 
     try:
-        # 2. 从 ChromaDB 删除向量
-        db_manager.delete_by_file_id(
-            knowledge_id=knowledge_id,
-            file_id=file_id
-        )
+        # 2. 从统一集合 kb_chunks 删除该文件的父子块（where knowledge_id + file_id）
+        _kb_indexing.delete_file(knowledge_id=knowledge_id, file_id=file_id)
     except Exception as e:
-        # 向量库删除失败，是否回滚？通常建议报错并阻止 SQL 删除，或者记录日志
         raise HTTPException(status_code=500, detail=f"删除向量数据失败: {e}")
 
     # 3. 从 SQL 数据库删除文件记录
-    # 假设你的 DAO 有 delete 方法
     knowledge_file.del_flag = -1
     KnowledgeFileDao.update(knowledge_file)
 

@@ -1,19 +1,33 @@
 <script setup lang="ts">
 // ============================================================
-// MeetingRoomChat — 会议进行中 AI 对话
-// 基于当前实时转写上下文回答（后端 /chat/temp/question 流式接口）
-// 支持选择知识库；会议内不允许新建对话
+// MeetingRoomChat — 会议进行中 AI 对话（scope = meeting_live）
+// - 仅使用当前会议的"会中默认会话"（每用户每会议唯一，无新建会话）
+// - 对话信息源：本会议实时转录（后端读取最近 20 句）+ 所选知识库
+// - 后端 /chat/temp/question（NDJSON 流，持久化默认会话）
+// - 支持知识库选择、深度思考开关、停止生成、错误重试、引用来源展示
 // ============================================================
-import { ref, computed, nextTick, watch, onUnmounted } from 'vue'
+import { ref, computed, nextTick, watch, onMounted, onUnmounted } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { knowledgeApi } from '@/api'
-import type { KnowledgeItem } from '@/api/types'
+import { chatApi, knowledgeApi } from '@/api'
+import { generateChatSessionId } from '@/api/modules/chat'
+import type { ChatSession, ChatSource, KnowledgeItem } from '@/api/types'
+import { useMeetingStore } from '@/stores'
 import { useTempChat } from '@/composables/useTempChat'
+import ChatSourcesBlock from '@/components/ChatSourcesBlock.vue'
 import { renderMarkdown } from '@/utils/markdown'
 
+// 兼容旧调用方传入的 context（不再用于请求，后端直接读取实时转录）
+// enable-thinking：由父组件（会议页头部右上角）控制的深度思考开关，双向同步
 const props = defineProps<{
-  /** 当前实时转写上下文（最终转写文本拼接） */
-  context: string
+  context?: string
+  enableThinking?: boolean
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:enableThinking', value: boolean): void
+  (e: 'thinking-change', value: boolean): void
+  (e: 'streaming-change', value: boolean): void
 }>()
 
 interface ChatMsg {
@@ -21,15 +35,32 @@ interface ChatMsg {
   content: string
   time: string
   streaming?: boolean
+  sources?: ChatSource[]
 }
 
-const { streaming, ask, abort } = useTempChat()
+const route = useRoute()
+const meetingStore = useMeetingStore()
+const { streaming, sessionId: defaultSessionId, ask, abort } = useTempChat()
+
+// 当前会议 ID：优先路由参数，回退 meeting store
+const meetingId = computed(() => {
+  const fromRoute = route.params.meetingId
+  if (typeof fromRoute === 'string' && fromRoute) return fromRoute
+  return meetingStore.currentMeetingId || ''
+})
 
 const messages = ref<ChatMsg[]>([])
 const inputText = ref('')
 const scrollRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
 const retryQuestion = ref<string | null>(null)
+/** 重试时复用上次的 clientMsgId，避免后端重复落库用户消息 */
+const retryClientMsgId = ref<string | null>(null)
+/** 当前会中默认会话 ID（服务端返回的实际会话 ID 优先） */
+const activeSessionId = ref<string | null>(null)
+/** 思考开关（默认关闭；会中默认会话持久化；与父组件双向同步） */
+const enableThinking = ref(false)
+const historyLoading = ref(false)
 
 // ---- 知识库选择 ----
 const selectedKnowledgeIds = ref<string[]>([])
@@ -83,6 +114,87 @@ watch(
   scrollToBottom,
 )
 
+// ---- 会中默认会话加载 ----
+async function ensureKnowledgeMeta() {
+  const missing = selectedKnowledgeIds.value.filter((id) => !knowledgeMetaMap.value[id])
+  if (missing.length === 0) return
+  try {
+    const data = await knowledgeApi.list(1, 100)
+    ;(data.items || []).forEach((k) => {
+      if (missing.includes(k.id)) knowledgeMetaMap.value[k.id] = k
+    })
+  } catch {
+    // 补全失败时标签回退显示为知识库 ID
+  }
+}
+
+/** 加载当前会议的会中默认会话（含历史消息、知识库、思考开关） */
+async function restoreDefaultLiveSession() {
+  const mid = meetingId.value
+  if (!mid) return
+  historyLoading.value = true
+  try {
+    const data = await chatApi.getSessionList(1, 20, { scope: 'meeting_live', meeting_id: mid })
+    const session: ChatSession | undefined = (data.items || []).find((s) => s.is_default)
+    if (!session) return
+    activeSessionId.value = session.session_id
+    defaultSessionId.value = session.session_id
+    syncThinking(!!session.enable_thinking)
+    selectedKnowledgeIds.value = [...(session.knowledge_ids || [])]
+    await ensureKnowledgeMeta()
+    const history = await chatApi.getChatList(session.session_id, 1, 100)
+    messages.value = (history.items || []).map((item) => ({
+      role: item.role,
+      content: item.content,
+      time: item.create_time || formatTime(),
+      sources: item.sources || [],
+    }))
+    scrollToBottom()
+  } catch {
+    // 加载失败时保持空白会话（首次提问时后端自动创建默认会话）
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+// ---- 思考开关（输入栏内按钮触发；变更后同步给父组件并持久化到默认会话） ----
+function syncThinking(value: boolean) {
+  enableThinking.value = value
+  emit('update:enableThinking', value)
+  emit('thinking-change', value)
+}
+
+async function handleToggleThinking(value: boolean) {
+  const sid = activeSessionId.value
+  if (!sid) return
+  try {
+    await chatApi.updateSession({ session_id: sid, enable_thinking: value })
+  } catch (e: any) {
+    syncThinking(!value)
+    ElMessage.error(e?.message || '思考开关保存失败')
+  }
+}
+
+/** 输入栏深度思考按钮：本地切换并持久化 */
+function toggleThinking() {
+  if (streaming.value) return
+  const next = !enableThinking.value
+  syncThinking(next)
+  void handleToggleThinking(next)
+}
+
+// 父组件显式传入的 enableThinking 变化时同步到本地（本地点击已经通过 syncThinking 同步，这里避免重复持久化）
+watch(
+  () => props.enableThinking,
+  (val) => {
+    if (typeof val !== 'boolean' || val === enableThinking.value) return
+    enableThinking.value = val
+  },
+)
+
+// 流式状态同步给父组件（用于禁用相关按钮等）
+watch(streaming, (val) => emit('streaming-change', !!val))
+
 // ---- 知识库弹窗 ----
 async function loadKnowledgeOptions() {
   kbLoading.value = true
@@ -129,6 +241,10 @@ function handleKbPageChange(page: number) {
 function toggleDraftKnowledge(id: string) {
   const idx = draftKnowledgeIds.value.indexOf(id)
   if (idx === -1) {
+    if (draftKnowledgeIds.value.length >= 5) {
+      ElMessage.warning('最多只能选择 5 个知识库')
+      return
+    }
     draftKnowledgeIds.value.push(id)
     const found = kbOptions.value.find((k) => k.id === id)
     if (found) knowledgeMetaMap.value[id] = found
@@ -161,9 +277,15 @@ watch(kbModalOpen, (val) => {
   else document.removeEventListener('keydown', handleKbKeydown)
 })
 
-async function sendMessage(questionOverride?: string) {
+async function sendMessage(questionOverride?: string, reusedClientMsgId?: string) {
   const question = (questionOverride ?? inputText.value).trim()
+  const clientMsgId = reusedClientMsgId
   if (!question || streaming.value) return
+  const mid = meetingId.value
+  if (!mid) {
+    ElMessage.error('未获取到当前会议ID')
+    return
+  }
 
   messages.value.push({
     role: 'user',
@@ -175,32 +297,37 @@ async function sendMessage(questionOverride?: string) {
     content: '',
     time: formatTime(),
     streaming: true,
+    sources: [],
   })
   if (questionOverride === undefined) inputText.value = ''
   retryQuestion.value = null
 
   const aiMsg = messages.value[messages.value.length - 1]
 
-  // 历史对话按 [user, assistant, ...] 扁平字符串传给后端
-  const history: string[] = []
-  for (const m of messages.value.slice(0, -2)) {
-    history.push(m.content)
-  }
-
-  await ask(
-    props.context || '（暂无实时转写内容）',
+  const clientMsgIdRef = clientMsgId || `cm_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+  const result = await ask({
+    meetingId: mid,
     question,
-    history,
-    (token) => {
+    knowledgeIds: [...selectedKnowledgeIds.value],
+    // 尚未拿到服务端默认会话 ID 时传前端生成 id，由服务端首行 session 事件回传实际 ID
+    sessionId: activeSessionId.value || generateChatSessionId(),
+    enableThinking: enableThinking.value,
+    clientMsgId: clientMsgIdRef,
+    onSession: (sid) => {
+      activeSessionId.value = sid
+      defaultSessionId.value = sid
+    },
+    onToken: (token) => {
       aiMsg.content += token
     },
-    () => {
+    onDone: (sources) => {
       aiMsg.streaming = false
+      if (sources && sources.length > 0) aiMsg.sources = sources
       if (!aiMsg.content.trim()) {
         aiMsg.content = '（未获取到回复内容）'
       }
     },
-    (message) => {
+    onError: (message) => {
       aiMsg.streaming = false
       if (!aiMsg.content.trim()) {
         // 无任何输出的失败气泡移除，便于重试
@@ -208,10 +335,13 @@ async function sendMessage(questionOverride?: string) {
         if (idx !== -1) messages.value.splice(idx, 1)
       }
       retryQuestion.value = question
+      retryClientMsgId.value = clientMsgIdRef
       ElMessage.error(message)
     },
-    [...selectedKnowledgeIds.value],
-  )
+  })
+  if (result.sources.length > 0 && !aiMsg.sources?.length) {
+    aiMsg.sources = result.sources
+  }
 }
 
 function handleQuickQuestion(question: string) {
@@ -222,13 +352,15 @@ function handleQuickQuestion(question: string) {
 function retryLast() {
   if (!retryQuestion.value || streaming.value) return
   const q = retryQuestion.value
+  const reusedId = retryClientMsgId.value || undefined
   // 移除上一轮失败后残留的用户消息（若最后一条仍是该问题）
   const last = messages.value[messages.value.length - 1]
   if (last && last.role === 'user' && last.content === q) {
     messages.value.pop()
   }
   retryQuestion.value = null
-  void sendMessage(q)
+  retryClientMsgId.value = null
+  void sendMessage(q, reusedId)
 }
 
 function stopStream() {
@@ -238,6 +370,10 @@ function stopStream() {
     last.streaming = false
   }
 }
+
+onMounted(() => {
+  void restoreDefaultLiveSession()
+})
 
 onUnmounted(() => {
   abort()
@@ -260,7 +396,7 @@ onUnmounted(() => {
           </svg>
         </div>
         <p class="rc-welcome-title">Hi 我是你的AI助手小析</p>
-        <p class="rc-welcome-desc">可以随时问我当前会议的讨论内容</p>
+        <p class="rc-welcome-desc">{{ historyLoading ? '正在加载会中对话记录...' : '可以随时问我当前会议的讨论内容' }}</p>
       </div>
 
       <div
@@ -281,7 +417,11 @@ onUnmounted(() => {
             v-html="renderMarkdown(msg.content)"
           />
           <div v-else class="rc-bubble">{{ msg.content }}</div>
-          <div class="rc-msg-meta">{{ msg.time }}</div>
+          <ChatSourcesBlock
+            v-if="msg.role === 'assistant' && (msg.sources?.length || 0) > 0"
+            :sources="msg.sources"
+            compact
+          />
         </div>
       </div>
 
@@ -337,6 +477,21 @@ onUnmounted(() => {
               <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
             </svg>
             <span v-if="kbCount > 0" class="rc-kb-badge">{{ kbCount }}</span>
+          </button>
+          <!-- 深度思考开关（位于输入栏右侧、发送按钮左侧） -->
+          <button
+            type="button"
+            class="rc-thinking-btn"
+            :class="{ active: enableThinking }"
+            :disabled="streaming"
+            :title="enableThinking ? '深度思考已开启（回答更深入，但首字会更慢）' : '开启深度思考'"
+            aria-label="深度思考"
+            @click="toggleThinking"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18h6M10 21h4" />
+              <path d="M12 3a6 6 0 0 0-3.5 10.9c.6.45 1 1.15 1 1.9V16h5v-.2c0-.75.4-1.45 1-1.9A6 6 0 0 0 12 3z" />
+            </svg>
           </button>
           <button
             v-if="streaming"
@@ -623,15 +778,6 @@ onUnmounted(() => {
   51%, 100% { opacity: 0; }
 }
 
-.rc-msg-meta {
-  font-size: 11px;
-  color: var(--color-stone-400);
-  margin-top: 4px;
-  padding: 0 3px;
-
-  .user & { text-align: right; }
-}
-
 .rc-retry {
   display: flex;
   align-items: center;
@@ -777,6 +923,36 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+// 深度思考开关（位于输入栏内、发送按钮左侧）
+.rc-thinking-btn {
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-stone-500);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
+  }
+
+  &.active {
+    background: #EEF2FF;
+    color: #4338CA;
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
 }
 
 .rc-kb-btn {
@@ -1103,4 +1279,6 @@ onUnmounted(() => {
     &:hover { background: #1D4ED8; }
   }
 }
+
+// 深度思考开关位于 AI 对话区输入栏内、发送按钮左侧（rc-thinking-btn）
 </style>

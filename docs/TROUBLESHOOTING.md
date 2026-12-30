@@ -2,6 +2,8 @@
 
 本文档记录了项目实际部署过程中遇到的各类问题和解决方案，供后续排查参考。
 
+> **当前生产配置**：正式域名 `meeting.meetilyai.cn`（旧根域/www 已弃用），数据库 `meetily_db`，Celery 使用 `--pool=threads --concurrency=2`。本文中的历史命令示例（如 eventlet 池、旧域名场景）保留原始排障记录，不代表当前配置；`turn.meetilyai.cn` 仍为合法 TURN 域名。
+
 ---
 
 ## 目录
@@ -2000,7 +2002,7 @@ PCM 时长（秒）= 文件字节数 / (16000 × 2)
 - ASR 回调：`backend/services/meeting_callback.py`
 - 转录历史抽象：`backend/core/transcript_history.py`
 - 转录数据模型：`backend/core/database/models/meeting_transcript.py`
-- 数据库初始化 SQL：`backend/sql/graduation_db.sql`
+- 数据库初始化 SQL：`backend/sql/meetily_db.sql`
 - MySQL/Redis 适配器装配：`backend/main.py`
 
 修复后的主链路如下：

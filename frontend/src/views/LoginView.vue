@@ -90,17 +90,17 @@ async function handleRegister() {
           </div>
           <div class="brand-tagline">
             <h1>每一次会议<br />都值得被记住</h1>
-            <p>AI 驱动的会议助手，提供实时转写、智能摘要与知识库检索。</p>
+            <p>Meetily —— 实时会议与问答平台：实时转录、四模板 AI 纪要与会议/知识库问答。</p>
           </div>
           <div class="brand-features">
             <div class="brand-feature">
               <span class="brand-feature-dot"></span> 实时语音转写，支持多人会议
             </div>
             <div class="brand-feature">
-              <span class="brand-feature-dot"></span> AI 自动生成会议摘要与行动项
+              <span class="brand-feature-dot"></span> 四模板 AI 纪要，自动生成决定与行动项
             </div>
             <div class="brand-feature">
-              <span class="brand-feature-dot"></span> 知识库检索，随时查阅会议上下文
+              <span class="brand-feature-dot"></span> 会议与知识库问答，随时检索会议上下文
             </div>
           </div>
         </div>

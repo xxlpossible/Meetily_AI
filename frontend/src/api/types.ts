@@ -69,13 +69,20 @@ export const MeetingStatus = {
   ERROR: -1,           // 会议解析异常
 } as const
 
+/** 会议纪要模板标识（与后端 MinutesTemplate 一致） */
+export type MinutesTemplate = 'drucker' | 'cornell' | 'stakeholder' | 'okr'
+
+/** 纪要生成状态 */
+export type MinutesStatus = 'generating' | 'complete' | 'error'
+
 export interface MeetingItem {
   id: string
   meeting_name: string
   host_user_id: number
   status: number // 0进行中 1结束解析中 2解析完成 -1异常
   task_id: string | null
-  need_summary: boolean | null // 是否需要生成纪要（null 表示旧数据，默认为 true）
+  /** 会议纪要模板 */
+  template: MinutesTemplate
   create_time: string | null
   /** 会议时长（秒） */
   duration_seconds?: number | null
@@ -107,7 +114,7 @@ export interface CreateMeetingData {
   meeting_id: string
   meeting_name: string
   host_user_id: number
-  need_summary: boolean
+  template: MinutesTemplate
 }
 
 export interface JoinMeetingData {
@@ -132,13 +139,12 @@ export interface MeetingIceServersData {
   iceTransportPolicy?: 'all' | 'relay'
 }
 
-// ---- 转写/录音 ----
+// ---- 转写/录音（旧版音频转写列表类型，保留供 audio 模块使用） ----
 export interface TranscriptionItem {
   id: string
   task_name: string | null
   user_ids: number[]
   status: number // 0进行中 1完成 -1失败
-  task_result: any
   file_url: string | null
   create_time: string | null
 }
@@ -161,23 +167,207 @@ export interface MeetingStatusItem {
   status: number
   status_label: string
   task_id: string | null
-  need_summary: boolean | null
+  template: MinutesTemplate
 }
 
 // ---- 会议解析结果 ----
+/** 字词级时间戳 */
+export interface TranscriptWordTimestamp {
+  text: string
+  begin_ms: number
+  end_ms: number
+}
+
+/** 转录句（会议结束后事实源 transcript_segment） */
+export interface TranscriptSegment {
+  sequence: number
+  speaker_id: string | number | null
+  speaker_name: string | null
+  text: string
+  start_ms: number | null
+  end_ms: number | null
+  word_timestamps?: TranscriptWordTimestamp[] | null
+}
+
+/** 纪要结构化内容（四模板 schema 见 backend/agent/minutes/schemas.py） */
+export interface DruckerDecision {
+  decision: string
+  rationale: string
+  evidence_segment_ids: number[]
+}
+
+export interface DruckerActionItem {
+  task: string
+  owner: string | null
+  due_date: string | null
+  priority: 'high' | 'medium' | 'low' | null
+  evidence_segment_ids: number[]
+}
+
+export interface DruckerOpenQuestion {
+  question: string
+  context: string
+  evidence_segment_ids: number[]
+}
+
+export interface DruckerMinutesContent {
+  meeting_purpose: string
+  decisions: DruckerDecision[]
+  action_items: DruckerActionItem[]
+  open_questions: DruckerOpenQuestion[]
+  next_steps: string
+  uncertainties: string[]
+}
+
+export interface CornellCue {
+  cue: string
+  note_refs: number[]
+}
+
+export interface CornellNote {
+  topic: string
+  content: string
+  evidence_segment_ids: number[]
+}
+
+export interface CornellReviewQuestion {
+  question: string
+  answer: string
+  evidence_segment_ids: number[]
+}
+
+export interface CornellMinutesContent {
+  cues: CornellCue[]
+  notes: CornellNote[]
+  summary: string
+  review_questions: CornellReviewQuestion[]
+  uncertainties: string[]
+}
+
+export interface StakeholderProfile {
+  speaker: string
+  role_label: string | null
+  position: string
+  concerns: string[]
+  demands: string[]
+  evidence_segment_ids: number[]
+}
+
+export interface StakeholderAgreement {
+  point: string
+  parties: string[]
+  evidence_segment_ids: number[]
+}
+
+export interface StakeholderView {
+  speaker: string
+  view: string
+  evidence_segment_ids: number[]
+}
+
+export interface StakeholderDisagreement {
+  issue: string
+  views: StakeholderView[]
+  resolution: string | null
+}
+
+export interface StakeholderMinutesContent {
+  stakeholders: StakeholderProfile[]
+  agreements: StakeholderAgreement[]
+  disagreements: StakeholderDisagreement[]
+  uncertainties: string[]
+}
+
+export interface OkrKeyResult {
+  kr: string
+  progress: string
+  confidence: number
+  gap: string
+  next_actions: string[]
+  evidence_segment_ids: number[]
+}
+
+export interface OkrObjective {
+  objective: string
+  key_results: OkrKeyResult[]
+}
+
+export interface OkrRiskBlocker {
+  risk: string
+  impact: string
+  mitigation: string | null
+  evidence_segment_ids: number[]
+}
+
+export interface OkrMinutesContent {
+  objectives: OkrObjective[]
+  risks_blockers: OkrRiskBlocker[]
+  review_notes: string
+  uncertainties: string[]
+}
+
+/** 按模板分发的纪要内容联合类型 */
+export type MinutesContent =
+  | DruckerMinutesContent
+  | CornellMinutesContent
+  | StakeholderMinutesContent
+  | OkrMinutesContent
+
+/** 一条纪要记录 */
+export interface Minutes {
+  id: string
+  meeting_id: string
+  template: MinutesTemplate
+  template_label: string
+  version: number
+  content: Record<string, any> | null
+  status: MinutesStatus
+  is_generating?: boolean
+  error_message: string | null
+  model: string | null
+  create_time: string | null
+  update_time: string | null
+}
+
 export interface MeetingResultData {
   meeting_id: string
   meeting_name: string
   task_id: string
   task_name: string | null
   status: number
-  task_result: any
+  template: MinutesTemplate
+  minutes: Minutes | null
+  segments: TranscriptSegment[]
+  sentences_with_time: string[]
   file_url: string | null
-  realtime_asr_text: string[] | null  // 实时转录文本行列表
-  note: string | null                 // 用户手写笔记
-  need_summary: boolean              // 是否需要生成纪要
+  note: string | null
+  error_message: string | null
   create_time: string | null
   update_time: string | null
+}
+
+// ---- 纪要接口 ----
+export interface MinutesTemplateOption {
+  value: MinutesTemplate
+  label: string
+}
+
+export interface MinutesVersionItem {
+  id: string
+  template: MinutesTemplate
+  template_label: string
+  version: number
+  status: MinutesStatus
+  error_message: string | null
+  create_time: string | null
+}
+
+export interface MeetingMinutesData {
+  meeting_id: string
+  meeting_template: MinutesTemplate
+  templates: MinutesTemplateOption[]
+  current: Minutes | null
+  versions: MinutesVersionItem[]
 }
 
 // ---- 知识库 ----
@@ -257,16 +447,65 @@ export interface UploadFileData {
 
 // ---- AI 对话（Session-based）----
 
+/** 对话场景：global 对话页 / meeting_live 会中 / meeting_minutes 纪要页 */
+export type ChatScope = 'global' | 'meeting_live' | 'meeting_minutes'
+
+/** 引用来源（assistant 消息 sources 项，后端结构化检索结果） */
+export interface ChatSource {
+  source_type: 'meeting_segment' | 'kb_chunk'
+  id: string
+  /** 引用文本摘要（≤240 字符） */
+  text?: string
+  score?: number
+  // —— 会议来源 ——
+  meeting_id?: string
+  segment_id?: number
+  speaker_name?: string
+  start_ms?: number
+  end_ms?: number
+  doc_type?: 'sentence' | 'turn_block' | 'minutes_field' | string
+  block_index?: number
+  segment_start?: number
+  segment_end?: number
+  minutes_id?: string
+  template?: string
+  field_path?: string
+  // —— 知识库来源 ——
+  knowledge_id?: string
+  file_id?: string
+  heading_path?: string
+  parent_id?: string
+  chunk_index?: number
+}
+
 /** AI 对话会话 */
 export interface ChatSession {
   session_id: string
   session_name: string | null
+  scope: ChatScope
+  meeting_id: string | null
+  is_default: boolean
+  enable_thinking: boolean
   meeting_ids: string[]
   knowledge_ids: string[]
-  need_kb: boolean
   user_id: number
   create_time: string | null
   update_time: string | null
+}
+
+/** 会话列表查询过滤 */
+export interface SessionListFilter {
+  scope?: ChatScope | null
+  meeting_id?: string | null
+}
+
+/** 会话更新请求体 */
+export interface SessionUpdatePayload {
+  session_id: string
+  session_name?: string | null
+  meeting_ids?: string[]
+  knowledge_ids?: string[]
+  enable_thinking?: boolean
 }
 
 /** 会话列表响应 */
@@ -285,7 +524,10 @@ export interface ChatMessageItem {
   content: string
   turn_index: number
   user_id: number
+  /** 引用来源（assistant 消息） */
+  sources?: ChatSource[] | null
   create_time: string | null
+  update_time?: string | null
 }
 
 /** 聊天记录列表响应 */
@@ -295,13 +537,59 @@ export interface ChatMessageListData {
   session_id: string
 }
 
-/** WebSocket 流式对话消息（S→C） */
+/** SSE 流式聊天请求体（POST /chat/sse/chat） */
+export interface SSEChatRequest {
+  question: string
+  session_id: string
+  scope: ChatScope
+  meeting_id?: string | null
+  meeting_ids?: string[]
+  knowledge_ids?: string[]
+  enable_thinking?: boolean
+}
+
+/** SSE 事件数据（事件名与 data.status 一致） */
+export interface SSEChatMessage {
+  status: 'start' | 'streaming' | 'done' | 'error'
+  text?: string
+  question?: string
+  session_id?: string
+  message?: string
+  partial?: string
+  sources?: ChatSource[]
+}
+
+/** 会中问答请求体（POST /chat/temp/question，NDJSON 流） */
+export interface TempChatRequest {
+  meeting_id: string
+  question: string
+  knowledge_ids?: string[]
+  session_id?: string
+  enable_thinking?: boolean
+  /** 客户端消息 ID（重试时复用同一值，后端据此避免重复落库用户消息） */
+  client_msg_id?: string
+}
+
+/** 会中问答 NDJSON 事件 */
+export interface TempChatEvent {
+  event?: 'session' | 'done'
+  session_id?: string
+  delta?: string
+  sources?: ChatSource[]
+  status?: string
+  message?: string
+  /** 兼容旧错误字段 */
+  error?: string
+}
+
+/** WebSocket 流式对话消息（S→C，旧协议保留类型） */
 export interface ChatWSMessage {
   status: 'start' | 'streaming' | 'done' | 'error'
   text?: string
   question?: string
   message?: string
   partial?: string
+  sources?: ChatSource[]
 }
 
 /** 会议 WS 消息类型 */
@@ -319,10 +607,17 @@ export type MeetingWSMessageType =
 export interface TranscriptMessage {
   type: 'transcript'
   sequence?: number
-  speaker_id: number
+  /** 后端发 int user_id；历史/离线句的 speaker_id 也可能是字符串 */
+  speaker_id: number | string
   speaker_name: string
   text: string
   elapsed_seconds?: number
+  /** 相对会议时间轴的开始毫秒（最终句与中间结果均有） */
+  start_ms?: number | null
+  /** 结束毫秒（中间结果可能为 null） */
+  end_ms?: number | null
+  /** 字词级时间戳（仅最终句） */
+  word_timestamps?: TranscriptWordTimestamp[] | null
   is_final: boolean
 }
 
@@ -371,5 +666,4 @@ export interface MeetingEndedMessage {
   type: 'meeting_ended'
   meeting_id: string
   task_id: string | null
-  need_summary?: boolean
 }

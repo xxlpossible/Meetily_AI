@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Integer, Text, and_, text
+from sqlalchemy import JSON, Column, DateTime, Integer, Text, and_, text
 from sqlalchemy.sql import func
 from sqlmodel import Field, SQLModel, select
 
@@ -14,6 +14,10 @@ class ChatMessageBase(SQLModel):
     content: str | None = Field(default=None, sa_column=Column(Text))
     turn_index: int | None = Field(default=0, description="会话内轮次序号，从 0 开始自增")
     user_id: int | None = Field(default=None)
+    sources: list[dict] | None = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True, comment="引用来源 [{type:meeting_segment|kb_chunk,...}]")
+    )
     create_time: datetime | None = Field(sa_column=Column(
         DateTime, nullable=False, index=True, server_default=text('CURRENT_TIMESTAMP')))
     update_time: datetime | None = Field(

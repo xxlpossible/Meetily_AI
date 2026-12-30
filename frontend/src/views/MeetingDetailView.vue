@@ -1,18 +1,33 @@
 <script setup lang="ts">
 // ============================================================
 // MeetingDetailView — 会议纪要详情
-// 布局：左侧纪要展示（顶栏仅「纪要 / Chat」切换，内嵌模块 Tab），
-//       右侧笔记书写区 + 独立实时转录区域（含语音播放器，支持平移/缩小）
+// 布局：左侧按模板渲染纪要 / 完整转写 / Chat，
+//       右侧笔记书写区 + 转录区（含语音播放器，支持音频-文字跟随）
 // ============================================================
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 import MeetingChatPanel from '@/components/MeetingChatPanel.vue'
-import { meetingApi } from '@/api'
+import MinutesRenderer from '@/components/minutes/MinutesRenderer.vue'
+import MinutesTemplatePicker from '@/components/MinutesTemplatePicker.vue'
+import { meetingApi, minutesApi } from '@/api'
 import { useMeetingStore } from '@/stores'
-import type { MeetingResultData } from '@/api/types'
-import { renderMarkdown, renderInline } from '@/utils/markdown'
+import type {
+  MeetingResultData,
+  MeetingMinutesData,
+  Minutes,
+  MinutesTemplate,
+  TranscriptSegment,
+} from '@/api/types'
+import {
+  DEFAULT_MINUTES_TEMPLATE,
+  MINUTES_TEMPLATES,
+  getMinutesTemplateLabel,
+  normalizeMinutesTemplate,
+} from '@/config/minutesTemplates'
+import { minutesToMarkdown } from '@/utils/minutesMarkdown'
+import { useTranscriptPlayback } from '@/composables/useTranscriptPlayback'
 import {
   getSpeakerColorByIndex,
   normalizeTranscriptTime,
@@ -26,16 +41,25 @@ const meetingStore = useMeetingStore()
 // ---- 状态 ----
 const loading = ref(false)
 const resultData = ref<MeetingResultData | null>(null)
-const activeModule = ref('summary')
+const minutesData = ref<MeetingMinutesData | null>(null)
+
+// 纪要视图状态
+const selectedTemplate = ref<MinutesTemplate>(DEFAULT_MINUTES_TEMPLATE)
+const regenerating = ref(false)
+const regenerateError = ref('')
+/** 模板选择弹窗（复用模板选择卡片弹窗） */
+const templateDialogOpen = ref(false)
+const templateDialogSelection = ref<MinutesTemplate>(DEFAULT_MINUTES_TEMPLATE)
+
 // 左侧区域视图：纪要 / 对话
 const activeView = ref<'minutes' | 'chat'>('minutes')
 
 const meetingId = computed(() => route.params.meetingId as string)
 
 // ---- 布局状态 ----
-// 实时转录默认位于右侧；平移后移到左侧，纪要区域自动压缩，笔记区域自动扩展
+// 转录区默认位于右侧；平移后移到左侧，纪要区域自动压缩，笔记区域自动扩展
 const transcriptSide = ref<'right' | 'left'>('right')
-// 实时转录缩小：默认占比更大，缩小后让出空间给笔记区域
+// 转录区缩小：默认占比更大，缩小后让出空间给笔记区域
 const transcriptShrunk = ref(false)
 // 默认态笔记区域折叠为标题栏；平移态纪要区域压缩为标题栏
 const notesCollapsed = computed(
@@ -53,184 +77,211 @@ function toggleTranscriptShrunk() {
   transcriptShrunk.value = !transcriptShrunk.value
 }
 
-// ---- 模块定义 ----
-interface ModuleDef {
-  key: string
-  label: string
-  icon: string
-  iconClass?: string
-}
-
-// 是否显示实时转录（need_summary=false，无 AI 纪要）
-const showRealtimeTranscript = computed(() => resultData.value?.need_summary === false)
-
-const modules = computed<ModuleDef[]>(() => {
-  // 实时转录模式：无 AI 纪要，左侧仅展示空状态，转录在右侧下方
-  if (showRealtimeTranscript.value) return []
-
-  // AI 纪要模式：根据 task_result 动态生成模块
-  const list: ModuleDef[] = []
-  if (getValue('summary')) {
-    list.push({ key: 'summary', label: '摘要', icon: '📝', iconClass: 'section-icon-amber' })
-  }
-  if (getValue('complete_text')) {
-    list.push({ key: 'complete_text', label: '完整转写', icon: '📄', iconClass: 'section-icon-blue' })
-  }
-  if (getActionItems().length > 0) {
-    list.push({ key: 'action_items', label: '行动项', icon: '✅', iconClass: 'section-icon-green' })
-  }
-  if (getThemeSegmentation().length > 0) {
-    list.push({ key: 'themes', label: '讨论主题', icon: '🏷', iconClass: 'section-icon-purple' })
-  }
-  return list
+// ---- 纪要数据 ----
+const templateOptions = computed(() => {
+  const fromServer = minutesData.value?.templates
+  if (Array.isArray(fromServer) && fromServer.length > 0) return fromServer
+  return MINUTES_TEMPLATES.map((t) => ({ value: t.value, label: t.label }))
 })
 
-const emptyDescription = computed(() =>
-  showRealtimeTranscript.value
-    ? '本次会议未生成 AI 纪要，可在右侧查看实时转录与笔记'
-    : '纪要内容尚未生成或为空'
+/** 已生成过纪要的模板集合（任意版本存在即视为已生成，用于模板弹窗的按钮文案判断） */
+const generatedTemplates = computed<Set<string>>(() => {
+  const set = new Set<string>()
+  for (const v of minutesData.value?.versions || []) set.add(v.template)
+  for (const opt of templateOptions.value) {
+    const hasVersion = (opt as { has_version?: boolean }).has_version
+    if (hasVersion === true) set.add(opt.value)
+  }
+  return set
+})
+
+function templateHasVersion(template: MinutesTemplate): boolean {
+  return generatedTemplates.value.has(template)
+}
+
+const currentMinutes = computed<Minutes | null>(() => {
+  if (minutesData.value) return minutesData.value.current
+  return resultData.value?.minutes ?? null
+})
+
+const isMinutesGenerating = computed(() => currentMinutes.value?.status === 'generating')
+
+/** 解析中（转录任务 PENDING 且尚无纪要） */
+const isMeetingProcessing = computed(() => {
+  const status = resultData.value?.status
+  return status === 0 && !currentMinutes.value
+})
+
+/** 转写状态：0 解析中 1 完成 -1 异常 */
+const isTranscriptionError = computed(
+  () => resultData.value?.status === -1 && !currentMinutes.value
 )
 
-function switchModule(key: string) {
-  activeModule.value = key
+/** 实时会议音频归档晚于纪要完成时，暂无音频继续轮询等待 file_url 回填 */
+const isAwaitingAudio = computed(
+  () => !!resultData.value && resultData.value.meeting_id && !resultData.value.file_url
+)
+
+const shouldPoll = computed(
+  () => isMinutesGenerating.value || isMeetingProcessing.value || isAwaitingAudio.value
+)
+
+/** 打开模板选择弹窗 */
+function openTemplateDialog() {
+  templateDialogSelection.value = selectedTemplate.value
+  templateDialogOpen.value = true
 }
 
-// 从 task_result 解析出的结构化数据
-const taskResult = computed(() => {
-  const data = resultData.value?.task_result
-  if (!data || typeof data === 'string') return { raw: data }
-  return data
-})
+function closeTemplateDialog() {
+  templateDialogOpen.value = false
+}
 
-// ---- 辅助方法 ----
-
-/** 从多个可能的 key 获取第一个有值的字符串 */
-function getValue(...keys: string[]): string {
-  for (const k of keys) {
-    const v = taskResult.value[k]
-    if (v && typeof v === 'string' && v.trim()) return v.trim()
-    if (v && typeof v === 'object') {
-      const str = Object.values(v).filter(Boolean).join('\n')
-      if (str) return str
-    }
+/** 弹窗内：已生成过的模板 → 切换展示该模板最新纪要（不重新生成） */
+async function handleTemplateSwitch(template: MinutesTemplate) {
+  templateDialogOpen.value = false
+  templateDialogSelection.value = template
+  if (template !== selectedTemplate.value || !currentMinutes.value) {
+    selectedTemplate.value = template
+    await loadMinutesForSelection(template)
   }
-  return ''
 }
 
-/** 获取时间戳转写句子数组 */
-function getSentences(): string[] {
-  const s = taskResult.value['sentences_with_time']
-  if (Array.isArray(s)) return s
-  if (typeof s === 'string') return s.split('\n').filter(Boolean)
-  return []
+/** 弹窗内：未生成过的模板 → 基于此模板重新生成 */
+function handleTemplateGenerate(template: MinutesTemplate) {
+  templateDialogOpen.value = false
+  templateDialogSelection.value = template
+  handleRegenerate(template)
 }
 
-/** 获取行动项列表 */
-function getActionItems(): string[] {
-  const action = taskResult.value['action']
-  if (!action) return []
-  if (Array.isArray(action)) return action as string[]
-  if (typeof action === 'string') {
-    const lines = action.split(/[\n\r]+/)
-    return lines
-      .map((l) => l.replace(/^[\s\-•\d.]+/, '').trim())
-      .filter((l) => l.length > 0)
-  }
-  return []
+function getErrorDetail(e: any, fallback: string): string {
+  return e?.response?.data?.detail || e?.response?.data?.status_message || e?.message || fallback
 }
 
-/** 获取主题分割列表 */
-function getThemeSegmentation(): string[] {
-  const t = taskResult.value['theme_segmentation']
-  if (!t) return []
-  if (Array.isArray(t)) return t as string[]
-  if (typeof t === 'string') {
-    return t
-      .split(/[\n\r]+/)
-      .map((l) => l.replace(/^[\s\-\d.]+/, '').trim())
-      .filter((l) => l.length > 0)
-  }
-  return []
-}
-
-/** 行内 Markdown（无包裹 <p>） */
-function mdInline(text: string): string {
+async function fetchMinutes(template?: MinutesTemplate, version?: number | null): Promise<MeetingMinutesData | null> {
   try {
-    return renderInline(text)
+    const params: { template?: MinutesTemplate; version?: number } = {}
+    if (template) params.template = template
+    if (version !== undefined && version !== null) params.version = version
+    const data = await minutesApi.getMinutes(meetingId.value, params)
+    minutesData.value = data
+    return data
   } catch {
-    return escapeHtml(text)
+    return null
   }
 }
 
-/** 获取实时转录文本行列表 */
-function getRealtimeLines(): string[] {
-  const lines = resultData.value?.realtime_asr_text
-  if (Array.isArray(lines) && lines.length > 0) return lines
-  return []
+let templateRequestSeq = 0
+
+/** 加载指定模板的最新纪要（不重新生成） */
+async function loadMinutesForSelection(template: MinutesTemplate, version: number | null = null) {
+  const seq = ++templateRequestSeq
+  const data = await fetchMinutes(template, version)
+  if (seq !== templateRequestSeq) return
+  if (data) regenerateError.value = ''
 }
 
 /**
- * 获取详情页要展示的转录内容。
- * 无纪要会议只使用实时转录；AI 纪要会议优先使用实时转录，缺失时回退到时间戳转写。
+ * 重新生成纪要（基于指定模板）：
+ * 1) POST /minutes/{id}/regenerate 返回 generating 记录
+ * 2) 每 3 秒轮询 GET /minutes/{id} 直到 current.status !== 'generating'
+ * 3) 成功刷新展示；失败展示 error_message 并可重试
  */
-function getTranscriptLines(): string[] {
-  const realtimeLines = getRealtimeLines()
-  if (realtimeLines.length > 0) return realtimeLines
-  if (resultData.value?.need_summary === true) return getSentences()
-  return []
-}
+async function handleRegenerate(target?: MinutesTemplate) {
+  const mid = meetingId.value
+  if (!mid || regenerating.value) return
+  const tpl = target || selectedTemplate.value
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-}
+  regenerating.value = true
+  regenerateError.value = ''
+  selectedTemplate.value = tpl
 
-// ---- 实时转录条目 ----
-interface TranscriptEntry {
-  time: string
-  speaker: string
-  text: string
-}
-
-const transcriptEntries = computed<TranscriptEntry[]>(() => {
-  const isRealtime = getRealtimeLines().length > 0
-  return getTranscriptLines().map((line) => {
-    const match = isRealtime
-      ? line.match(/^(\[\s*[\d:]+\s*~\s*[\d:]+\])\s*(\[[^\]]+\])\s*:\s*(.*)$/)
-      : line.match(/^(\[\s*[\d:]+\s*~\s*[\d:]+\])\s*([^:]+)\s*:\s*(.*)$/)
-    if (match) {
-      return { time: match[1], speaker: stripSpeakerBrackets(match[2]), text: match[3] }
+  try {
+    const created = await minutesApi.regenerate(mid, tpl)
+    minutesData.value = {
+      meeting_id: mid,
+      meeting_template: tpl,
+      templates: templateOptions.value,
+      current: created,
+      versions: minutesData.value?.versions || [],
     }
-    return { time: '', speaker: '', text: line }
-  })
-})
-
-/** 说话人 → 配色索引（按首次出现顺序），保证同一位说话人颜色稳定 */
-const speakerColorIndexMap = computed(() => {
-  const map = new Map<string, number>()
-  let next = 0
-  for (const entry of transcriptEntries.value) {
-    const key = entry.speaker || '__unknown__'
-    if (!map.has(key)) {
-      map.set(key, next)
-      next += 1
+    startPolling()
+  } catch (e: any) {
+    regenerateError.value = getErrorDetail(e, '重新生成纪要失败')
+    if (!e?.response?.data?.detail) {
+      ElMessage.error(regenerateError.value)
     }
+  } finally {
+    regenerating.value = false
   }
-  return map
+}
+
+// ---- 轮询（解析中 / 纪要生成中，每 3 秒） ----
+const POLL_INTERVAL = 3000
+const MAX_POLL_ATTEMPTS = 160 // 约 8 分钟上限
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollAttempts = 0
+let pollInFlight = false
+
+function startPolling() {
+  if (pollTimer) return
+  pollAttempts = 0
+  pollTimer = setInterval(() => {
+    pollOnce()
+  }, POLL_INTERVAL)
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+async function pollOnce() {
+  if (pollInFlight) return
+  const mid = meetingId.value
+  if (!mid) {
+    stopPolling()
+    return
+  }
+  pollInFlight = true
+  pollAttempts += 1
+  try {
+    // 同步刷新会议结果（转录状态 / segments / file_url / error_message）
+    try {
+      const result = await meetingApi.getResult(mid)
+      if (result && result.meeting_id === mid) {
+        resultData.value = result
+      }
+    } catch {
+      // 解析尚未就绪（如暂无 task）时忽略，等待下次轮询
+    }
+    // 刷新当前模板的纪要状态
+    const params: { template?: MinutesTemplate; version?: number } = { template: selectedTemplate.value }
+    try {
+      const data = await minutesApi.getMinutes(mid, params)
+      if (data.meeting_id === mid) {
+        minutesData.value = data
+        if (data.current && data.current.status !== 'generating') {
+          regenerateError.value =
+            data.current.status === 'error' ? data.current.error_message || '' : ''
+        }
+      }
+    } catch {
+      // 单次轮询失败不打断
+    }
+  } finally {
+    pollInFlight = false
+  }
+  if (!shouldPoll.value || pollAttempts >= MAX_POLL_ATTEMPTS) {
+    stopPolling()
+  }
+}
+
+watch(shouldPoll, (need) => {
+  if (need) startPolling()
+  else stopPolling()
 })
-
-function getEntrySpeakerColor(entry: TranscriptEntry): string {
-  return getSpeakerColorByIndex(speakerColorIndexMap.value.get(entry.speaker || '__unknown__') ?? 0)
-}
-
-function formatEntryTime(time: string): string {
-  return normalizeTranscriptTime(time)
-}
-
-const displayName = computed(() => resultData.value?.task_name || resultData.value?.meeting_name || '未命名会议')
-const displayDate = computed(() => resultData.value?.create_time || '未知时间')
 
 // ---- 笔记保存 ----
 const noteText = ref('')
@@ -330,6 +381,109 @@ function formatTime(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
+// ---- 音频-文字跟随 ----
+const transcriptScrollRef = ref<HTMLElement | null>(null)
+/** 用户手动滚动后暂停自动跟随；播放器 seek / 点击句 / 播放时重置 */
+const userScrolled = ref(false)
+let ignoreScrollUntil = 0
+
+/** 可用于定位的转录句（sequence + start_ms/end_ms） */
+const seekSegments = computed<TranscriptSegment[]>(() => {
+  const segments = resultData.value?.segments
+  if (!Array.isArray(segments)) return []
+  return segments.filter((seg) => Number.isInteger(seg.sequence))
+})
+
+/** 转录句索引（供纪要证据角标悬浮列表展示文本摘要） */
+const evidenceSegments = computed(() =>
+  seekSegments.value.map((seg) => ({
+    sequence: seg.sequence,
+    text: seg.text || '',
+    speaker_name: seg.speaker_name || null,
+    start_ms: seg.start_ms,
+  })),
+)
+
+function resetFollow() {
+  userScrolled.value = false
+}
+
+function markUserScrolled() {
+  userScrolled.value = true
+}
+
+function handleTranscriptScroll() {
+  if (Date.now() < ignoreScrollUntil) return
+  userScrolled.value = true
+}
+
+function seekAudioTo(timeMs: number, opts: { play?: boolean } = {}) {
+  const audio = audioRef.value
+  if (!audio || !audioReady.value) return
+  const upper = Number.isFinite(duration.value) && duration.value > 0 ? duration.value : Infinity
+  const targetSec = Math.min(upper, Math.max(0, timeMs / 1000))
+  try {
+    audio.currentTime = targetSec
+  } catch {
+    // 元数据未就绪时忽略
+  }
+  currentTime.value = targetSec
+  if (opts.play && audio.paused) {
+    audio.play().catch(() => {})
+  }
+}
+
+const playback = useTranscriptPlayback<TranscriptSegment>({
+  segments: () => seekSegments.value,
+  currentTimeMs: () => currentTime.value * 1000,
+  onSeek: ({ timeMs, sequence }) => {
+    resetFollow()
+    seekAudioTo(timeMs)
+    // 点击证据 / 点击转录行后，确保右侧转录区滚动定位到对应句
+    nextTick(() => {
+      requestAnimationFrame(() => {
+        scrollTranscriptToSequence(sequence)
+      })
+    })
+  },
+})
+const { activeSequence, flashSequence, seekTo } = playback
+
+/** 滚动右侧转录区，使指定句居中显示 */
+function scrollTranscriptToSequence(sequence: number) {
+  const container = transcriptScrollRef.value
+  if (!container) return
+  const el = container.querySelector<HTMLElement>(`[data-sequence="${sequence}"]`)
+  if (!el) return
+  const containerRect = container.getBoundingClientRect()
+  const elRect = el.getBoundingClientRect()
+  const elTopInContainer = elRect.top - containerRect.top + container.scrollTop
+  const top = elTopInContainer - container.clientHeight / 2 + elRect.height / 2
+  // 程序触发的平滑滚动会产生 scroll 事件，暂缓把其误判为"用户手动滚动"
+  ignoreScrollUntil = Date.now() + 1200
+  container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+}
+
+// 播放进度 → 当前句高亮 + 自动滚动（用户未手动滚动时）
+watch(activeSequence, async (seq) => {
+  if (seq === null || userScrolled.value) return
+  await nextTick()
+  scrollTranscriptToSequence(seq)
+})
+
+/** 点击转录句：定位音频到该句起点（不自动播放） */
+function handleTranscriptLineClick(entry: TranscriptEntry) {
+  if (entry.sequence === null) return
+  seekTo(entry.sequence)
+}
+
+/** 纪要证据角标/列表点击：定位到对应句并闪烁高亮 */
+function handleEvidenceSeek(sequence: number) {
+  if (seekTo(sequence) === null) {
+    ElMessage.info(`未找到第 ${sequence} 句对应的转录内容`)
+  }
+}
+
 function togglePlay() {
   const audio = audioRef.value
   if (!audio || !audioReady.value) return
@@ -350,6 +504,7 @@ function skipBy(seconds: number) {
   const next = Math.min(upper, Math.max(0, audio.currentTime + seconds))
   audio.currentTime = next
   currentTime.value = next
+  resetFollow()
 }
 
 function handleSeekInput(event: Event) {
@@ -359,6 +514,7 @@ function handleSeekInput(event: Event) {
   if (!Number.isFinite(value)) return
   audio.currentTime = value
   currentTime.value = value
+  resetFollow()
 }
 
 function handleTimeUpdate() {
@@ -374,6 +530,7 @@ function syncDuration() {
 
 function handleAudioPlay() {
   isPlaying.value = true
+  resetFollow()
 }
 
 function handleAudioPause() {
@@ -398,6 +555,63 @@ function cycleRate() {
   audio.playbackRate = next
 }
 
+// ---- 转录条目（来自 /result 的 segments，回退 sentences_with_time） ----
+interface TranscriptEntry {
+  /** 转录句序号（可定位时非空） */
+  sequence: number | null
+  time: string
+  speaker: string
+  text: string
+}
+
+const transcriptEntries = computed<TranscriptEntry[]>(() => {
+  const segments = resultData.value?.segments
+  if (Array.isArray(segments) && segments.length > 0) {
+    return segments.map((seg) => ({
+      sequence: Number.isInteger(seg.sequence) ? seg.sequence : null,
+      time: seg.start_ms !== null && seg.start_ms !== undefined ? formatTime((seg.start_ms || 0) / 1000) : '',
+      speaker: stripSpeakerBrackets(
+        seg.speaker_name || (seg.speaker_id !== null && seg.speaker_id !== undefined ? String(seg.speaker_id) : ''),
+      ),
+      text: seg.text || '',
+    }))
+  }
+  const lines = resultData.value?.sentences_with_time || []
+  return lines.map((line) => {
+    const match = line.match(/^(\[\s*[\d:]+\s*~\s*[\d:]+\])\s*([^:]+)\s*:\s*(.*)$/)
+    if (match) {
+      return {
+        sequence: null,
+        time: normalizeTranscriptTime(match[1]),
+        speaker: stripSpeakerBrackets(match[2]),
+        text: match[3],
+      }
+    }
+    return { sequence: null, time: '', speaker: '', text: line }
+  })
+})
+
+/** 说话人 → 配色索引（按首次出现顺序），保证同一位说话人颜色稳定 */
+const speakerColorIndexMap = computed(() => {
+  const map = new Map<string, number>()
+  let next = 0
+  for (const entry of transcriptEntries.value) {
+    const key = entry.speaker || '__unknown__'
+    if (!map.has(key)) {
+      map.set(key, next)
+      next += 1
+    }
+  }
+  return map
+})
+
+function getEntrySpeakerColor(entry: TranscriptEntry): string {
+  return getSpeakerColorByIndex(speakerColorIndexMap.value.get(entry.speaker || '__unknown__') ?? 0)
+}
+
+const displayName = computed(() => resultData.value?.task_name || resultData.value?.meeting_name || '未命名会议')
+const displayDate = computed(() => resultData.value?.create_time || '未知时间')
+
 // ---- 数据加载 ----
 async function loadDetail() {
   const mid = meetingId.value
@@ -408,18 +622,40 @@ async function loadDetail() {
   }
 
   loading.value = true
-  try {
-    resultData.value = await meetingApi.getResult(mid)
+  stopPolling()
+  regenerating.value = false
+  regenerateError.value = ''
+  templateDialogOpen.value = false
 
-    if (!resultData.value) {
+  try {
+    const [result, minutesPayload] = await Promise.all([
+      meetingApi.getResult(mid),
+      minutesApi
+        .getMinutes(mid)
+        .then((data) => ({ ok: true as const, data }))
+        .catch(() => ({ ok: false as const })),
+    ])
+
+    if (!result) {
       ElMessage.error('未找到对应的会议记录')
       router.push('/dashboard')
       return
     }
 
+    resultData.value = result
+    minutesData.value = minutesPayload.ok ? minutesPayload.data : null
+    playback.reset()
+    userScrolled.value = false
+
+    // 选中模板：优先当前纪要模板 → 会议模板 → 默认模板
+    const current = minutesData.value?.current ?? result.minutes ?? null
+    selectedTemplate.value = normalizeMinutesTemplate(
+      current?.template || minutesData.value?.meeting_template || result.template,
+    )
+
     // 笔记与播放器状态初始化
     clearNoteSaveTimer()
-    noteText.value = resultData.value.note || ''
+    noteText.value = result.note || ''
     noteDirty.value = false
     noteSaving.value = false
     noteStatus.value = 'idle'
@@ -428,41 +664,60 @@ async function loadDetail() {
     currentTime.value = 0
     duration.value = 0
 
-    // 如果当前激活的模块在可用模块中不存在，重置为第一个
-    if (!modules.value.some((m) => m.key === activeModule.value) && modules.value.length > 0) {
-      activeModule.value = modules.value[0].key
-    }
     // 记录到左侧栏最近会议快捷入口
     meetingStore.recordRecentMeeting(mid, displayName.value)
+
+    if (shouldPoll.value) startPolling()
   } catch (e: any) {
-    ElMessage.error(e.message || '加载失败')
+    ElMessage.error(getErrorDetail(e, '加载失败'))
   } finally {
     loading.value = false
   }
 }
 
-function copyToClipboard() {
-  let text = ''
-
-  if (showRealtimeTranscript.value) {
-    // need_summary 为假：复制实时转录
-    const lines = getRealtimeLines()
-    text = lines.join('\n')
-  } else {
-    // need_summary 为真：复制摘要
-    text = getValue('summary')
+// ---- 复制 / 导出 Markdown ----
+function buildTranscriptLines(): string[] {
+  const segments = resultData.value?.segments || []
+  if (segments.length > 0) {
+    return segments.map((seg) => {
+      const start = formatTime((seg.start_ms ?? 0) / 1000)
+      const end = formatTime((seg.end_ms ?? seg.start_ms ?? 0) / 1000)
+      return `[ ${start} ~ ${end} ] ${seg.speaker_name || '未知发言人'} : ${seg.text}`
+    })
   }
+  return resultData.value?.sentences_with_time || []
+}
 
-  if (!text) {
+function buildMarkdownText(): string {
+  const title = resultData.value?.task_name || resultData.value?.meeting_name || '会议纪要'
+  const lines: string[] = [`# ${title}`]
+  const minutes = currentMinutes.value
+  if (minutes && minutes.status === 'complete' && minutes.content) {
+    const label = minutes.template_label || getMinutesTemplateLabel(minutes.template)
+    lines.push('', `> 纪要模板：${label} · 第 ${minutes.version} 版`, '')
+    lines.push(minutesToMarkdown(minutes.template, minutes.content))
+  } else if (minutes && minutes.status === 'error') {
+    lines.push('', `> 纪要生成失败：${minutes.error_message || '未知错误'}`)
+  } else if (minutes && minutes.status === 'generating') {
+    lines.push('', '> 纪要正在生成中…')
+  }
+  const transcriptLines = buildTranscriptLines()
+  if (transcriptLines.length > 0) {
+    lines.push('', '## 完整转写', '', ...transcriptLines)
+  }
+  return lines.join('\n')
+}
+
+function copyToClipboard() {
+  const text = buildMarkdownText()
+  if (!text || !resultData.value) {
     ElMessage.warning('暂无可复制的内容')
     return
   }
-
-  // 优先 Clipboard API，失败回退 execCommand
   if (navigator.clipboard) {
     navigator.clipboard.writeText(text).then(
       () => ElMessage.success('已复制到剪贴板'),
-      () => fallbackCopy(text)
+      () => fallbackCopy(text),
     )
   } else {
     fallbackCopy(text)
@@ -490,26 +745,7 @@ function fallbackCopy(text: string) {
 }
 
 function exportMarkdown() {
-  const lines = [
-    `# ${resultData.value?.task_name || resultData.value?.meeting_name || '会议纪要'}`,
-    '',
-    '## 摘要',
-    taskResult.value['summary'] || '*暂无摘要*',
-    '',
-    '## 完整转写',
-    taskResult.value['complete_text'] || '*暂无完整转写*',
-    '',
-    '## 行动项',
-    taskResult.value['action'] || '*暂无行动项*',
-    '',
-    '## 主题分割',
-    taskResult.value['theme_segmentation'] || '*暂无主题分割*',
-    '',
-    '## 实时转录',
-    ...getTranscriptLines(),
-  ]
-
-  const md = lines.join('\n')
+  const md = buildMarkdownText()
   const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -527,14 +763,15 @@ onMounted(loadDetail)
 watch(meetingId, (next, prev) => {
   if (!next || next === prev) return
   activeView.value = 'minutes'
-  activeModule.value = 'summary'
   transcriptSide.value = 'right'
   transcriptShrunk.value = false
   loadDetail()
 })
 
 onBeforeUnmount(() => {
+  stopPolling()
   clearNoteSaveTimer()
+  playback.reset()
   // 离开页面时若仍有未保存的笔记修改，尝试补存一次（不阻塞跳转）
   if (noteDirty.value && resultData.value) {
     meetingApi.updateNote(meetingId.value, noteText.value).catch(() => {})
@@ -590,6 +827,24 @@ onBeforeUnmount(() => {
                 </button>
               </nav>
               <div class="minutes-actions">
+                <!-- 模板切换入口（置于操作区第一位，点击弹出模板选择弹窗） -->
+                <button
+                  type="button"
+                  class="template-switch-btn"
+                  :disabled="!resultData || regenerating || isMinutesGenerating"
+                  :title="`当前模板：${getMinutesTemplateLabel(selectedTemplate)}，点击切换模板`"
+                  @click="openTemplateDialog"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 5h11l3 3v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z" />
+                    <path d="M19 5v6h6" />
+                    <path d="M11 15h7M11 19h5" />
+                  </svg>
+                  <span class="template-switch-label">{{ getMinutesTemplateLabel(selectedTemplate) }}</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 9l6 6 6-6" />
+                  </svg>
+                </button>
                 <button
                   type="button"
                   class="round-btn"
@@ -620,94 +875,78 @@ onBeforeUnmount(() => {
 
           <!-- 纪要视图 -->
           <div v-show="activeView === 'minutes'" class="minutes-body">
-            <!-- 模块切换 Tab -->
-            <nav v-if="modules.length > 0" class="module-tabs">
-              <button
-                v-for="mod in modules"
-                :key="mod.key"
-                :class="['module-tab', { active: activeModule === mod.key }]"
-                type="button"
-                @click="switchModule(mod.key)"
+            <!-- ===== 纪要（按当前模板渲染） ===== -->
+            <div class="minutes-pane">
+              <!-- 生成中 -->
+              <div v-if="isMinutesGenerating" class="minutes-state">
+                <el-skeleton :rows="5" animated />
+                <p class="state-text">
+                  正在生成纪要…（模板：{{ getMinutesTemplateLabel(selectedTemplate) }}）
+                </p>
+                <p class="state-hint">生成完成后将自动展示，请稍候</p>
+              </div>
+
+              <!-- 生成失败 -->
+              <div
+                v-else-if="currentMinutes && currentMinutes.status === 'error'"
+                class="minutes-state"
               >
-                <span class="module-tab-icon">{{ mod.icon }}</span>
-                <span class="module-tab-label">{{ mod.label }}</span>
-                <span v-if="mod.key === 'action_items'" class="module-tab-count">
-                  {{ getActionItems().length }}
-                </span>
-              </button>
-            </nav>
+                <div class="state-icon state-icon-error" aria-hidden="true">⚠</div>
+                <p class="state-title">纪要生成失败</p>
+                <p class="state-error">{{ currentMinutes.error_message || regenerateError || '未知错误' }}</p>
+                <button
+                  type="button"
+                  class="toolbar-btn primary"
+                  :disabled="regenerating"
+                  @click="handleRegenerate()"
+                >
+                  {{ regenerating ? '重试中…' : '重试' }}
+                </button>
+              </div>
 
-            <!-- ========== AI 摘要 ========== -->
-            <section
-              v-if="getValue('summary')"
-              :class="['content-section', 'module-content', { active: activeModule === 'summary' }]"
-            >
-              <div class="section-header">
-                <h2 class="section-title">
-                  <span class="section-icon section-icon-amber">📝</span> AI 摘要
-                </h2>
-              </div>
-              <div class="markdown-content" v-html="renderMarkdown(getValue('summary'))"></div>
-            </section>
+              <!-- 纪要内容 -->
+              <MinutesRenderer
+                v-else-if="currentMinutes && currentMinutes.content"
+                :key="`${currentMinutes.id}`"
+                :template="currentMinutes.template"
+                :content="currentMinutes.content"
+                :segments="evidenceSegments"
+                :on-seek="handleEvidenceSeek"
+              />
 
-            <!-- ========== 完整转写文本 ========== -->
-            <section
-              v-if="getValue('complete_text')"
-              :class="['content-section', 'module-content', { active: activeModule === 'complete_text' }]"
-            >
-              <div class="section-header">
-                <h2 class="section-title">
-                  <span class="section-icon section-icon-blue">📄</span> 完整转写文本
-                </h2>
+              <!-- 空状态：解析中 / 解析失败 / 未生成 -->
+              <div v-else class="minutes-state">
+                <template v-if="isMeetingProcessing">
+                  <el-skeleton :rows="4" animated />
+                  <p class="state-text">会议正在解析中，纪要将自动生成…</p>
+                </template>
+                <template v-else-if="isTranscriptionError">
+                  <div class="state-icon state-icon-error" aria-hidden="true">⚠</div>
+                  <p class="state-title">会议解析失败</p>
+                  <p class="state-error">{{ resultData?.error_message || '会议解析异常，请稍后重试' }}</p>
+                </template>
+                <template v-else>
+                  <div class="state-icon" aria-hidden="true">📝</div>
+                  <p class="state-title">尚未生成「{{ getMinutesTemplateLabel(selectedTemplate) }}」纪要</p>
+                  <p class="state-hint">可点击下方按钮按当前模板生成纪要</p>
+                  <button
+                    type="button"
+                    class="toolbar-btn primary"
+                    :disabled="regenerating || !resultData"
+                    @click="handleRegenerate()"
+                  >
+                    {{ regenerating ? '生成中…' : '生成纪要' }}
+                  </button>
+                </template>
               </div>
-              <div class="markdown-content" v-html="renderMarkdown(getValue('complete_text'))"></div>
-            </section>
 
-            <!-- ========== 行动项 ========== -->
-            <section
-              v-if="getActionItems().length > 0"
-              :class="['content-section', 'module-content', { active: activeModule === 'action_items' }]"
-            >
-              <div class="section-header">
-                <h2 class="section-title">
-                  <span class="section-icon section-icon-green">✅</span> 行动项
-                </h2>
-                <span class="section-count">{{ getActionItems().length }} 项</span>
-              </div>
-              <div class="action-items">
-                <div v-for="(item, idx) in getActionItems()" :key="idx" class="action-item">
-                  <div class="action-checkbox"></div>
-                  <div class="action-content">
-                    <div class="action-text" v-html="mdInline(item)"></div>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <!-- ========== 主题分割 ========== -->
-            <section
-              v-if="getThemeSegmentation().length > 0"
-              :class="['content-section', 'module-content', { active: activeModule === 'themes' }]"
-            >
-              <div class="section-header">
-                <h2 class="section-title">
-                  <span class="section-icon section-icon-purple">🏷</span> 讨论主题
-                </h2>
-              </div>
-              <div class="theme-list">
-                <div v-for="(theme, idx) in getThemeSegmentation()" :key="idx" class="theme-item">
-                  <div class="theme-number">{{ idx + 1 }}</div>
-                  <div class="theme-name" v-html="mdInline(theme)"></div>
-                </div>
-              </div>
-            </section>
-
-            <!-- ========== 空状态 ========== -->
-            <el-empty
-              v-if="!loading && modules.length === 0"
-              class="minutes-empty"
-              :description="emptyDescription"
-            />
+              <p
+                v-if="regenerateError && !isMinutesGenerating && currentMinutes?.status !== 'error'"
+                class="regenerate-error"
+              >
+                {{ regenerateError }}
+              </p>
+            </div>
           </div>
 
           <!-- Chat 视图：固定当前会议，仅可选知识库 -->
@@ -754,7 +993,7 @@ onBeforeUnmount(() => {
           />
         </section>
 
-        <!-- ========== 实时转录区域（独立圆角矩形，含语音播放器） ========== -->
+        <!-- ========== 转录区域（独立圆角矩形，含语音播放器） ========== -->
         <section class="pane pane-transcript" :class="{ shrunk: transcriptShrunk }">
           <div class="side-header transcript-header">
             <div class="transcript-title-wrap">
@@ -801,13 +1040,27 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
-          <div class="transcript-scroll">
+          <div
+            ref="transcriptScrollRef"
+            class="transcript-scroll"
+            @wheel.passive="markUserScrolled"
+            @touchmove.passive="markUserScrolled"
+            @pointerdown="markUserScrolled"
+            @scroll.passive="handleTranscriptScroll"
+          >
             <template v-if="transcriptEntries.length > 0">
               <div
                 v-for="(entry, idx) in transcriptEntries"
-                :key="idx"
+                :key="entry.sequence ?? `line-${idx}`"
                 class="transcript-line"
-                :class="{ plain: !entry.speaker }"
+                :class="{
+                  plain: !entry.speaker,
+                  clickable: entry.sequence !== null,
+                  active: entry.sequence !== null && entry.sequence === activeSequence,
+                  flash: entry.sequence !== null && entry.sequence === flashSequence,
+                }"
+                :data-sequence="entry.sequence ?? undefined"
+                @click="handleTranscriptLineClick(entry)"
               >
                 <div v-if="entry.speaker || entry.time" class="tl-head">
                   <span
@@ -815,12 +1068,14 @@ onBeforeUnmount(() => {
                     class="tl-speaker-name"
                     :style="{ color: getEntrySpeakerColor(entry) }"
                   >{{ entry.speaker }}</span>
-                  <span v-if="entry.time" class="tl-time">{{ formatEntryTime(entry.time) }}</span>
+                  <span v-if="entry.time" class="tl-time">{{ entry.time }}</span>
                 </div>
                 <div class="tl-text">{{ entry.text }}</div>
               </div>
             </template>
-            <div v-else class="transcript-empty">暂无实时转录内容</div>
+            <div v-else class="transcript-empty">
+              {{ isMeetingProcessing ? '会议正在解析中，转录内容稍后展示' : '暂无转录内容' }}
+            </div>
           </div>
 
           <!-- 底部：语音播放器 -->
@@ -917,6 +1172,33 @@ onBeforeUnmount(() => {
         </section>
       </div>
     </div>
+
+    <!-- ========== 模板选择弹窗（与创建会议相同样式；悬浮卡片按是否已生成显示操作按钮） ========== -->
+    <div v-if="templateDialogOpen" class="template-dialog-overlay" @click.self="closeTemplateDialog">
+      <div class="template-dialog" role="dialog" aria-modal="true" aria-label="选择模板">
+        <div class="template-dialog-header">
+          <div class="template-dialog-title">
+            <h2>选择模板</h2>
+          </div>
+          <button type="button" class="template-dialog-close" title="关闭" aria-label="关闭" @click="closeTemplateDialog">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        </div>
+        <div class="template-dialog-body">
+          <MinutesTemplatePicker
+            v-model="templateDialogSelection"
+            show-actions
+            :active-template="selectedTemplate"
+            :has-version="templateHasVersion"
+            :busy="regenerating || isMinutesGenerating"
+            @generate="handleTemplateGenerate"
+            @switch="handleTemplateSwitch"
+          />
+        </div>
+      </div>
+    </div>
   </DefaultLayout>
 </template>
 
@@ -937,7 +1219,8 @@ onBeforeUnmount(() => {
 // 绝对定位布局：平移 / 缩小切换时对 left/top/width/height 做过渡动画
 .detail-columns {
   --gap: 6px;
-  --left-width: calc((100% - var(--gap)) * 1.06 / 2.06);
+  // 左右两侧 60% / 40%
+  --left-width: calc((100% - var(--gap)) * 0.6);
   --right-width: calc(100% - var(--gap) - var(--left-width));
   --notes-collapsed-height: 54px;
   --minutes-collapsed-height: 58px;
@@ -956,7 +1239,7 @@ onBeforeUnmount(() => {
     will-change: left, top, width, height;
   }
 
-  // 默认态（右侧，未缩小）：纪要通栏；笔记折叠为右上标题条；实时转录占右下
+  // 默认态（右侧，未缩小）：纪要通栏；笔记折叠为右上标题条；转录区占右下
   .pane-minutes {
     left: 0;
     top: 0;
@@ -978,7 +1261,7 @@ onBeforeUnmount(() => {
     height: calc(100% - var(--notes-collapsed-height) - var(--gap));
   }
 
-  // 缩小（右侧）：笔记区域自动扩展，实时转录收缩为右下底部卡片
+  // 缩小（右侧）：笔记区域自动扩展，转录区收缩为右下底部卡片
   &.is-shrunk:not(.transcript-left) {
     .pane-notes {
       height: calc(100% - var(--transcript-shrunk-height) - var(--gap));
@@ -992,7 +1275,7 @@ onBeforeUnmount(() => {
     }
   }
 
-  // 平移至左侧：纪要压缩为左上标题栏，实时转录占左下，笔记占右侧整列
+  // 平移至左侧：纪要压缩为左上标题栏，转录区占左下，笔记占右侧整列
   &.transcript-left {
     .pane-minutes {
       height: var(--minutes-collapsed-height);
@@ -1013,7 +1296,7 @@ onBeforeUnmount(() => {
     }
   }
 
-  // 平移 + 缩小：实时转录收缩为左下底部卡片，纪要占左上
+  // 平移 + 缩小：转录区收缩为左下底部卡片，纪要占左上
   &.transcript-left.is-shrunk {
     .pane-minutes {
       height: calc(100% - var(--transcript-shrunk-height) - var(--gap));
@@ -1069,9 +1352,15 @@ onBeforeUnmount(() => {
 
 // 平移态：纪要区域被压缩为一条标题栏，仅保留顶部切换与操作
 .pane-minutes.collapsed {
-  .module-tabs,
-  .minutes-body,
+  .minutes-pane,
   .minutes-chat {
+    display: none;
+  }
+
+  // 折叠态只保留顶部切换与模板按钮，隐藏复制/导出图标
+  .minutes-actions .round-btn,
+  .template-switch-btn .template-switch-label,
+  .template-switch-btn svg:last-child {
     display: none;
   }
 
@@ -1152,12 +1441,6 @@ onBeforeUnmount(() => {
 .dot-amber { background: #F5B400; }
 .dot-cyan { background: #06B6D4; }
 .dot-green { background: #10B981; }
-
-.section-count {
-  font-size: 12px;
-  color: var(--color-stone-400);
-  white-space: nowrap;
-}
 
 // ============================================================
 // 左侧：纪要 / Chat
@@ -1241,17 +1524,116 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
-// ---- 模块切换 Tab ----
-.module-tabs {
-  display: flex;
+// ---- 模板切换按钮（纪要面板右上角，样式参考设计稿：文档图标 + 模板名 + 下拉箭头） ----
+.template-switch-btn {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
-  margin-bottom: 14px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  height: 32px;
+  max-width: 260px;
+  padding: 0 10px;
+  margin-left: 0;
+  margin-right: 2px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 9px;
+  background: #FFFFFF;
+  color: var(--color-stone-700);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
 
-  &::-webkit-scrollbar { display: none; }
+  &:hover:not(:disabled) {
+    border-color: var(--color-stone-400);
+    background: var(--color-stone-50);
+    color: var(--color-stone-900);
+  }
+
+  &:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+}
+
+.template-switch-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+// ---- 模板选择弹窗（与创建会议弹窗同款；页面内使用 fixed 定位，不依赖 scope 样式） ----
+.template-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(16, 18, 22, 0.42);
+  backdrop-filter: blur(3px);
+}
+
+.template-dialog {
+  width: min(860px, 100%);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: #FFFFFF;
+  box-shadow: var(--shadow-xl);
+  overflow: hidden;
+  animation: modalIn 0.2s ease-out;
+}
+
+.template-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 24px 14px;
+}
+
+.template-dialog-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+
+  h2 {
+    margin: 0;
+    font-family: var(--font-body);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--color-stone-800);
+  }
+}
+
+.template-dialog-close {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-stone-500);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: var(--color-stone-100);
+    color: var(--color-stone-800);
+  }
+}
+
+.template-dialog-body {
+  padding: 4px 24px 22px;
+  overflow-y: auto;
 }
 
 .minutes-chat {
@@ -1262,283 +1644,137 @@ onBeforeUnmount(() => {
   padding: 14px 16px 12px;
 }
 
-.module-tab {
-  flex-shrink: 0;
-  padding: 7px 14px;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 999px;
-  background: #FFFFFF;
-  color: var(--color-stone-600);
-  font-size: 13px;
-  font-weight: 600;
-  font-family: var(--font-body);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-
-  &:hover {
-    background: var(--color-stone-100);
-    color: var(--color-stone-900);
-  }
-
-  &.active {
-    background: var(--color-stone-800);
-    border-color: var(--color-stone-800);
-    color: #FFFFFF;
-  }
-}
-
-.module-tab-icon {
-  font-size: 14px;
-}
-
-.module-tab-count {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--color-stone-100);
-  color: var(--color-stone-600);
-}
-
-.module-tab.active .module-tab-count {
-  background: rgba(255, 255, 255, 0.18);
-  color: #FFFFFF;
-}
-
 .minutes-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 22px 28px;
+  padding: 16px 22px 28px;
 }
 
-.minutes-empty {
-  padding: 48px 12px;
-}
+// ---- 纪要状态按钮（空态/失败重试） ----
+.toolbar-btn {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 9px;
+  background: #FFFFFF;
+  color: var(--color-stone-700);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 
-// ---- 模块内容区域 ----
-.module-content {
-  display: none;
-  animation: fadeIn 0.22s ease-out;
+  &:hover:not(:disabled) {
+    background: var(--color-stone-50);
+    border-color: var(--color-stone-300);
+  }
 
-  &.active {
-    display: block;
+  &.primary {
+    background: var(--color-stone-800);
+    border-color: var(--color-stone-800);
+    color: #FFFFFF;
+
+    &:hover:not(:disabled) {
+      background: var(--color-stone-900);
+      border-color: var(--color-stone-900);
+    }
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 }
 
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-// ---- 内容区块（面板内平铺，不再嵌套卡片） ----
-.content-section {
-  padding: 0;
-}
-
-.section-header {
+// ---- 纪要状态（生成中 / 失败 / 空） ----
+.minutes-pane {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 16px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--color-stone-100);
+  flex-direction: column;
+  min-width: 0;
 }
 
-.section-title {
-  font-family: var(--font-body);
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--color-stone-800);
+.minutes-state {
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 8px;
+  padding: 36px 16px 28px;
+  text-align: center;
+
+  :deep(.el-skeleton) {
+    width: 100%;
+    max-width: 520px;
+    margin-bottom: 8px;
+  }
 }
 
-.section-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+.state-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  background: var(--color-stone-100);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: 20px;
+  margin-bottom: 2px;
+
+  &.state-icon-error {
+    background: var(--color-error-bg);
+    color: var(--color-error);
+  }
 }
 
-.section-icon-amber { background: var(--color-amber-50); color: var(--color-stone-800); }
-.section-icon-green { background: #ECFDF5; color: var(--color-success); }
-.section-icon-blue { background: #EFF6FF; color: var(--color-info); }
-.section-icon-purple { background: #F3E8FF; color: #8B5CF6; }
-.section-icon-cyan { background: #ECFEFF; color: #06B6D4; }
-
-// ---- Markdown 渲染 ----
-.markdown-content {
+.state-title {
   font-size: 15px;
-  line-height: 1.8;
-  color: var(--color-stone-700);
-  word-break: break-word;
-
-  :deep(h1) {
-    font-family: var(--font-display);
-    font-size: 22px;
-    margin: 26px 0 12px;
-    padding-bottom: 8px;
-    border-bottom: 2px solid var(--color-amber-200);
-    color: var(--color-stone-800);
-    &:first-child { margin-top: 0; }
-  }
-  :deep(h2) {
-    font-family: var(--font-display);
-    font-size: 19px;
-    margin: 22px 0 10px;
-    color: var(--color-stone-800);
-  }
-  :deep(h3) {
-    font-size: 16px;
-    margin: 18px 0 8px;
-    color: var(--color-stone-800);
-  }
-  :deep(p) { margin-bottom: 12px; }
-  :deep(ul), :deep(ol) { margin: 10px 0 14px; padding-left: 22px; }
-  :deep(li) { margin-bottom: 6px; }
-  :deep(li::marker) { color: var(--color-stone-700); }
-  :deep(strong) { color: var(--color-stone-800); font-weight: 600; }
-  :deep(blockquote) {
-    border-left: 3px solid var(--color-amber-300);
-    background: var(--color-amber-50);
-    padding: 12px 16px;
-    margin: 14px 0;
-    border-radius: 0 var(--radius-md) var(--radius-md) 0;
-    color: var(--color-stone-700);
-  }
-  :deep(code) {
-    font-family: var(--font-mono);
-    font-size: 13px;
-    background: var(--color-stone-100);
-    padding: 2px 6px;
-    border-radius: 4px;
-    color: var(--color-stone-800);
-  }
-  :deep(pre) {
-    background: var(--color-stone-900);
-    color: var(--color-stone-100);
-    padding: 16px;
-    border-radius: 12px;
-    overflow-x: auto;
-    margin: 14px 0;
-    font-family: var(--font-mono);
-    font-size: 13px;
-    line-height: 1.6;
-    code { background: transparent; padding: 0; color: inherit; }
-  }
-  :deep(table) {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 14px 0;
-    font-size: 14px;
-  }
-  :deep(th) {
-    background: var(--color-stone-100);
-    padding: 8px 12px;
-    text-align: left;
-    font-weight: 600;
-    color: var(--color-stone-700);
-    border-bottom: 2px solid var(--color-stone-200);
-  }
-  :deep(td) { padding: 8px 12px; border-bottom: 1px solid var(--color-stone-100); }
-  :deep(tr:hover td) { background: var(--color-stone-50); }
-  :deep(hr) { border: none; border-top: 1px solid var(--color-stone-200); margin: 22px 0; }
-}
-
-// ---- 行动项 ----
-.action-items {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.action-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 12px 14px;
-  background: var(--color-stone-50);
-  border: 1px solid var(--color-stone-200);
-  border-radius: 12px;
-}
-
-.action-checkbox {
-  width: 18px;
-  height: 18px;
-  border: 2px solid var(--color-stone-300);
-  border-radius: 50%;
-  flex-shrink: 0;
-  margin-top: 2px;
-  cursor: pointer;
-  transition: border-color 0.15s ease;
-
-  &:hover { border-color: var(--color-stone-800); }
-}
-
-.action-content { flex: 1; min-width: 0; }
-
-.action-text {
-  font-size: 14px;
-  font-weight: 500;
+  font-weight: 700;
   color: var(--color-stone-800);
+}
+
+.state-text {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-stone-700);
+}
+
+.state-hint {
+  font-size: 13px;
+  color: var(--color-stone-400);
   line-height: 1.6;
 }
 
-// ---- 主题列表 ----
-.theme-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+.state-error {
+  max-width: 560px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--color-error);
+  word-break: break-word;
+  white-space: pre-wrap;
 }
 
-.theme-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 14px;
-  background: var(--color-stone-50);
-  border: 1px solid var(--color-stone-200);
-  border-radius: 12px;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+.regenerate-error {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--color-error-bg);
+  color: var(--color-error);
+  font-size: 13px;
+  line-height: 1.6;
+  word-break: break-word;
+}
 
-  &:hover {
-    border-color: var(--color-amber-300);
-    box-shadow: var(--shadow-sm);
+// ---- 模板切换按钮（窄屏时仅显示图标） ----
+@media (max-width: 640px) {
+  .template-switch-btn {
+    max-width: 140px;
+    padding: 0 8px;
   }
 }
 
-.theme-number {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  background: var(--color-amber-100);
-  color: var(--color-stone-800);
-  font-size: 13px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.theme-name {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--color-stone-800);
-  line-height: 1.5;
-}
-
 // ============================================================
-// 笔记 + 实时转录 + 播放器
+// 笔记 + 转录 + 播放器
 // ============================================================
 .side-header {
   display: flex;
@@ -1559,7 +1795,7 @@ onBeforeUnmount(() => {
   color: var(--color-stone-800);
 }
 
-// 实时转录顶部：仅会议标题 + 会议时间
+// 转录顶部：仅会议标题 + 会议时间
 .transcript-title-wrap {
   flex: 1;
   min-width: 0;
@@ -1653,7 +1889,7 @@ onBeforeUnmount(() => {
   &::placeholder { color: var(--color-stone-400); }
 }
 
-// ---- 实时转录（与实时会议室一致的参考图格式：彩色说话人 + 灰色时间 + 正文） ----
+// ---- 转录列表（彩色说话人 + 灰色时间 + 正文） ----
 .transcript-scroll {
   flex: 1;
   min-height: 0;
@@ -1665,11 +1901,42 @@ onBeforeUnmount(() => {
 }
 
 .transcript-line {
-  padding: 10px 0;
+  padding: 10px 8px;
+  border-radius: 10px;
+  border-left: 3px solid transparent;
+  transition: background 0.2s ease, border-color 0.2s ease;
 
   &.plain {
     .tl-text { color: var(--color-stone-600); }
   }
+
+  &.clickable {
+    cursor: pointer;
+
+    &:hover {
+      background: var(--color-stone-50);
+    }
+  }
+
+  // 当前播放句高亮
+  &.active {
+    background: #F2F6FE;
+    border-left-color: #4B7FE3;
+
+    .tl-text {
+      color: var(--color-stone-900);
+    }
+  }
+
+  // 点击定位后的闪烁高亮
+  &.flash {
+    animation: transcript-flash 0.5s ease-in-out 2;
+  }
+}
+
+@keyframes transcript-flash {
+  0%, 100% { background: #F2F6FE; }
+  50% { background: #DCE9FF; }
 }
 
 .tl-head {
@@ -1910,13 +2177,13 @@ onBeforeUnmount(() => {
     .pane-minutes.collapsed { height: auto; }
     .pane-notes.collapsed { height: auto; }
 
-    // 平移态：实时转录排在纪要之后、笔记之前
+    // 平移态：转录区排在纪要之后、笔记之前
     &.transcript-left {
       .pane-transcript { order: 2; height: 420px; }
       .pane-notes { order: 3; }
     }
 
-    // 缩小态：实时转录高度收缩
+    // 缩小态：转录区高度收缩
     &.is-shrunk {
       .pane-transcript { height: 260px; }
     }
@@ -1933,7 +2200,7 @@ onBeforeUnmount(() => {
   }
 
   .minutes-body {
-    padding: 16px 16px 22px;
+    padding: 14px 16px 22px;
   }
 
   .pane-notes,
@@ -1961,11 +2228,6 @@ onBeforeUnmount(() => {
 
   .pane-minutes .minutes-body {
     overflow-y: visible;
-  }
-
-  .module-tab {
-    padding: 6px 12px;
-    font-size: 12px;
   }
 
   .player-skip {

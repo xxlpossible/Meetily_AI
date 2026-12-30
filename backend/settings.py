@@ -22,9 +22,8 @@ _SECTION_META: dict[str, tuple] = {
     'dashscope':          ('DASHSCOPE',    ['api_key', 'workspace_id', 'base_url']),
     'rerank':             ('RERANK',       ['model', 'base_url', 'api_key']),
     'chat_model':         ('CHAT_MODEL',    ['model', 'base_url', 'api_key']),
-    'meeting_model':      ('MEETING_MODEL', ['model', 'base_url', 'api_key']),
-    'rewrite_model':      ('REWRITE_MODEL', ['model', 'base_url', 'api_key']),
-    'router_model':       ('ROUTER_MODEL',  ['model', 'base_url', 'api_key']),
+    'llm':                ('LLM',           ['model', 'base_url', 'api_key']),
+    'decision_model':     ('DECISION_MODEL', ['model', 'base_url', 'api_key']),
     'embeddings':         ('EMBEDDINGS',    ['model', 'base_url', 'api_key']),
 }
 
@@ -40,9 +39,13 @@ class Settings(BaseSettings):
     coturn_shared_secret: SecretStr | None = None
     coturn_shared_secret_file: str | None = None
     webrtc_require_turn: bool = False
-    meeting_chunk_character_limit: int = Field(default=12_000, ge=1_000)
+    meeting_chunk_character_limit: int = Field(default=100_000, ge=1_000)
     meeting_chunk_overlap_segments: int = Field(default=1, ge=0, le=20)
     coturn_credential_ttl_seconds: int = Field(default=3600, ge=60, le=86_400)
+    # 实时语音识别（DashScope 实时 ASR）
+    realtime_asr_model: str = "qwen-audio-3.1-asr-flash-streaming"
+    realtime_asr_vad_model: str = "far_field_meeting_16k"
+    realtime_asr_max_sentence_silence: int = Field(default=800, ge=200, le=6000)
 
     @staticmethod
     def get_all_config():
@@ -126,20 +129,41 @@ class Settings(BaseSettings):
         prefix, fields = _SECTION_META['chat_model']
         return self._merge_env(self._get_section('chat_model'), prefix, fields)
 
-    def get_meeting_model_config(self):
-        """Meeting analysis model, falling back field-by-field to chat_model."""
-        prefix, fields = _SECTION_META['meeting_model']
-        meeting = self._merge_env(self._get_section('meeting_model'), prefix, fields)
+    def get_llm_config(self):
+        """纪要与对话统一模型（llm 节），逐字段回退 chat_model 节。"""
+        prefix, fields = _SECTION_META['llm']
+        llm = self._merge_env(self._get_section('llm'), prefix, fields)
         chat = self.get_chat_model_config()
-        return {field: meeting.get(field) or chat.get(field) for field in fields}
+        return {field: llm.get(field) or chat.get(field) for field in fields}
 
-    def get_rewrite_model_config(self):
-        prefix, fields = _SECTION_META['rewrite_model']
-        return self._merge_env(self._get_section('rewrite_model'), prefix, fields)
-
-    def get_router_model_config(self):
-        prefix, fields = _SECTION_META['router_model']
-        return self._merge_env(self._get_section('router_model'), prefix, fields)
+    def get_decision_model_config(self):
+        """
+        百炼决策模型（decision_model 节），意图路由专用。
+        model 缺省 "decision-model"；base_url/api_key 逐字段回退 dashscope 节。
+        dashscope.base_url 为原生 .../api/v1 端点时转换为同 host 的
+        /compatible-mode/v1（OpenAI 兼容端点）；无法推导时要求显式配置。
+        """
+        prefix, fields = _SECTION_META['decision_model']
+        decision = self._merge_env(self._get_section('decision_model'), prefix, fields)
+        dashscope = self.get_dashscope_config()
+        result = {field: decision.get(field) or dashscope.get(field) for field in fields}
+        result['model'] = result.get('model') or 'decision-model'
+        base_url = (result.get('base_url') or '').rstrip('/')
+        # 兼容把完整端点（.../compatible-mode/v1/systemone）写进配置的情况：统一归一为基地址
+        if base_url.endswith('/systemone'):
+            base_url = base_url[:-len('/systemone')].rstrip('/')
+        if base_url.endswith('/compatible-mode/v1'):
+            result['base_url'] = base_url
+        elif base_url.endswith('/api/v1'):
+            # https://{ws}.cn-beijing.maas.aliyuncs.com/api/v1 → https://{ws}.../compatible-mode/v1
+            result['base_url'] = base_url[:-len('/api/v1')] + '/compatible-mode/v1'
+        elif not base_url:
+            raise ConfigNotFoundError(
+                'decision_model.base_url 未配置且无法从 dashscope.base_url 推导，请显式配置 DECISION_MODEL_BASE_URL')
+        else:
+            raise ConfigNotFoundError(
+                f'decision_model.base_url 无法推导 OpenAI 兼容端点（{base_url}），请显式配置以 /compatible-mode/v1 结尾的地址')
+        return result
 
     def get_embeddings_config(self):
         prefix, fields = _SECTION_META['embeddings']

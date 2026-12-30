@@ -1,15 +1,7 @@
-import asyncio
 import json
 import re
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    HTTPException,
-    Query,
-    WebSocket,
-    WebSocketDisconnect,
-)
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
@@ -19,16 +11,22 @@ from app.api.request import (
     ChatMessageQuery,
     ChatMessageUpdate,
     ChatSSERequest,
-    UserQA,
     UserTempQA,
 )
-from core.database.models.chat_session import ChatSession, ChatSessionDao
+from core.database.models.chat_session import ChatScope, ChatSessionDao
 from core.database.models.chatmessage import ChatMessageDao
 from core.database.models.user import User
-from services.chat_service import stream_chat_messages
-from core.llm.client import llm_service
+from services.chat_scope_service import (
+    ScopeValidationError,
+    dedupe_ids,
+    resolve_chat_session,
+    resolve_live_default_session,
+    validate_limits,
+    validate_ownership,
+    validate_scope_requirements,
+)
+from services.chat_service import persist_chat_message, stream_chat_messages
 from app.api.deps import get_current_user
-from utils.security import TOKEN_TYPE_ACCESS, decode_token
 
 router = APIRouter(prefix='/chat', tags=['chat'])
 
@@ -36,7 +34,7 @@ router = APIRouter(prefix='/chat', tags=['chat'])
 def _generate_session_name(question: str) -> str:
     """
     根据用户第一条问题生成会话名称。
-    
+
     规则：
     - 去除首尾空白
     - 过滤特殊字符，仅保留中文、英文、数字、空格
@@ -44,22 +42,22 @@ def _generate_session_name(question: str) -> str:
     """
     if not question:
         return "新会话"
-    
-    # 去除首尾空白
+
     cleaned = question.strip()
-    # 过滤特殊字符（仅保留中文、英文、数字、空格）
     cleaned = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9\s]', '', cleaned)
-    # 去除多余空白
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-    
+
     if not cleaned:
         return "新会话"
-    
-    # 截取前 20 个字符
+
     max_len = 20
     if len(cleaned) <= max_len:
         return cleaned
     return cleaned[:max_len] + "…"
+
+
+def _raise_http(exc: ScopeValidationError) -> None:
+    raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
 
 @router.post('/sse/chat', summary="SSE 流式聊天")
@@ -68,43 +66,84 @@ async def chat_sse(
     current_user: User = Depends(get_current_user)
 ):
     """
-    SSE 事件流：
-    - event: start     data: {"question": "..."}
-    - event: streaming data: {"text": "token 片段"}
-    - event: done      data: {"text": "完整回答"}
-    - event: error     data: {"message": "错误信息", "partial": "..."}
+    SSE 事件流（start/streaming/done/error）：
+    - event: start     data: {"status":"start","question":"...","session_id":"..."}
+    - event: streaming data: {"status":"streaming","text":"token 片段"}
+    - event: done      data: {"status":"done","text":"完整回答","sources":[...]}
+    - event: error     data: {"status":"error","message":"错误信息","partial":"..."}
+
+    请求体：question / session_id / scope(global|meeting_live|meeting_minutes) /
+            meeting_id / meeting_ids(≤5) / knowledge_ids(≤5) / enable_thinking
+    - scope=meeting_live：会中默认会话（每用户每会议唯一，get_or_create_default_live）
+    - scope=meeting_minutes：单会议纪要，meeting_id 必填
+    - scope=global：多会议（≤5）+ 多知识库（≤5）
     """
-    meeting_ids = body.meeting_ids or []
-    knowledge_ids = body.knowledge_ids or []
     user_id = current_user.id
-    
-    # 首次收到消息时，自动创建 Session
-    existing = ChatSessionDao.get_by_session_id(session_id=body.session_id)
-    if existing is None:
-        session_name = _generate_session_name(body.question)
-        ChatSessionDao.add(ChatSession(
-            session_id=body.session_id,
-            session_name=session_name,
+    try:
+        scope, meeting_ids = validate_scope_requirements(
+            body.scope, body.meeting_id, body.meeting_ids or [], body.knowledge_ids or []
+        )
+        knowledge_ids = dedupe_ids(body.knowledge_ids)
+        meeting_id = body.meeting_id if scope in ("meeting_live", "meeting_minutes") else None
+        if scope in ("meeting_live", "meeting_minutes") and not meeting_id:
+            meeting_id = meeting_ids[0] if meeting_ids else None
+        validate_ownership(
             user_id=user_id,
             meeting_ids=meeting_ids,
             knowledge_ids=knowledge_ids,
-            need_kb=body.need_kb,
-        ))
-        logger.info(f"🎯会话开始 SSE自动创建会话: session_id={body.session_id}, name={session_name}")
-    
+        )
+        session_exists = (
+            ChatSessionDao.get_by_session_id(body.session_id, user_id=user_id) is not None
+        )
+        session = resolve_chat_session(
+            session_id=body.session_id,
+            user_id=user_id,
+            scope=scope,
+            meeting_id=meeting_id,
+            meeting_ids=meeting_ids,
+            knowledge_ids=knowledge_ids,
+            enable_thinking=body.enable_thinking,
+            session_name=_generate_session_name(body.question),
+        )
+    except ScopeValidationError as exc:
+        _raise_http(exc)
+
+    effective_session_id = session.session_id
+    logger.info(
+        f"SSE 会话已就绪: session_id={effective_session_id}, scope={scope}, "
+        f"meeting_id={meeting_id}, meetings={len(meeting_ids)}, kbs={len(knowledge_ids)}"
+    )
+
+    # 重试去重：同一 client_msg_id 已落库过用户消息时不再重复落库
+    skip_user_persist_turn: int | None = None
+    if session_exists and body.client_msg_id:
+        try:
+            last_messages, _ = ChatMessageDao.get_session_messages(
+                session_id=effective_session_id, user_id=user_id, page_num=1, page_size=500
+            )
+            for m in reversed(last_messages):
+                if m.role == "user" and (m.content or "").strip() == body.question.strip():
+                    skip_user_persist_turn = m.turn_index
+                    break
+        except Exception as exc:  # noqa: BLE001 —— 去重失败不影响主流程
+            logger.warning(f"SSE 重试去重检查失败: {exc}")
+
     async def event_generator():
         """将核心对话逻辑的消息转换为 SSE 格式"""
         async for msg in stream_chat_messages(
             question=body.question,
-            session_id=body.session_id,
+            session_id=effective_session_id,
             user_id=user_id,
+            scope=scope,
+            meeting_id=meeting_id,
             meeting_ids=meeting_ids,
-            need_kb=body.need_kb,
             knowledge_ids=knowledge_ids,
+            enable_thinking=body.enable_thinking,
+            existing_user_turn_index=skip_user_persist_turn,
         ):
             status = msg.get('status', 'unknown')
             yield f"event: {status}\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
-    
+
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
@@ -116,86 +155,106 @@ async def chat_sse(
     )
 
 
-async def _retrieve_temp_kb_context(
-    question: str,
-    knowledge_ids: list[str],
-    user_id: int,
-) -> str:
-    """会中临时对话：按用户选择的知识库检索相关片段（仅检索有权访问的知识库）。"""
-    from core.database.models.knowledge import KnowledgeDao
-    from rag.embedding import db_manager
-    from rag.rerank import rerank
+@router.post('/temp/question', description="会中问答（持久化默认会话，NDJSON 流式）")
+async def temp_chat(body: UserTempQA, current_user: User = Depends(get_current_user)):
+    """
+    会中实时问答（旧路径保留，改造为持久化默认会话 + 统一 RAG 链路）。
 
-    accessible_ids = [
-        kb_id for kb_id in knowledge_ids
-        if KnowledgeDao.get_by_id(k_id=kb_id, user_id=user_id) is not None
-    ]
-    if not accessible_ids:
-        return ""
+    请求体：{meeting_id, question, knowledge_ids?, session_id?, enable_thinking?}
+    - 内部 get_or_create_default_live(user_id, meeting_id) 保证每用户每会议唯一默认会话
+    - 未传 session_id 时由服务端生成，并在首个事件返回：
+      {"event":"session","session_id":"..."}
 
-    collection_docs: dict[str, list[str]] = {}
-    for kb_id in accessible_ids:
-        col_name = f"collection_kb_{kb_id}"
-        try:
-            result = await asyncio.to_thread(
-                db_manager.search,
-                collection_name=col_name,
-                query_text=question,
-                n_results=8,
-            )
-            docs = (result.get("documents") or [[]])[0]
-            filtered = [
-                d.strip() for d in docs
-                if d and isinstance(d, str) and d.strip()
-            ]
-            if filtered:
-                collection_docs[col_name] = list(dict.fromkeys(filtered))
-        except Exception as exc:
-            logger.warning(f"[temp_chat] 检索知识库 {kb_id} 失败: {exc}")
-
-    if not collection_docs:
-        return ""
+    NDJSON 事件（每行一个 JSON）：
+    - {"event":"session","session_id":"..."}                会话标识（首行）
+    - {"delta":"token 片段"}                                逐 token 输出
+    - {"event":"done","sources":[...]}                      完成（附引用来源）
+    - {"status":"error","message":"..."}                    异常
+    """
+    user_id = current_user.id
+    question = (body.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="question 不能为空")
+    meeting_id = (body.meeting_id or "").strip()
+    if not meeting_id:
+        raise HTTPException(status_code=400, detail="meeting_id 不能为空")
 
     try:
-        reranked, _ = await rerank.rerank_multi_collection(
-            question=question,
-            collection_docs=collection_docs,
-            top_k=5,
+        _, knowledge_ids = validate_limits(None, body.knowledge_ids or [])
+        validate_ownership(
+            user_id=user_id,
+            meeting_ids=[meeting_id],
+            knowledge_ids=knowledge_ids,
         )
-        return "\n".join(reranked)
-    except Exception as exc:
-        logger.warning(f"[temp_chat] 知识库重排序失败: {exc}")
-        merged: list[str] = []
-        for docs in collection_docs.values():
-            merged.extend(docs)
-        return "\n".join(merged[:5])
-
-
-@router.post('/temp/question', description="临时对话")
-async def temp_chat(body: UserTempQA, current_user: User = Depends(get_current_user)):
-    knowledge_ids = [kb for kb in (body.knowledge_ids or []) if kb]
-    if knowledge_ids:
-        kb_context = await _retrieve_temp_kb_context(
-            body.question or "",
-            knowledge_ids,
-            current_user.id,
+        session, _created = resolve_live_default_session(
+            user_id=user_id,
+            meeting_id=meeting_id,
+            session_id=body.session_id,
+            knowledge_ids=knowledge_ids if body.knowledge_ids is not None else None,
+            enable_thinking=body.enable_thinking,
+            session_name=_generate_session_name(question) if _created else None,
         )
-        if kb_context:
-            context = (
-                f"{body.text or ''}\n\n"
-                f"【相关知识库文件片段】\n{kb_context}"
+    except ScopeValidationError as exc:
+        _raise_http(exc)
+
+    effective_session_id = session.session_id
+    # 生效的知识库：请求显式传了就用请求值，否则沿用会话已保存的
+    effective_knowledge_ids = knowledge_ids if body.knowledge_ids is not None else list(session.knowledge_ids or [])
+    # 生效的思考开关：请求显式传了就用请求值，否则沿用会话已保存的
+    effective_thinking = (
+        bool(body.enable_thinking)
+        if body.enable_thinking is not None
+        else bool(session.enable_thinking)
+    )
+
+    # 重试去重：同一 client_msg_id（或相同问题）已落库过用户消息时不再重复落库
+    skip_user_persist_turn: int | None = None
+    if body.client_msg_id:
+        try:
+            last_messages, _ = ChatMessageDao.get_session_messages(
+                session_id=effective_session_id, user_id=user_id, page_num=1, page_size=500
             )
-        else:
-            context = body.text or ""
-    else:
-        context = body.text or ""
+            for m in reversed(last_messages):
+                if m.role == "user" and (m.content or "").strip() == question.strip():
+                    skip_user_persist_turn = m.turn_index
+                    break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"temp 重试去重检查失败: {exc}")
 
     async def stream_response():
-        async for chunk in llm_service.stream_answer(context, body.question, chat_history=body.history):
-            yield chunk
+        yield json.dumps(
+            {"event": "session", "session_id": effective_session_id}, ensure_ascii=False
+        ) + "\n"
+        async for msg in stream_chat_messages(
+            question=question,
+            session_id=effective_session_id,
+            user_id=user_id,
+            scope=ChatScope.MEETING_LIVE.value,
+            meeting_id=meeting_id,
+            meeting_ids=[meeting_id],
+            knowledge_ids=effective_knowledge_ids,
+            enable_thinking=effective_thinking,
+            existing_user_turn_index=skip_user_persist_turn,
+        ):
+            status = msg.get("status")
+            if status == "streaming":
+                yield json.dumps({"delta": msg.get("text", "")}, ensure_ascii=False) + "\n"
+            elif status == "done":
+                yield json.dumps(
+                    {"event": "done", "sources": msg.get("sources", [])}, ensure_ascii=False
+                ) + "\n"
+            elif status == "error":
+                yield json.dumps(
+                    {"status": "error", "message": msg.get("message", "对话失败")},
+                    ensure_ascii=False,
+                ) + "\n"
+            # start 事件在 NDJSON 协议中由 session 事件替代
 
-    generator = stream_response()
-    return StreamingResponse(generator, media_type="text/event-stream")
+    return StreamingResponse(
+        stream_response(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post('/list', summary="获取聊天记录列表")
@@ -204,15 +263,10 @@ async def get_chat_message_list(
     current_user: User = Depends(get_current_user)
 ):
     """
-    分页查询指定会话的聊天记录。
-    
+    分页查询指定会话的聊天记录（每条含 sources 引用来源列表）。
+
     安全过滤：仅返回当前用户有权访问的消息（session_id + user_id 双重过滤）。
     排序方式：按 turn_index 升序（对话时间线），便于前端直接遍历渲染。
-    
-    前端回显建议：
-    - 直接遍历 items 数组，根据 role 区分左右气泡（user 右侧，assistant 左侧）
-    - turn_index 严格递增，前端无需二次排序
-    - total 用于分页判断，is_last_page = (page_num * page_size >= total)
     """
     if not body.session_id:
         raise HTTPException(status_code=400, detail="session_id 不能为空")
@@ -224,8 +278,23 @@ async def get_chat_message_list(
         page_size=body.page_size,
     )
 
+    items = []
+    for m in messages:
+        item = {
+            "chat_id": m.chat_id,
+            "session_id": m.session_id,
+            "role": m.role,
+            "content": m.content,
+            "turn_index": m.turn_index,
+            "user_id": m.user_id,
+            "sources": m.sources or [],
+            "create_time": str(m.create_time) if m.create_time else None,
+            "update_time": str(m.update_time) if m.update_time else None,
+        }
+        items.append(item)
+
     return resp_200(data={
-        "items": messages,
+        "items": items,
         "total": total,
         "session_id": body.session_id,
     })
@@ -234,24 +303,21 @@ async def get_chat_message_list(
 @router.post('/add', summary="添加单条聊天记录")
 async def insert_chat_message(chat_message: ChatMessageAdd, current_user: User = Depends(get_current_user)):
     """
-    添加一条聊天记录（用户输入或助手输出）。
-    
-    - session_id: 会话ID（由前端生成）
-    - role: user / assistant
-    - content: 消息内容
-    - turn_index: 轮次序号
+    添加一条聊天记录（用户输入或助手输出）。仅写 MySQL（不再双写 Chroma 记忆）。
+    仅允许向自己的会话追加消息。
     """
-    from rag.memory import persist_chat_message
-    
-    # 写入 MySQL + Chroma（通过 context_builder 统一处理）
+    if not chat_message.session_id:
+        raise HTTPException(status_code=400, detail="session_id 不能为空")
+    session = ChatSessionDao.get_by_session_id(chat_message.session_id)
+    if session is not None and session.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="无权操作该会话")
     persist_chat_message(
         session_id=chat_message.session_id,  # pyright: ignore[reportArgumentType]
         user_id=current_user.id,
-        role=chat_message.role,
-        content=chat_message.content,
-        turn_index=chat_message.turn_index,
+        role=chat_message.role or "user",
+        content=chat_message.content or "",
+        turn_index=chat_message.turn_index or 0,
     )
-    
     return resp_200()
 
 
@@ -274,116 +340,3 @@ async def delete_message(chat_id: int, current_user: User = Depends(get_current_
     if not deleted:
         raise HTTPException(status_code=403, detail="无权操作或未查询到该聊天")
     return resp_200(message="删除成功")
-
-
-# @router.websocket("/ws/chat")
-# async def chat_stream(
-#     websocket: WebSocket,
-#     session_id: str,
-#     task_ids: str | None = Query(None),
-#     need_kb: bool | None = Query(False),
-#     knowledge_ids: str | None = Query(None),
-#     token: str | None = Query(None)
-# ):
-#     """
-#     WebSocket 聊天接口。
-    
-#     每次调用代表开启一个新会话（由前端传入 session_id）。
-#     首次收到消息时，如果 session 不存在则自动创建 ChatSession 记录。
-    
-#     参数：
-#     - task_ids: 多个会议ID，用逗号分隔（如 "id1,id2,id3"），对应会议内容集合 collection_meeting_{meeting_id}
-#     - need_kb: 是否需要查询知识库
-#     - knowledge_ids: 知识库ID列表，用逗号分隔（如 "kb1,kb2"），对应知识库集合 collection_kb_{id}
-#     - token: 认证 token
-    
-#     集合命名规则：
-#     - 会议内容：collection_meeting_{meeting_id}
-#     - 知识库：collection_kb_{knowledge_id}
-#     - 记忆：chat_memory_{user_id}
-#     """
-#     # === 第一步：Token 认证 ===
-#     if not token:
-#         await websocket.accept()
-#         await websocket.close(code=4401)
-#         logger.warning("🔒 WebSocket 连接因未提供 Token 被拒绝")
-#         return
-#     try:
-#         payload = decode_token(token, expected_type=TOKEN_TYPE_ACCESS)
-#     except HTTPException:
-#         await websocket.accept()
-#         await websocket.close(code=4401)
-#         logger.warning("🔒 WebSocket 连接因 Token 无效或过期被拒绝")
-#         return
-    
-#     user_id = payload.get("user_id")
-    
-#     # 解析 task_ids 和 knowledge_ids
-#     task_id_list = [t.strip() for t in task_ids.split(",") if t.strip()] if task_ids else []
-#     knowledge_id_list = [k.strip() for k in knowledge_ids.split(",") if k.strip()] if knowledge_ids else []
-
-#     # === 第二步：接受连接 ===
-#     await websocket.accept()
-#     client_info = f"{websocket.client.host}:{websocket.client.port}"
-#     logger.info(f"🎧 WebSocket 连接已建立（客户端: {client_info}，session_id: {session_id}，task_ids: {task_id_list}，need_kb: {need_kb}，knowledge_ids: {knowledge_id_list}）")
-
-#     # === 第三步：设置超时和消息循环 ===
-#     session_created = False
-#     try:
-#         while True:
-#             try:
-#                 data = await asyncio.wait_for(
-#                     websocket.receive_json(),
-#                     timeout=300
-#                 )
-#             except TimeoutError:
-#                 logger.info(f"⏰ WebSocket 连接超时（{300} 秒无消息），自动关闭")
-#                 await websocket.close(code=4000)
-#                 break
-
-#             if isinstance(data, dict) and data.get("type") == "close":
-#                 logger.info("👋 收到客户端主动关闭请求")
-#                 break
-
-#             question = data.get('text') if isinstance(data, dict) else None
-#             if not question or not str(question).strip():
-#                 await websocket.send_json({"status": "error", "message": "问题不能为空"})
-#                 continue
-
-#             # 首次收到有效消息时，自动创建 Session
-#             if not session_created:
-#                 existing = ChatSessionDao.get_by_session_id(session_id=session_id)
-#                 if existing is None:
-#                     session_name = _generate_session_name(str(question).strip())
-#                     ChatSessionDao.add(ChatSession(
-#                         session_id=session_id,
-#                         session_name=session_name,
-#                         user_id=user_id,
-#                         meeting_ids=task_id_list,
-#                         knowledge_ids=knowledge_id_list,
-#                         need_kb=need_kb,
-#                     ))
-#                     logger.info(f"🎯 自动创建会话: session_id={session_id}, name={session_name}")
-#                 session_created = True
-
-#             try:
-#                 await stream_chat_answer(
-#                     websocket, str(question).strip(), 
-#                     session_id=session_id, user_id=user_id,
-#                     meeting_ids=task_id_list,
-#                     need_kb=need_kb,
-#                     knowledge_ids=knowledge_id_list
-#                 )
-#             except WebSocketDisconnect:
-#                 raise
-#             except Exception as e:
-#                 logger.error("❌ 处理用户问题失败", exc_info=True)
-#                 await websocket.send_json({"status": "error", "message": f"处理失败: {e}"})
-
-#     except WebSocketDisconnect:
-#         logger.info("❎ WebSocket 客户端主动断开连接")
-#     except Exception:
-#         logger.error("❌ WebSocket 异常", exc_info=True)
-#     finally:
-#         await websocket.close()
-#         logger.info("🧹 WebSocket 连接已清理关闭")

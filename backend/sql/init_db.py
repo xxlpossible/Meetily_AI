@@ -8,7 +8,7 @@
 功能：
     1. 从 config.yaml 读取 MySQL 连接信息
     2. 自动创建数据库（如不存在）
-    3. 执行 graduation_db.sql 建表脚本
+    3. 执行 meetily_db.sql 建表脚本
 """
 
 import os
@@ -26,7 +26,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # backend 根目录
 BACKEND_DIR = SCRIPT_DIR.parent
 # SQL 文件路径
-SQL_FILE = SCRIPT_DIR / "graduation_db.sql"
+SQL_FILE = SCRIPT_DIR / "meetily_db.sql"
 # config.yaml 路径
 CONFIG_FILE = BACKEND_DIR / "config.yaml"
 

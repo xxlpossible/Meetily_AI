@@ -1,13 +1,26 @@
 // ============================================================
 // Chat Store — Session-based AI 对话状态管理
-// 管理会话列表 / 当前会话消息 / 流式输出状态 / 新建会话选择
+// 管理会话列表（按 scope/meeting_id）/ 当前会话消息（含 sources）/ 流式输出状态
+// 注意：need_kb 已移除，知识库按 knowledge_ids 非空决定是否检索
 // ============================================================
 
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { chatApi, knowledgeApi, meetingApi } from '@/api'
-import type { ChatSession, ChatMessageItem, KnowledgeItem, MeetingItem } from '@/api/types'
+import type {
+  ChatSession,
+  ChatMessageItem,
+  ChatScope,
+  ChatSource,
+  KnowledgeItem,
+  MeetingItem,
+  SessionListFilter,
+} from '@/api/types'
 import { MeetingStatus } from '@/api/types'
+
+/** 单条会话最多可选的会议 / 知识库数量（与后端上限一致） */
+export const MAX_CONTEXT_MEETINGS = 5
+export const MAX_CONTEXT_KNOWLEDGE = 5
 
 export interface ChatMessage {
   chat_id?: number
@@ -15,7 +28,8 @@ export interface ChatMessage {
   content: string
   timestamp: string
   streaming?: boolean
-  sources?: string[]
+  /** 引用来源（assistant 消息，后端结构化 sources） */
+  sources?: ChatSource[]
 }
 
 export const useChatStore = defineStore('chat', () => {
@@ -26,6 +40,9 @@ export const useChatStore = defineStore('chat', () => {
   const sessionPageSize = ref(20)
   const sessionLoading = ref(false)
   const sessionSearch = ref('')
+  /** 当前列表过滤条件（对话页固定 scope=global） */
+  const sessionScopeFilter = ref<ChatScope | null>(null)
+  const sessionMeetingIdFilter = ref<string | null>(null)
 
   // ===== 当前会话 =====
   const currentSession = ref<ChatSession | null>(null)
@@ -47,33 +64,52 @@ export const useChatStore = defineStore('chat', () => {
   // ===== 已选项（新建/修改讨论范围）=====
   const selectedMeetingIds = ref<string[]>([])
   const selectedKnowledgeIds = ref<string[]>([])
-  const needKb = ref(false)
 
   // ===== 计算属性 =====
   const currentSessionId = computed(() => currentSession.value?.session_id || null)
-  const hasSelection = computed(() => selectedMeetingIds.value.length > 0 || selectedKnowledgeIds.value.length > 0 || needKb.value)
+  const hasSelection = computed(
+    () => selectedMeetingIds.value.length > 0 || selectedKnowledgeIds.value.length > 0,
+  )
 
   // ===== Actions: 会话列表 =====
 
-  /** 获取会话列表 */
-  async function loadSessions(page = 1): Promise<void> {
+  /**
+   * 获取会话列表
+   * @param page 页码
+   * @param filter 过滤 { scope?, meeting_id? }（未传沿用上次过滤；都未传返回全部）
+   */
+  async function loadSessions(page = 1, filter?: SessionListFilter): Promise<void> {
     sessionLoading.value = true
     sessionPage.value = page
+    if (filter) {
+      sessionScopeFilter.value = filter.scope ?? null
+      sessionMeetingIdFilter.value = filter.meeting_id ?? null
+    }
+    const effectiveFilter: SessionListFilter = {
+      scope: sessionScopeFilter.value,
+      meeting_id: sessionMeetingIdFilter.value,
+    }
     try {
-      const data = await chatApi.getSessionList(sessionPage.value, sessionPageSize.value)
+      const data = await chatApi.getSessionList(
+        sessionPage.value,
+        sessionPageSize.value,
+        effectiveFilter,
+      )
       let items = data.items
       // 前端搜索过滤
       if (sessionSearch.value) {
         const keyword = sessionSearch.value.toLowerCase()
-        items = items.filter(s => (s.session_name || '').toLowerCase().includes(keyword))
+        items = items.filter(s => (s.session_name || '新会话').toLowerCase().includes(keyword))
       }
       sessionList.value = items
       sessionTotal.value = data.total
 
-      // 如果当前会话不在刷新后的列表中（例如本地创建但未发消息的会话被丢弃），清空当前会话
+      // 当前会话不在刷新后的列表中时，仅清理"已落库但已不存在"的会话；
+      // 本地预创建（user_id=0 且无 update_time，首条消息尚未发送/未刷新）的会话保留
       if (currentSession.value) {
         const stillExists = items.some(s => s.session_id === currentSession.value!.session_id)
-        if (!stillExists) {
+        const isLocalOnly = currentSession.value.user_id === 0 && !currentSession.value.update_time
+        if (!stillExists && !isLocalOnly) {
           currentSession.value = null
           messages.value = []
         }
@@ -83,7 +119,7 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  /** 搜索会话 */
+  /** 搜索会话（沿用当前过滤条件） */
   function searchSessions(keyword: string): void {
     sessionSearch.value = keyword
     loadSessions(1)
@@ -160,50 +196,63 @@ export const useChatStore = defineStore('chat', () => {
 
   // ===== Actions: 选择管理 =====
 
-  /** 切换会议选择 */
-  function toggleMeeting(taskId: string): void {
+  /** 切换会议选择（超过上限时拒绝并返回 false） */
+  function toggleMeeting(taskId: string): boolean {
     const idx = selectedMeetingIds.value.indexOf(taskId)
     if (idx === -1) {
+      if (selectedMeetingIds.value.length >= MAX_CONTEXT_MEETINGS) return false
       selectedMeetingIds.value.push(taskId)
     } else {
       selectedMeetingIds.value.splice(idx, 1)
     }
+    return true
   }
 
-  /** 切换知识库选择 */
-  function toggleKnowledge(kbId: string): void {
+  /** 切换知识库选择（超过上限时拒绝并返回 false） */
+  function toggleKnowledge(kbId: string): boolean {
     const idx = selectedKnowledgeIds.value.indexOf(kbId)
     if (idx === -1) {
+      if (selectedKnowledgeIds.value.length >= MAX_CONTEXT_KNOWLEDGE) return false
       selectedKnowledgeIds.value.push(kbId)
     } else {
       selectedKnowledgeIds.value.splice(idx, 1)
     }
+    return true
   }
 
   /** 从会话信息恢复已选项 */
   function restoreSelectionFromSession(session: ChatSession): void {
-    selectedMeetingIds.value = [...(session.meeting_ids || [])]
-    selectedKnowledgeIds.value = [...(session.knowledge_ids || [])]
-    needKb.value = session.need_kb || false
+    selectedMeetingIds.value = [...(session.meeting_ids || [])].slice(0, MAX_CONTEXT_MEETINGS)
+    selectedKnowledgeIds.value = [...(session.knowledge_ids || [])].slice(0, MAX_CONTEXT_KNOWLEDGE)
   }
 
   /** 清除选择 */
   function clearSelection(): void {
     selectedMeetingIds.value = []
     selectedKnowledgeIds.value = []
-    needKb.value = false
   }
 
   // ===== Actions: 会话 CRUD =====
 
-  /** 创建新会话（本地预创建，WS 连接后在首次发消息时激活） */
-  function createLocalSession(sessionId: string, meetingIds: string[] = [], knowledgeIds: string[] = [], needKb: boolean = false): void {
+  /**
+   * 创建本地会话（首次发消息时由后端 SSE 落库）
+   * @param scope 会话场景（对话页固定 global）
+   */
+  function createLocalSession(
+    sessionId: string,
+    meetingIds: string[] = [],
+    knowledgeIds: string[] = [],
+    options: { scope?: ChatScope; meetingId?: string | null; enableThinking?: boolean } = {},
+  ): void {
     const newSession: ChatSession = {
       session_id: sessionId,
       session_name: null,
+      scope: options.scope || 'global',
+      meeting_id: options.meetingId ?? null,
+      is_default: false,
+      enable_thinking: options.enableThinking ?? false,
       meeting_ids: [...meetingIds],
       knowledge_ids: [...knowledgeIds],
-      need_kb: needKb,
       user_id: 0,
       create_time: null,
       update_time: null,
@@ -224,20 +273,55 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  /** 同步修改到后端 */
-  async function syncSessionContext(sessionId: string, meetingIds: string[], knowledgeIds: string[]): Promise<void> {
-    await chatApi.updateSession(sessionId, undefined, meetingIds, knowledgeIds, needKb.value)
-    // 更新本地状态
-    const session = sessionList.value.find(s => s.session_id === sessionId)
-    if (session) {
-      session.meeting_ids = meetingIds
-      session.knowledge_ids = knowledgeIds
-      session.need_kb = needKb.value
+  /**
+   * 同步修改到后端（meeting_ids / knowledge_ids / enable_thinking）
+   * 本地会话尚未落库时仅更新本地状态。
+   */
+  async function syncSessionContext(
+    sessionId: string,
+    meetingIds: string[],
+    knowledgeIds: string[],
+    enableThinking?: boolean,
+  ): Promise<void> {
+    const applyLocal = () => {
+      const session = sessionList.value.find(s => s.session_id === sessionId)
+      if (session) {
+        session.meeting_ids = meetingIds
+        session.knowledge_ids = knowledgeIds
+        if (enableThinking !== undefined) session.enable_thinking = enableThinking
+      }
+      if (currentSession.value?.session_id === sessionId) {
+        currentSession.value.meeting_ids = meetingIds
+        currentSession.value.knowledge_ids = knowledgeIds
+        if (enableThinking !== undefined) currentSession.value.enable_thinking = enableThinking
+      }
     }
+    const isPersisted = !!currentSession.value?.update_time
+      || sessionList.value.some(s => s.session_id === sessionId && !!s.update_time)
+    if (!isPersisted) {
+      applyLocal()
+      return
+    }
+    await chatApi.updateSession({
+      session_id: sessionId,
+      meeting_ids: meetingIds,
+      knowledge_ids: knowledgeIds,
+      enable_thinking: enableThinking,
+    })
+    applyLocal()
+  }
+
+  /** 更新会话思考开关（持久化到后端，若会话已存在） */
+  async function updateEnableThinking(sessionId: string, enable: boolean): Promise<void> {
+    const isPersisted = !!currentSession.value?.update_time
+      || sessionList.value.some(s => s.session_id === sessionId && !!s.update_time)
+    if (isPersisted) {
+      await chatApi.updateSession({ session_id: sessionId, enable_thinking: enable })
+    }
+    const session = sessionList.value.find(s => s.session_id === sessionId)
+    if (session) session.enable_thinking = enable
     if (currentSession.value?.session_id === sessionId) {
-      currentSession.value.meeting_ids = meetingIds
-      currentSession.value.knowledge_ids = knowledgeIds
-      currentSession.value.need_kb = needKb.value
+      currentSession.value.enable_thinking = enable
     }
   }
 
@@ -260,6 +344,7 @@ export const useChatStore = defineStore('chat', () => {
       content: '',
       timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       streaming: true,
+      sources: [],
     })
   }
 
@@ -271,16 +356,30 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  /** 完成流式输出 */
-  function finishAiMessage(): void {
+  /** 完成流式输出（可附带 sources 引用来源） */
+  function finishAiMessage(sources?: ChatSource[]): void {
     isStreaming.value = false
     const lastMsg = messages.value[messages.value.length - 1]
     if (lastMsg && lastMsg.role === 'assistant') {
       lastMsg.streaming = false
+      if (sources && sources.length > 0) {
+        lastMsg.sources = sources
+      }
     }
   }
 
-  /** 加载历史消息 */
+  /** 为指定会话设置/更新来源（用于 SSE done 事件晚于消息收尾的场景） */
+  function setMessageSources(sources: ChatSource[]): void {
+    for (let i = messages.value.length - 1; i >= 0; i--) {
+      const msg = messages.value[i]
+      if (msg.role === 'assistant') {
+        msg.sources = sources
+        return
+      }
+    }
+  }
+
+  /** 加载历史消息（映射 sources） */
   async function loadHistory(sessionId: string): Promise<void> {
     const data = await chatApi.getChatList(sessionId, 1, 100)
     messages.value = data.items.map((item: ChatMessageItem) => ({
@@ -288,6 +387,7 @@ export const useChatStore = defineStore('chat', () => {
       role: item.role,
       content: item.content,
       timestamp: item.create_time || new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      sources: item.sources || [],
     }))
   }
 
@@ -305,6 +405,8 @@ export const useChatStore = defineStore('chat', () => {
     sessionPageSize,
     sessionLoading,
     sessionSearch,
+    sessionScopeFilter,
+    sessionMeetingIdFilter,
     currentSession,
     messages,
     isStreaming,
@@ -320,7 +422,6 @@ export const useChatStore = defineStore('chat', () => {
     knowledgeLoading,
     selectedMeetingIds,
     selectedKnowledgeIds,
-    needKb,
 
     // Computed
     currentSessionId,
@@ -341,10 +442,12 @@ export const useChatStore = defineStore('chat', () => {
     createLocalSession,
     updateSessionName,
     syncSessionContext,
+    updateEnableThinking,
     addUserMessage,
     startAiMessage,
     appendAiText,
     finishAiMessage,
+    setMessageSources,
     loadHistory,
     clearMessages,
   }

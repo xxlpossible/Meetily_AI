@@ -8,10 +8,17 @@ import { ref, reactive, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
+import MinutesTemplatePicker from '@/components/MinutesTemplatePicker.vue'
 import { meetingApi } from '@/api'
 import { useMeetingStore } from '@/stores'
-import type { MeetingItem, MeetingStatusItem } from '@/api/types'
+import type { MeetingItem, MeetingStatusItem, MinutesTemplate } from '@/api/types'
 import { MeetingStatus } from '@/api/types'
+import {
+  DEFAULT_MINUTES_TEMPLATE,
+  getMinutesTemplateShortLabel,
+  normalizeMinutesTemplate,
+} from '@/config/minutesTemplates'
+import { minutesToMarkdown } from '@/utils/minutesMarkdown'
 import mascotUrl from '@/assets/mascot.png'
 
 const router = useRouter()
@@ -66,9 +73,14 @@ const joinDialogVisible = ref(false)
 const joinMeetingId = ref('')
 
 const createDialogVisible = ref(false)
-const createMeetingName = ref('')
-const createNeedSummary = ref(true)
+const createTemplate = ref<MinutesTemplate>(DEFAULT_MINUTES_TEMPLATE)
 const createLoading = ref(false)
+
+// 上传音频：选文件后先弹出模板选择弹窗，确认后再上传（会议名沿用文件名，可会后重命名）
+const uploadDialogVisible = ref(false)
+const uploadPendingFile = ref<File | null>(null)
+const uploadTemplate = ref<MinutesTemplate>(DEFAULT_MINUTES_TEMPLATE)
+const uploadLoading = ref(false)
 
 const renameDialogVisible = ref(false)
 const renameTarget = ref<MeetingItem | null>(null)
@@ -455,13 +467,23 @@ async function downloadMeeting(m: MeetingItem) {
     triggerDownload(result.file_url, `${baseName}.mp3`)
     return
   }
-  const tr: any = result.task_result && typeof result.task_result === 'object' ? result.task_result : {}
   const parts: string[] = [`# ${m.meeting_name || '会议记录'}`, `开始时间：${formatDate(m.create_time)}`]
-  if (tr.summary) parts.push(`## 摘要\n${tr.summary}`)
-  if (tr.action) parts.push(`## 行动项\n${tr.action}`)
-  if (tr.theme_segmentation) parts.push(`## 讨论主题\n${tr.theme_segmentation}`)
-  if (tr.complete_text) parts.push(`## 完整转写\n${tr.complete_text}`)
-  if (result.realtime_asr_text?.length) parts.push(`## 实时转录\n${result.realtime_asr_text.join('\n')}`)
+  const minutes = result.minutes
+  if (minutes && minutes.status === 'complete' && minutes.content) {
+    parts.push(minutesToMarkdown(minutes.template, minutes.content))
+  } else if (result.sentences_with_time?.length) {
+    parts.push('## 完整转写', ...result.sentences_with_time)
+  } else if (result.segments?.length) {
+    parts.push(
+      '## 完整转写',
+      ...result.segments.map((seg) => {
+        const start = formatDuration((seg.start_ms ?? 0) / 1000)
+        return `[ ${start} ] ${seg.speaker_name || '未知发言人'} : ${seg.text}`
+      }),
+    )
+  } else if (minutes?.error_message) {
+    parts.push(`纪要生成失败：${minutes.error_message}`)
+  }
   const blob = new Blob([parts.join('\n\n')], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   triggerDownload(url, `${baseName}.txt`)
@@ -485,15 +507,15 @@ async function handleBatchDownload() {
 
 // ---- 入口操作 ----
 function handleCreateMeeting() {
-  createMeetingName.value = ''
-  createNeedSummary.value = true
+  createTemplate.value = DEFAULT_MINUTES_TEMPLATE
   createDialogVisible.value = true
 }
 
 async function handleCreateConfirm() {
   try {
     createLoading.value = true
-    const data = await meetingApi.create(createMeetingName.value.trim() || undefined, createNeedSummary.value)
+    // 会议名称由后端按默认格式生成：{创建人}_{创建日期}_{随机四位字符}
+    const data = await meetingApi.create(undefined, createTemplate.value)
     createDialogVisible.value = false
     ElMessage.success('会议已创建')
     meetingStore.recordRecentMeeting(data.meeting_id, data.meeting_name)
@@ -515,18 +537,43 @@ function handleJoinMeeting() {
   router.push(`/meeting/room/${id}`)
 }
 
+/** el-upload before-upload：不立即上传，先打开模板选择弹窗 */
 function handleUploadAudio(uploadFile: File) {
-  meetingApi
-    .uploadFile(uploadFile, uploadFile.name)
-    .then(async () => {
-      ElMessage.success('文件已上传，正在解析中...')
-      currentPage.value = 1
-      await loadData()
-    })
-    .catch((e: any) => {
-      ElMessage.error(e?.response?.data?.detail || e.message || '上传失败')
-    })
+  uploadPendingFile.value = uploadFile
+  uploadTemplate.value = DEFAULT_MINUTES_TEMPLATE
+  uploadDialogVisible.value = true
   return false
+}
+
+function cancelUploadDialog() {
+  if (uploadLoading.value) return
+  uploadDialogVisible.value = false
+  uploadPendingFile.value = null
+}
+
+async function confirmUploadAudio() {
+  const file = uploadPendingFile.value
+  if (!file) return
+  try {
+    uploadLoading.value = true
+    // 会议名称沿用上传文件名（可会后重命名）
+    const meetingName = file.name
+    await meetingApi.uploadFile(file, meetingName, uploadTemplate.value)
+    uploadDialogVisible.value = false
+    uploadPendingFile.value = null
+    ElMessage.success('文件已上传，正在解析中...')
+    currentPage.value = 1
+    await loadData()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || e.message || '上传失败')
+  } finally {
+    uploadLoading.value = false
+  }
+}
+
+/** 会议列表项模板标签（列表卡片空间受限，使用短名称） */
+function getItemTemplateLabel(item: MeetingItem): string {
+  return getMinutesTemplateShortLabel(normalizeMinutesTemplate(item.template))
 }
 
 onMounted(() => {
@@ -857,6 +904,10 @@ onUnmounted(() => {
                   </svg>
                   {{ formatDate(item.create_time) }}
                 </span>
+                <span class="meta-sep"></span>
+                <span class="template-tag" :title="`纪要模板：${getItemTemplateLabel(item)}`">
+                  {{ getItemTemplateLabel(item) }}
+                </span>
               </div>
             </div>
 
@@ -969,46 +1020,64 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- ========== 开始会议弹窗 ========== -->
+    <!-- ========== 开始会议弹窗（选择模板） ========== -->
     <div v-if="createDialogVisible" class="modal-overlay" @click.self="createDialogVisible = false">
-      <div class="modal">
+      <div class="modal template-modal">
         <div class="modal-header">
-          <div>
-            <h2 class="modal-title">开始会议</h2>
-            <p class="modal-subtitle">创建一场新会议并邀请他人加入</p>
+          <div class="template-modal-title">
+            <h2 class="modal-title">选择模板</h2>
           </div>
-          <button class="modal-close" @click="createDialogVisible = false">✕</button>
-        </div>
-        <div class="modal-body">
-          <div class="form-group">
-            <label class="form-label">会议名称（选填）</label>
-            <input
-              v-model="createMeetingName"
-              type="text"
-              placeholder="请输入会议名称"
-              class="form-input"
-              @keyup.enter="handleCreateConfirm"
-            />
-          </div>
-          <div class="form-group">
-            <label class="form-label">会议结束后生成纪要</label>
-            <div class="switch-row">
-              <button
-                type="button"
-                class="switch-toggle"
-                :class="{ active: createNeedSummary }"
-                @click="createNeedSummary = !createNeedSummary"
-              >
-                <span class="switch-dot"></span>
-              </button>
-              <span class="switch-label">{{ createNeedSummary ? '需要生成纪要' : '无需生成纪要' }}</span>
-            </div>
+          <div class="template-modal-actions">
+            <button type="button" class="template-modal-icon-btn" title="关闭" aria-label="关闭" @click="createDialogVisible = false">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
           </div>
         </div>
-        <div class="modal-footer">
-          <button class="btn-secondary" @click="createDialogVisible = false">取消</button>
+        <div class="modal-body template-modal-body">
+          <MinutesTemplatePicker v-model="createTemplate" />
+        </div>
+        <div class="modal-footer template-modal-footer">
           <button class="btn-primary" :disabled="createLoading" @click="handleCreateConfirm">
-            {{ createLoading ? '创建中...' : '开始' }}
+            {{ createLoading ? '创建中...' : '使用该模板' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== 上传音频弹窗（选文件后选择模板） ========== -->
+    <div v-if="uploadDialogVisible" class="modal-overlay" @click.self="cancelUploadDialog">
+      <div class="modal template-modal">
+        <div class="modal-header">
+          <div class="template-modal-title">
+            <h2 class="modal-title">选择模板</h2>
+          </div>
+          <div class="template-modal-actions">
+            <button
+              type="button"
+              class="template-modal-icon-btn"
+              :disabled="uploadLoading"
+              title="关闭"
+              aria-label="关闭"
+              @click="cancelUploadDialog"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="modal-body template-modal-body">
+          <div v-if="uploadPendingFile" class="upload-file-info">
+            <span class="upload-file-icon" aria-hidden="true">🎵</span>
+            <span class="upload-file-name" :title="uploadPendingFile.name">{{ uploadPendingFile.name }}</span>
+          </div>
+          <MinutesTemplatePicker v-model="uploadTemplate" />
+        </div>
+        <div class="modal-footer template-modal-footer">
+          <button class="btn-primary" :disabled="uploadLoading" @click="confirmUploadAudio">
+            {{ uploadLoading ? '上传中...' : '使用该模板' }}
           </button>
         </div>
       </div>
@@ -2448,43 +2517,53 @@ onUnmounted(() => {
   &::placeholder { color: var(--color-stone-400); }
 }
 
-.switch-row {
+.form-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-stone-400);
+}
+
+.upload-file-info {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 10px;
+  background: var(--color-stone-50);
 }
 
-.switch-toggle {
-  position: relative;
-  width: 42px;
-  height: 24px;
-  border: none;
-  border-radius: 12px;
-  background: var(--color-stone-300);
-  cursor: pointer;
-  transition: background 0.2s;
+.upload-file-icon {
+  font-size: 15px;
+  line-height: 1;
   flex-shrink: 0;
-
-  &.active { background: var(--color-stone-800); }
 }
 
-.switch-dot {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #FFFFFF;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
-  transition: transform 0.2s;
-
-  .switch-toggle.active & { transform: translateX(18px); }
+.upload-file-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-stone-700);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.switch-label {
-  font-size: 14px;
+.template-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--color-stone-100);
   color: var(--color-stone-600);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 148px;
 }
 
 .modal-footer {
@@ -2494,6 +2573,68 @@ onUnmounted(() => {
   padding: 14px 24px;
   border-top: 1px solid var(--color-stone-100);
   background: var(--color-stone-50);
+}
+
+// ---- 模板选择弹窗（设计稿样式：宽版、右上角关闭图标） ----
+.modal.template-modal {
+  max-width: 860px;
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+}
+
+.template-modal .modal-header {
+  align-items: center;
+  padding: 20px 24px 14px;
+}
+
+.template-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.template-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.template-modal-icon-btn {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  border-radius: 8px;
+  color: var(--color-stone-500);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--color-stone-100);
+    color: var(--color-stone-800);
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+}
+
+.template-modal-body {
+  padding: 4px 24px 18px;
+  overflow-y: auto;
+}
+
+.template-modal-footer {
+  justify-content: flex-end;
+  align-items: center;
+  padding: 14px 24px;
+  background: #FFFFFF;
+  border-top: 1px solid var(--color-stone-100);
 }
 
 .btn-secondary {

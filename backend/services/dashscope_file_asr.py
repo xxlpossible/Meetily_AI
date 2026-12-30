@@ -5,6 +5,60 @@ from dashscope.audio.asr import Transcription
 from loguru import logger
 
 from settings import settings
+from utils.formatter import Formatter
+
+
+def parse_asr_sentences(result: dict) -> dict:
+    """把 DashScope 文件 ASR 完成输出解析为结构化句子。
+
+    返回 {"segments": [{speaker, begin_ms, end_ms, text}], "sentences_with_time": [...], "complete_text": str}。
+    """
+    results = result.get("results", [])
+    if not results or not results[0].get("transcription_url"):
+        raise ValueError("ASR response did not contain transcription_url")
+    sentences, complete_text = Formatter.load_sentences(
+        json_url=results[0]["transcription_url"]
+    )
+    segments = [
+        {
+            "speaker": item.get("speaker") or "Speaker_0",
+            "begin_ms": int(item.get("begin_time") or 0),
+            "end_ms": int(item.get("end_time") or 0),
+            "text": (item.get("text") or "").strip(),
+        }
+        for item in sentences
+        if (item.get("text") or "").strip()
+    ]
+    sentences_with_time = [
+        f"[ {Formatter._ms_to_min_sec(item['begin_ms'])} ~ "
+        f"{Formatter._ms_to_min_sec(item['end_ms'])} ] "
+        f"{item['speaker']} : {item['text']}"
+        for item in segments
+    ]
+    return {
+        "segments": segments,
+        "sentences_with_time": sentences_with_time,
+        "complete_text": complete_text or "",
+    }
+
+
+def format_asr_output(result: dict) -> dict:
+    """Convert a completed DashScope output into transcript shape (兼容旧调用)。"""
+    parsed = parse_asr_sentences(result)
+    return {
+        "sentences_with_time": parsed["sentences_with_time"],
+        "complete_text": parsed["complete_text"],
+    }
+
+
+def transcribe_audio_url(url: str) -> dict:
+    """Deterministically transcribe one public audio URL."""
+    result = DashScopeASRService().transcribe(
+        file_urls=[url],
+        language_hints=["zh", "en"],
+        diarization_enabled=True,
+    )
+    return format_asr_output(result)
 
 
 class DashScopeASRService:

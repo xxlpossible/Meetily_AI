@@ -1,12 +1,12 @@
 from datetime import datetime
 from enum import IntEnum
-from typing import Any
 
 from sqlalchemy import (
     JSON,
     Column,
     DateTime,
     String,
+    Text,
     and_,
     cast,
     desc,
@@ -44,15 +44,16 @@ class TranscriptionBase(SQLModel):
         sa_column=Column(JSON, nullable=False, comment="有权访问的用户ID列表")
     )
     status: int | None = Field(default=Status.PENDING.value)
-    task_result: dict[str, Any] | None = Field(
-        default_factory=dict,
-        sa_column=Column(JSON, nullable=False)
+    # 文件 ASR 供应商侧任务ID（转录句已拆到 transcript_segment 表）
+    provider_task_id: str | None = Field(
+        default=None,
+        sa_column=Column(String(64), nullable=True, comment="文件ASR供应商任务ID")
+    )
+    error_message: str | None = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True, comment="解析失败原因")
     )
     is_delete: int | None = Field(default=Delete.NOT.value)
-    realtime_asr_text: list[str] | None = Field(
-        default=None,
-        sa_column=Column(JSON, nullable=True, comment="实时转录文本行列表")
-    )
     note: str | None = Field(default=None)
     # 会议合并后音频文件的 OSS 公网下载地址（mp3 已上传至 OSS，本地不保留）
     file_url: str | None = Field(
@@ -88,6 +89,46 @@ class TranscriptionDao:
             session.commit()
             session.refresh(db_transcription)
             return transcription
+
+    # ------------------------------------------------------------------ #
+    # 定向字段更新（避免并发任务整对象 merge 互相覆盖，如归档写 file_url
+    # 与纪要任务写 status/error_message 并发时丢失 file_url）
+    # ------------------------------------------------------------------ #
+    @classmethod
+    def update_fields(cls, task_id: str, **fields):
+        """仅更新指定列；未提供的列保持数据库当前值。返回更新后的行或 None。"""
+        if not fields:
+            return cls.get_by_id(task_id)
+        with session_getter() as session:
+            db_transcription = session.get(Transcription, task_id)
+            if db_transcription is None:
+                return None
+            for key, value in fields.items():
+                if hasattr(db_transcription, key):
+                    setattr(db_transcription, key, value)
+            session.commit()
+            session.refresh(db_transcription)
+            return db_transcription
+
+    @classmethod
+    def update_file_url(cls, task_id: str, file_url: str):
+        """回填合并音频 URL（不覆盖其他并发更新的字段）。"""
+        return cls.update_fields(task_id, file_url=file_url)
+
+    @classmethod
+    def update_note(cls, task_id: str, note: str | None):
+        """更新会议笔记（不覆盖其他并发更新的字段）。"""
+        return cls.update_fields(task_id, note=note)
+
+    @classmethod
+    def update_status(cls, task_id: str, status: int, error_message: str | None = None):
+        """更新转录任务状态与错误信息（不覆盖 file_url 等其他字段）。"""
+        return cls.update_fields(task_id, status=status, error_message=error_message)
+
+    @classmethod
+    def update_provider_task_id(cls, task_id: str, provider_task_id: str):
+        """记录文件 ASR 供应商任务 ID。"""
+        return cls.update_fields(task_id, provider_task_id=provider_task_id)
 
     @classmethod
     def delete(cls, task_id: str, user_id: int | None = None):

@@ -6,6 +6,20 @@ from loguru import logger
 class Formatter:
 
     @staticmethod
+    def load_sentences(json_url: str, merge_threshold: int = 3000) -> tuple[list[dict], str | None]:
+        """下载并解析 ASR JSON，返回合并后的结构化句子列表与全文。
+
+        每句形如 {"speaker": "Speaker_1", "begin_time": ms, "end_time": ms, "text": "..."}，
+        供 transcript_segment 落库与时间戳对齐使用。
+        """
+        data = Formatter._download_json(json_url)
+        if not data:
+            return [], None
+        sentences, complete_text = Formatter._extract_sentences_and_text(data)
+        merged = Formatter._merge_consecutive_speakers(sentences, merge_threshold)
+        return merged, complete_text
+
+    @staticmethod
     def format_audio_transcript(json_url: str, merge_threshold: int = 3000) -> tuple[list[str], str | None]:
         """
         根据JSON文件的URL下载地址，读取音频识别信息并格式化为指定格式

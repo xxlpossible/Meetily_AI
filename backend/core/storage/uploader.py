@@ -19,10 +19,11 @@ class TmpFilesUploader:
     def upload_from_temp_path(temp_path: str):
         logger.info("⬆️ 正在上传到阿里云OSS ...")
         file_id = uuid.uuid4().hex
+        key = f"audio/{file_id}.mp3"
         # 将文件上传到 OSS
-        oss_client.upload_file(key=f"audio/{file_id}.mp3", file_path=temp_path)
-        # 生成临时下载链接
-        download_url = oss_client.generate_presigned_url(key=f"audio/{file_id}.mp3")
+        oss_client.upload_file(key=key, file_path=temp_path)
+        # 返回公共读访问 URL（长期有效，避免预签名 URL 15 分钟过期导致回放/DashScope 拉取失败）
+        download_url = oss_client.get_public_url(key=key)
         logger.info("✅ 上传成功！")
         return download_url
 
@@ -49,10 +50,11 @@ class TmpFilesUploader:
             # Step 2. 上传到 阿里云OSS
             logger.info("⬆️ 正在上传到OSS ...")
             file_id = uuid.uuid4().hex
+            key = f"audio/{file_id}.mp3"
             # 将文件上传到 OSS
-            oss_client.upload_file(key=f"audio/{file_id}.mp3", file_path=tmp_path)
-            # 生成临时下载链接
-            download_url = oss_client.generate_presigned_url(key=f"audio/{file_id}.mp3")
+            oss_client.upload_file(key=key, file_path=tmp_path)
+            # 公共读访问 URL（长期有效）
+            download_url = oss_client.get_public_url(key=key)
             logger.info("✅ 上传成功！")
             return download_url
 

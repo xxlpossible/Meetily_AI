@@ -4,7 +4,7 @@
 # 密码通过 ${MYSQL_ROOT_PASSWORD} 从 .env 注入，不写明文
 
 database_url:
-  "mysql+pymysql://root:${MYSQL_ROOT_PASSWORD:-123456}@mysql:3306/graduation_db?charset=utf8mb4"
+  "mysql+pymysql://root:${MYSQL_ROOT_PASSWORD:-123456}@mysql:3306/meetily_db?charset=utf8mb4"
 
 redis_url: "redis://redis:6379/7"
 

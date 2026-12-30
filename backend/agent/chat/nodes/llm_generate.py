@@ -1,110 +1,97 @@
-"""ChatAgent - LLM 生成节点。"""
+"""ChatAgent - LLM 生成节点。
+
+- 模型：settings.get_llm_config() 初始化的 ChatOpenAI（统一对话/纪要模型）
+- 思考开关：enable_thinking=True 时 ChatOpenAI(extra_body={"enable_thinking": True})；
+  默认关闭（不传 extra_body，按模型默认非思考模式），非 deepseek 模型可能忽略该参数
+- 输入：context_builder 产出的 system_prompt + context_messages（历史多轮 + 资料 System + 当前问题）
+- 输出：{"messages": [AIMessage]}；流式 token 由 graph 的 stream_mode="messages" 提取（仅 llm_call 节点）
+"""
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
 from loguru import logger
 
-from agent.chat.prompts.fallback import (
-    FALLBACK_LEVEL_2_PROMPT,
-    FALLBACK_LEVEL_3_PROMPT,
-)
-from agent.chat.prompts.system import ANTI_LEAK_INSTRUCTIONS, SYSTEM_ROLE_PROMPT
-from rag.memory import get_recent_history
+from settings import settings
 
 
-def _make_llm_generate_node(model):
-    """创建 LLM 生成节点（闭包捕获 model）。"""
+def create_chat_model(enable_thinking: bool = False) -> ChatOpenAI:
+    """按统一 LLM 配置创建对话模型；enable_thinking 控制思考模式开关（默认关闭）。"""
+    cfg = settings.get_llm_config()
+    kwargs: dict = {
+        "model": cfg.get("model") or "deepseek-v4.1-flash-1214",
+        "api_key": cfg.get("api_key"),
+        "base_url": cfg.get("base_url"),
+    }
+    if enable_thinking:
+        # 子集/思考模型（如 deepseek）：开启思考；非思考模型可能忽略该参数
+        kwargs["extra_body"] = {"enable_thinking": True}
+    return ChatOpenAI(**kwargs)
+
+
+class _ModelCache:
+    """按 enable_thinking 缓存模型实例（thinking=False/True 各一个，避免每次请求重建）。"""
+
+    def __init__(self):
+        self._models: dict[bool, object] = {}
+
+    def get(self, enable_thinking: bool):
+        key = bool(enable_thinking)
+        if key not in self._models:
+            self._models[key] = create_chat_model(key)
+        return self._models[key]
+
+    def set(self, model, enable_thinking: bool = False) -> None:
+        """测试注入用：直接指定模型实例。"""
+        self._models[bool(enable_thinking)] = model
+
+
+model_cache = _ModelCache()
+
+
+def build_llm_messages(state: dict) -> list:
+    """取 context_builder 组装好的消息；缺失时按上下文块兜底拼装。"""
+    messages = state.get("context_messages") or []
+    if messages:
+        return list(messages)
+
+    system_prompt = state.get("system_prompt") or ""
+    blocks = state.get("context_blocks") or []
+    question = state.get("question", "") or ""
+    built: list = []
+    if system_prompt:
+        built.append(SystemMessage(content=system_prompt))
+    if blocks:
+        context_text = "\n\n".join(
+            f"【{b.get('title', '')}】\n{b.get('text', '')}" for b in blocks if b.get("text")
+        )
+        built.append(SystemMessage(content="以下是与本次提问相关的资料，请结合它们作答：\n\n" + context_text))
+    built.append(HumanMessage(content=f"用户问题：{question}"))
+    return built
+
+
+def _make_llm_generate_node(model=None):
+    """创建 LLM 生成节点。
+
+    :param model: 固定模型实例（测试注入用）；为 None 时按 state["enable_thinking"] 从 model_cache 取
+    """
 
     async def _llm_call(state: dict) -> dict:
-        question = state.get('question', '')
-        session_id = state.get('session_id', '')
-        user_id = state.get('user_id', 0)
-        fallback_level = state.get('fallback_level', 0)
+        session_id = state.get("session_id", "")
+        user_id = state.get("user_id", 0)
+        enable_thinking = bool(state.get("enable_thinking", False))
+        fallback_level = state.get("fallback_level", 0)
 
-        meeting_content_list: list[str] = state.get('meeting_content', []) or []
-        kb_snippets_list: list[str] = []
-        kb_snippets_str = state.get('kb_snippets', '')
-        if kb_snippets_str:
-            kb_snippets_list = [s.strip() for s in kb_snippets_str.split('\n') if s.strip()]
-        memory_content: list[str] = state.get('memory_content', []) or []
-        recent_history = get_recent_history(session_id)
-
-        messages = _build_context(
-            question=question,
-            meeting_content=meeting_content_list,
-            kb_snippets=kb_snippets_list,
-            recent_history=recent_history,
-            past_memory=memory_content,
-            fallback_level=fallback_level,
-        )
+        llm_messages = build_llm_messages(state)
+        chat_model = model if model is not None else model_cache.get(enable_thinking)
 
         logger.info(
-            f"[llm_call] 构建上下文完成, session_id={session_id}, "
-            f"user_id={user_id}, fallback_level={fallback_level}"
+            f"[llm_call] session_id={session_id}, user_id={user_id}, "
+            f"enable_thinking={enable_thinking}, messages={len(llm_messages)}, "
+            f"fallback_level={fallback_level}"
         )
 
-        llm_message = await model.ainvoke(messages)
+        llm_message = await chat_model.ainvoke(llm_messages)
         logger.info("[llm_call] 大模型调用完成")
-
         return {"messages": [llm_message]}
 
     return _llm_call
-
-
-def _build_context(
-    question: str,
-    meeting_content: list[str],
-    kb_snippets: list[str],
-    recent_history: list[dict[str, str]],
-    past_memory: list[str],
-    fallback_level: int = 0,
-) -> list:
-    """将对话所需全部上下文按自然语言格式拼接，返回 LangChain 消息列表。"""
-    system_text = SYSTEM_ROLE_PROMPT + ANTI_LEAK_INSTRUCTIONS
-
-    if fallback_level == 2:
-        system_text += FALLBACK_LEVEL_2_PROMPT
-    elif fallback_level == 3:
-        system_text += FALLBACK_LEVEL_3_PROMPT
-
-    human_parts: list[str] = []
-
-    if meeting_content:
-        try:
-            clean_meeting = "\n---\n".join(m for m in meeting_content if m)
-        except TypeError:
-            clean_meeting = "\n---\n".join(
-                str(m) if not isinstance(m, str) else m for m in meeting_content if m
-            )
-        human_parts.append(
-            "以下是本次会议的相关内容：\n---\n" f"{clean_meeting}\n---"
-        )
-
-    if kb_snippets:
-        try:
-            clean_kb = "\n---\n".join(s for s in kb_snippets if s)
-        except TypeError:
-            clean_kb = "\n---\n".join(
-                str(s) if not isinstance(s, str) else s for s in kb_snippets if s
-            )
-        human_parts.append(
-            "以下是相关知识库参考信息：\n---\n" f"{clean_kb}\n---"
-        )
-
-    context_lines: list[str] = []
-    for msg in recent_history:
-        role_label = "用户" if msg.get("role") == "user" else "助手"
-        context_lines.append(f"{role_label}: {msg.get('content', '')}")
-    for mem in past_memory:
-        context_lines.append(f"记忆: {mem}")
-    if context_lines:
-        human_parts.append(
-            "以下是最近的对话记录：\n---\n" f"{chr(10).join(context_lines)}\n---"
-        )
-
-    human_parts.append(f"用户问题：{question}")
-    human_text = "\n\n".join(human_parts)
-
-    return [
-        SystemMessage(content=system_text),
-        HumanMessage(content=human_text),
-    ]

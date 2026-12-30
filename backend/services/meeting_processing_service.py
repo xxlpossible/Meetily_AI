@@ -1,14 +1,18 @@
-"""Application module coordinating transcript analysis and durable state."""
+"""会议处理编排：转录完成后生成所选模板纪要并持久化会议状态。
 
-import re
+转录句已由上游（实时路径的 WS 回调 / 上传路径的 ASR 轮询）写入
+transcript_segment 表，本服务只负责：
+    1. 读取会议与转录记录；
+    2. 调用 MinutesGenerationService 按 Meeting.template 生成纪要；
+    3. 回写 Transcription.status / Meeting.status 与会议时长。
+"""
 from collections.abc import Callable
 from typing import Protocol
 
 from loguru import logger
 
-from agent.meeting.agent import MeetingAgent
-from agent.meeting.models import MeetingAnalysisRequest
-from core.database.models.meeting import MeetingStatus
+from core.database.models.meeting import MeetingStatus, MinutesTemplate
+from core.database.models.minutes import MinutesStatus
 from core.database.models.transcription import Status
 
 
@@ -24,71 +28,96 @@ class MeetingRepository(Protocol):
     def update_status(self, meeting_id: str, status: int): ...
 
 
-_TRANSCRIPT_RANGE_PATTERN = re.compile(r"\[\s*(\d{1,2}):(\d{2})\s*~\s*(\d{1,2}):(\d{2})\s*\]")
-
-
-def _duration_from_sentences(sentences: list[str] | None) -> int | None:
-    """从带时间戳的转录句子推导会议时长（秒）。"""
-    max_end = -1
-    for line in sentences or []:
-        for match in _TRANSCRIPT_RANGE_PATTERN.finditer(str(line)):
-            end_seconds = int(match.group(3)) * 60 + int(match.group(4))
-            if end_seconds > max_end:
-                max_end = end_seconds
-    return max_end if max_end >= 0 else None
+class SegmentRepository(Protocol):
+    def get_all(self, meeting_id: str): ...
 
 
 class MeetingProcessingService:
-    """Analyze an existing transcript and persist it independently from indexing."""
+    """按会议模板生成纪要，并把结果同步到 Transcription / Meeting 状态。"""
 
     def __init__(
         self,
         *,
         transcription_repository: TranscriptionRepository,
         meeting_repository: MeetingRepository,
-        agent_factory: Callable[[], MeetingAgent],
-        enqueue_indexing: Callable[[str], None],
+        minutes_service,
+        segment_repository: SegmentRepository | None = None,
     ):
         self._transcriptions = transcription_repository
         self._meetings = meeting_repository
-        self._agent_factory = agent_factory
-        self._enqueue_indexing = enqueue_indexing
+        self._minutes_service = minutes_service
+        self._segments = segment_repository
 
-    def process(
-        self,
-        task_id: str,
-        request: MeetingAnalysisRequest,
-    ) -> dict:
-        """Analyze the explicitly prepared transcript request and persist it."""
+    def process(self, task_id: str) -> dict:
+        """基于已落库的转录句生成纪要，返回处理结果摘要。"""
         task = self._transcriptions.get_by_id(task_id)
         if task is None:
             raise ValueError(f"transcription task not found: {task_id}")
 
-        result = self._agent_factory().analyze(request)
-        succeeded = result.get("status") == "complete"
-        task.status = Status.COMPLETE.value if succeeded else Status.ERROR.value
-        task.task_result = result
-        self._transcriptions.update(task)
-
         meeting = self._meetings.get_by_task_id(task_id)
-        if meeting is not None:
-            meeting_status = (
-                MeetingStatus.FINISH.value if succeeded else MeetingStatus.ERROR.value
-            )
-            self._meetings.update_status(meeting.id, meeting_status)
-            # 会议时长缺失时（如上传音频文件），从带时间戳的转录结果回填
-            if succeeded and getattr(meeting, "duration_seconds", None) is None:
-                derived = _duration_from_sentences(result.get("sentences_with_time"))
-                update_duration = getattr(self._meetings, "update_duration", None)
-                if derived is not None and callable(update_duration):
-                    update_duration(meeting.id, derived)
+        if meeting is None:
+            raise ValueError(f"meeting not found for transcription task: {task_id}")
 
-        if succeeded:
-            try:
-                # 如果会议内容经过Agent处理成功，则进行会议内容的向量化
-                self._enqueue_indexing(task_id)
-            except Exception:
-                # Indexing is recoverable and must never revoke a ready analysis.
-                logger.exception("Failed to enqueue meeting vector indexing: {}", task_id)
+        template = getattr(meeting, "template", None) or MinutesTemplate.DRUCKER.value
+        try:
+            # force=True：即使复用到残留的 generating 记录也在此执行，避免误判 ERROR
+            minutes = self._minutes_service.generate(meeting.id, template, force=True)
+        except TypeError:
+            minutes = self._minutes_service.generate(meeting.id, template)
 
-        return result
+        if minutes.status == MinutesStatus.GENERATING.value:
+            # 仍在生成中（例如被并发 worker 占用）：保持 END_AND_ANALYZE，不误标 ERROR
+            return {
+                "status": "generating",
+                "meeting_id": meeting.id,
+                "minutes_id": minutes.id,
+                "template": template,
+                "version": minutes.version,
+            }
+
+        succeeded = minutes.status == MinutesStatus.COMPLETE.value
+
+        new_status = Status.COMPLETE.value if succeeded else Status.ERROR.value
+        error_message = None if succeeded else (minutes.error_message or "纪要生成失败")
+        # 定向更新 status/error_message，避免整对象 merge 覆盖并发归档写入的 file_url
+        update_status = getattr(self._transcriptions, "update_status", None)
+        if callable(update_status):
+            update_status(task_id, new_status, error_message=error_message)
+        else:
+            task.status = new_status
+            task.error_message = error_message
+            self._transcriptions.update(task)
+
+        self._meetings.update_status(
+            meeting.id,
+            MeetingStatus.FINISH.value if succeeded else MeetingStatus.ERROR.value,
+        )
+
+        if succeeded and getattr(meeting, "duration_seconds", None) is None:
+            derived = self._duration_from_segments(meeting.id)
+            update_duration = getattr(self._meetings, "update_duration", None)
+            if derived is not None and callable(update_duration):
+                update_duration(meeting.id, derived)
+
+        return {
+            "status": "complete" if succeeded else "error",
+            "meeting_id": meeting.id,
+            "minutes_id": minutes.id,
+            "template": template,
+            "version": minutes.version,
+            "error_message": None if succeeded else minutes.error_message,
+        }
+
+    def _duration_from_segments(self, meeting_id: str) -> int | None:
+        """从 transcript_segment 的最大 end_ms 推导会议时长（秒）。"""
+        if self._segments is None:
+            return None
+        try:
+            segments = self._segments.get_all(meeting_id)
+        except Exception:  # noqa: BLE001 —— 时长回填失败不影响主流程
+            logger.warning("推导会议时长失败: meeting={}", meeting_id)
+            return None
+        max_end_ms = max(
+            (int(getattr(seg, "end_ms", 0) or 0) for seg in segments), default=0
+        )
+        return max_end_ms // 1000 if max_end_ms > 0 else None

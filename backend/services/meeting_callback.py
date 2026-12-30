@@ -1,33 +1,28 @@
-"""
-会议感知的 DashScope 实时 ASR 回调。
+"""会议感知的实时 ASR 事件回调（Qwen-Audio-ASR-Streaming 协议）。
 
-设计说明：
-    现有 realtime_asr.WebSocketCallback 将识别结果只发给当前 WebSocket（单用户）。
-    会议场景下，每个参会者各自有一条 DashScope 会话，但识别结果需带说话人标签
-    广播给房间内所有人。本回调在 on_event 中调用 MeetingManager.broadcast_transcript
-    完成广播，而非直接 send_json。
+Qwen-Audio-ASR-Streaming 服务端事件：
+    - result-generated：payload.output.sentence 携带
+      sentence_id / begin_time(ms) / end_time(ms|null) / text / sentence_end /
+      sentence_begin / heartbeat / words[{begin_time,end_time,text,punctuation,fixed}]
+    - task-finished / task-failed
 
-    本类不改动现有 WebSocketCallback，单用户路径继续使用原回调。
+会议场景下每个参会者一条独立 ASR 会话（对话人=登录用户），识别结果带说话人标签
+广播给房间内所有人，并把最终句（sentence_end=true）落库到 transcript_segment
+（由 MeetingManager.broadcast_transcript 完成）。
 """
 import json
-import time
 
-import dashscope
-from dashscope.audio.qwen_omni import OmniRealtimeCallback
 from loguru import logger
 
 from settings import settings
 
-# 设置 APIKEY（与 realtime_asr.py 一致）
-dashscope_config = settings.get_dashscope_config()
-dashscope.api_key = dashscope_config.get("api_key")
 
+class MeetingCallback:
+    """会议模式回调：将 Qwen-Audio-ASR-Streaming 识别事件转为房间广播 + 落库。
 
-class MeetingCallback(OmniRealtimeCallback):
-    """
-    会议模式回调：将 DashScope 识别事件转换为带说话人标签的房间广播消息。
-    SDK 在子线程调用 on_event，广播通过 MeetingManager 内的
-    asyncio.run_coroutine_threadsafe 跨线程调度。
+    同步客户端接收线程调用 on_event，广播通过 MeetingManager 内的
+    asyncio.run_coroutine_threadsafe 跨线程调度；transcript_segment 落库在
+    调用线程同步执行（DB 会话短事务，可接受）。
     """
 
     def __init__(
@@ -39,7 +34,6 @@ class MeetingCallback(OmniRealtimeCallback):
         room_started_at: float,
         websocket,
     ):
-        super().__init__()
         self.manager = manager
         self.meeting_id = meeting_id
         self.user_id = user_id
@@ -48,16 +42,20 @@ class MeetingCallback(OmniRealtimeCallback):
         # callback belonging to a superseded websocket after reconnect.
         self.websocket = websocket
         self.session_id = None
-        # 会议房间创建时的 time.time()，用于计算相对时间戳
+        # 会议房间创建时的 time.time()，保留作为兜底相对时间来源
         self._room_started_at = room_started_at
-        # 当前正在识别的句子开始时间（相对会议开始，秒）
-        self._speech_start_elapsed: float | None = None
 
     def on_open(self) -> None:
-        logger.info(f"[Meeting] DashScope Recognition Started. user={self.username}")
+        logger.info(f"[Meeting] Qwen ASR stream started. user={self.username}")
 
-    def on_close(self, close_status_code, close_msg) -> None:
-        logger.info(f"[Meeting] DashScope Recognition Closed. user={self.username} code={close_status_code}")
+    def on_close(self, close_status_code=None, close_msg=None) -> None:
+        logger.info(
+            f"[Meeting] Qwen ASR stream closed. user={self.username} "
+            f"code={close_status_code} msg={close_msg}"
+        )
+
+    def on_error(self, error) -> None:
+        logger.warning(f"[Meeting] Qwen ASR error. user={self.username} error={error}")
 
     def on_event(self, message) -> None:
         try:
@@ -75,77 +73,84 @@ class MeetingCallback(OmniRealtimeCallback):
                 event = message
             else:
                 return
-            event_type = event.get("type", "")
+            event_type = (event.get("header") or {}).get("event") or event.get("type", "")
 
-            # session.created
-            if event_type == "session.created":
-                self.session_id = event.get("session", {}).get("id")
-                logger.info(f"[Meeting] Session created: {self.session_id} user={self.username}")
+            if event_type != "result-generated":
                 return
 
-            # 最终识别结果 → Redis 持久化成功后广播 is_final=True
-            if event_type == "conversation.item.input_audio_transcription.completed":
-                transcript = event.get("transcript", "")
-                # 当前正在识别的句子的识别结束时间
-                end_elapsed = time.time() - self._room_started_at
-                # 当前正在识别的句子的识别开始时间
-                start_elapsed = (
-                    self._speech_start_elapsed
-                    if self._speech_start_elapsed is not None
-                    else end_elapsed
-                )
-                stored = self.manager.broadcast_transcript(
-                    self.meeting_id,
-                    self.user_id,
-                    self.username,
-                    transcript,
-                    is_final=True,
-                    speech_start_seconds=start_elapsed,
-                    elapsed_seconds=end_elapsed,
-                    source_websocket=self.websocket,
-                )
-                if stored:
-                    self._speech_start_elapsed = None
+            payload = event.get("payload") or {}
+            output = payload.get("output") or {}
+            sentence = output.get("sentence") or {}
+            if not sentence:
+                return
+            if sentence.get("heartbeat"):
                 return
 
-            # 中间识别结果 → 广播 is_final=False
-            if event_type == "conversation.item.input_audio_transcription.text":
-                text = event.get("text", "")
-                stash = event.get("stash", "")
-                full_text = text + stash
+            text = (sentence.get("text") or "").strip()
+            if not text:
+                return
+
+            begin_ms = _to_int(sentence.get("begin_time"))
+            end_ms = _to_int(sentence.get("end_time"))
+            sentence_end = bool(sentence.get("sentence_end"))
+            sentence_id = sentence.get("sentence_id")
+            words = self._normalize_words(sentence.get("words"))
+
+            if sentence_end:
                 self.manager.broadcast_transcript(
                     self.meeting_id,
                     self.user_id,
                     self.username,
-                    full_text,
+                    text,
+                    is_final=True,
+                    start_ms=begin_ms,
+                    end_ms=end_ms if end_ms is not None else begin_ms,
+                    word_timestamps=words,
+                    asr_sentence_id=sentence_id,
+                    source_websocket=self.websocket,
+                )
+            else:
+                self.manager.broadcast_transcript(
+                    self.meeting_id,
+                    self.user_id,
+                    self.username,
+                    text,
                     is_final=False,
+                    start_ms=begin_ms,
+                    end_ms=end_ms,
+                    word_timestamps=words,
+                    asr_sentence_id=sentence_id,
                     source_websocket=self.websocket,
                 )
-                return
-
-            # VAD 语音开始
-            if event_type == "input_audio_buffer.speech_started":
-                self.manager.broadcast_speech_event(
-                    self.meeting_id,
-                    self.user_id,
-                    started=True,
-                    source_websocket=self.websocket,
-                )
-                # 记录句子开始时间（相对会议开始）
-                self._speech_start_elapsed = time.time() - self._room_started_at
-                return
-
-            # VAD 语音停止
-            if event_type == "input_audio_buffer.speech_stopped":
-                self.manager.broadcast_speech_event(
-                    self.meeting_id,
-                    self.user_id,
-                    started=False,
-                    source_websocket=self.websocket,
-                )
-                return
-
         except json.JSONDecodeError:
-            logger.error(f"[Meeting] Failed to parse event: {str(message)[:200]}")
+            logger.error(f"[Meeting] Failed to parse ASR event: {str(message)[:200]}")
         except Exception as e:
             logger.error(f"[Meeting] Exception in on_event: {e}")
+
+    @staticmethod
+    def _normalize_words(words) -> list[dict] | None:
+        """字词级时间戳归一化为 [{text, begin_ms, end_ms}]（附标点）。"""
+        if not isinstance(words, list) or not words:
+            return None
+        normalized: list[dict] = []
+        for item in words:
+            if not isinstance(item, dict):
+                continue
+            text = (item.get("text") or "") + (item.get("punctuation") or "")
+            if not text:
+                continue
+            normalized.append({
+                "text": text,
+                "begin_ms": _to_int(item.get("begin_time")) or 0,
+                "end_ms": _to_int(item.get("end_time")) or 0,
+            })
+        return normalized or None
+
+
+def _to_int(value) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None

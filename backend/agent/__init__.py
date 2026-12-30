@@ -6,22 +6,25 @@ __all__ = [
     "BaseAgent",
     "ChatAgent",
     "chat_agent",
-    "retrieval_pipeline",
-    "MeetingAgent",
+    "MinutesEngine",
+    "MinutesGenerationService",
 ]
 
 
 def __getattr__(name: str):
-    if name in {"ChatAgent", "chat_agent", "retrieval_pipeline"}:
-        from agent.chat.agent import ChatAgent, chat_agent, retrieval_pipeline
+    if name in {"ChatAgent", "chat_agent"}:
+        from agent.chat.agent import ChatAgent, chat_agent
 
         return {
             "ChatAgent": ChatAgent,
             "chat_agent": chat_agent,
-            "retrieval_pipeline": retrieval_pipeline,
         }[name]
-    if name == "MeetingAgent":
-        from agent.meeting.agent import MeetingAgent
+    if name == "MinutesEngine":
+        from agent.minutes.engine import MinutesEngine
 
-        return MeetingAgent
+        return MinutesEngine
+    if name == "MinutesGenerationService":
+        from agent.minutes.service import MinutesGenerationService
+
+        return MinutesGenerationService
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

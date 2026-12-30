@@ -13,11 +13,22 @@ class UserQA(SQLModel):
 
 
 class UserTempQA(SQLModel):
-    text: str | None = Field(default=None)
+    """会中问答请求体（/chat/temp/question）。
+
+    新契约：meeting_id 必填，question 为问题；session_id 可选（不传由服务端生成并
+    在首个事件 {"event":"session","session_id":"..."} 返回）。
+    旧字段 text / history 保留仅为兼容老前端请求体，服务端不再使用。
+    """
+    meeting_id: str | None = Field(default=None, description="当前会议ID")
     question: str | None = Field(default=None)
-    history: list[str] | None = Field(default=None)
+    session_id: str | None = Field(default=None, description="可选：前端已创建的会中默认会话ID")
     # 可选：会中对话选择的用户知识库 ID 列表
     knowledge_ids: list[str] | None = Field(default=None)
+    enable_thinking: bool | None = Field(default=None, description="是否开启深度思考（None=保持会话原值）")
+    client_msg_id: str | None = Field(default=None, description="可选：前端消息ID（重试时携带相同值可避免重复落库用户消息）")
+    # —— 兼容旧字段（忽略）——
+    text: str | None = Field(default=None)
+    history: list[str] | None = Field(default=None)
 
 
 class ChatMessageQuery(SQLModel):
@@ -37,12 +48,19 @@ class ChatMessageAdd(SQLModel):
 
 
 class ChatSSERequest(SQLModel):
-    """SSE 流式聊天请求体"""
+    """SSE 流式聊天请求体。
+
+    scope: global（全局，默认）| meeting_live（会中）| meeting_minutes（纪要页）。
+    知识库按 knowledge_ids 是否非空决定是否检索（need_kb 已移除）。
+    """
     question: str = Field(..., description="用户问题")
     session_id: str = Field(..., description="会话ID")
-    meeting_ids: list[str] | None = Field(default=None, description="会议ID列表")
-    need_kb: bool | None = Field(default=False, description="是否查询知识库")
-    knowledge_ids: list[str] | None = Field(default=None, description="知识库ID列表")
+    scope: str = Field(default="global", description="会话场景 global/meeting_live/meeting_minutes")
+    meeting_id: str | None = Field(default=None, description="单会议场景绑定的会议ID")
+    meeting_ids: list[str] | None = Field(default=None, description="会议ID列表（≤5）")
+    knowledge_ids: list[str] | None = Field(default=None, description="知识库ID列表（≤5）")
+    enable_thinking: bool = Field(default=False, description="是否开启深度思考")
+    client_msg_id: str | None = Field(default=None, description="可选：前端消息ID（重试时携带相同值可避免重复落库用户消息）")
 
 
 class ChatMessageUpdate(SQLModel):

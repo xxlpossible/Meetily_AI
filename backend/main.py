@@ -21,9 +21,9 @@ def create_app():
     """Create the FastAPI app and include the router."""
 
     fastapi_app = FastAPI(
-        title="基于LangChain的智能会议纪要助手的设计与开发",
-        description="邓炳山毕业设计",
-        version="0.0.1",
+        title="Meetily API",
+        description="Meetily —— 实时会议与问答平台",
+        version="1.0.0",
         lifespan=lifespan
     )
 

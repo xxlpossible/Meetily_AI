@@ -6,6 +6,7 @@ from app.api.v1 import (
     kb_router,
     knowledge_router,
     meeting_router,
+    minutes_router,
     session_router,
     user_router,
 )
@@ -17,4 +18,5 @@ router.include_router(auth_router)
 router.include_router(knowledge_router)
 router.include_router(kb_router)
 router.include_router(meeting_router)
+router.include_router(minutes_router)
 router.include_router(session_router)

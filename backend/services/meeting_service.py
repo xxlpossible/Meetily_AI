@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from fastapi import WebSocket
 from loguru import logger
 
+from core.database.models.transcript_segment import TranscriptSegment, TranscriptSegmentDao
+
 
 # 录音文件存放目录
 AUDIO_DIR = os.path.join(
@@ -66,6 +68,9 @@ class MeetingRoom:
     generation: int = 0
     ending: bool = False
     pending_auto_end_task: asyncio.Task | None = field(default=None, repr=False)
+    # 实时增量向量索引进度（已索引的最大 sequence 与上次触发时间）
+    last_indexed_sequence: int = 0
+    last_index_at: float = 0.0
 
 
 class MeetingEndingError(RuntimeError):
@@ -567,6 +572,33 @@ class MeetingManager:
         except Exception as e:
             logger.warning(f"发送消息失败 (user_id={conn.user_id}): {e}")
 
+    # 实时增量索引：每累积多少句最终转录触发一次后台向量化（会中问答可检索较早内容）
+    LIVE_INDEX_BATCH_SEGMENTS = 20
+    LIVE_INDEX_MIN_INTERVAL_SECONDS = 30.0
+
+    def _maybe_enqueue_live_index(self, meeting_id: str, sequence: int) -> None:
+        """按句数与时间间隔节流触发增量向量索引（尽力而为，失败不影响转录）。"""
+        with self._rooms_lock:
+            room = self._rooms.get(meeting_id)
+            if room is None:
+                return
+            last_indexed = room.last_indexed_sequence
+            if sequence - last_indexed < self.LIVE_INDEX_BATCH_SEGMENTS:
+                return
+            now = time.time()
+            if now - room.last_index_at < self.LIVE_INDEX_MIN_INTERVAL_SECONDS:
+                return
+            room.last_indexed_sequence = sequence
+            room.last_index_at = now
+        try:
+            from task.tasks import index_meeting_vectors
+
+            index_meeting_vectors.delay(meeting_id, last_indexed)
+        except Exception:  # noqa: BLE001 —— 索引入队失败不影响实时转录
+            logger.warning(
+                f"[Meeting] 增量向量索引入队失败: meeting={meeting_id} since={last_indexed}"
+            )
+
     def broadcast_transcript(
         self,
         meeting_id: str,
@@ -575,11 +607,20 @@ class MeetingManager:
         text: str,
         is_final: bool,
         *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        word_timestamps: list[dict] | None = None,
+        asr_sentence_id: int | None = None,
         speech_start_seconds: float | None = None,
         elapsed_seconds: float | None = None,
         source_websocket: WebSocket | None = None,
     ) -> bool:
-        """向房间内所有参会者广播转写结果（带说话人标签）。"""
+        """向房间内所有参会者广播转写结果（带说话人标签与毫秒时间戳）。
+
+        ASR 时间戳是相对该参会者连接音频起点的毫秒；按连接的会议时间偏移
+        换算到会议时间轴（与录音文件、合并音频一致）。
+        最终句（is_final=True）同时写入 Redis 热缓存与 transcript_segment 表。
+        """
         message = {
             "type": "transcript",
             "speaker_id": speaker_id,
@@ -593,38 +634,83 @@ class MeetingManager:
                 room, speaker_id, source_websocket
             ):
                 return False
+            conn_offset_ms = 0
             if room is not None:
-                message["elapsed_seconds"] = max(
-                    0,
-                    int(
-                        elapsed_seconds
+                conn = room.participants.get(speaker_id)
+                if conn is not None:
+                    conn_offset_ms = int(conn.connection_offset_seconds * 1000)
+                now_elapsed = max(0, int(time.time() - room.started_at))
+                if start_ms is None and elapsed_seconds is None:
+                    start_ms = now_elapsed * 1000
+                    end_ms = start_ms
+                elif start_ms is None:
+                    start_ms = int(float(elapsed_seconds) * 1000)
+                if end_ms is None:
+                    end_ms = int(
+                        float(elapsed_seconds) * 1000
                         if elapsed_seconds is not None
-                        else time.time() - room.started_at
-                    ),
-                )
-                if is_final:
-                    message["speech_start_seconds"] = max(
-                        0,
-                        float(
-                            speech_start_seconds
-                            if speech_start_seconds is not None
-                            else message["elapsed_seconds"]
-                        ),
+                        else start_ms
                     )
+                start_ms = max(0, conn_offset_ms + int(start_ms))
+                end_ms = max(start_ms, conn_offset_ms + int(end_ms))
+                message["start_ms"] = start_ms
+                message["end_ms"] = end_ms
+                message["elapsed_seconds"] = end_ms // 1000
+                if is_final:
+                    message["speech_start_seconds"] = start_ms / 1000
+                    if word_timestamps:
+                        message["word_timestamps"] = [
+                            {
+                                "text": w.get("text", ""),
+                                "begin_ms": max(0, conn_offset_ms + int(w.get("begin_ms") or 0)),
+                                "end_ms": max(0, conn_offset_ms + int(w.get("end_ms") or 0)),
+                            }
+                            for w in word_timestamps
+                        ]
+                    if asr_sentence_id is not None:
+                        message["asr_sentence_id"] = asr_sentence_id
+            else:
+                if start_ms is None:
+                    start_ms = int(float(elapsed_seconds or 0) * 1000)
+                if end_ms is None:
+                    end_ms = start_ms
+                message["start_ms"] = start_ms
+                message["end_ms"] = end_ms
+                message["elapsed_seconds"] = end_ms // 1000
+                if is_final:
+                    message["speech_start_seconds"] = start_ms / 1000
+                    if word_timestamps:
+                        message["word_timestamps"] = word_timestamps
             history_store = self._transcript_history_store
 
         if is_final:
-            if room is None or history_store is None:
-                logger.error(
-                    f"最终转录未持久化，拒绝广播: meeting={meeting_id} "
-                    f"history_store_configured={history_store is not None}"
-                )
+            if room is None:
+                logger.error(f"最终转录未持久化（房间不存在），拒绝广播: meeting={meeting_id}")
                 return False
+            persisted = False
+            if history_store is not None:
+                try:
+                    message = history_store.append_final(meeting_id, message)
+                    persisted = True
+                except Exception:
+                    logger.exception(f"最终转录写入 Redis 失败，回退 MySQL 序号: meeting={meeting_id}")
+            if not persisted:
+                # Redis 故障时以 transcript_segment 为事实源继续，序号取 DB 最大值+1
+                try:
+                    message["sequence"] = TranscriptSegmentDao.get_max_sequence(meeting_id) + 1
+                except Exception:
+                    logger.exception(f"最终转录序号回退失败，拒绝广播: meeting={meeting_id}")
+                    return False
+            # 事实源落库（先于广播，保证详情页/检索可读到）
             try:
-                message = history_store.append_final(meeting_id, message)
+                self._persist_transcript_segment(
+                    meeting_id, speaker_id, speaker_name, message
+                )
+                self._maybe_enqueue_live_index(meeting_id, int(message.get("sequence") or 0))
             except Exception:
-                logger.exception(f"最终转录写入 Redis 失败: meeting={meeting_id}")
-                return False
+                logger.exception(
+                    f"最终转录落库 transcript_segment 失败: meeting={meeting_id} sequence={message.get('sequence')}"
+                )
 
         with self._rooms_lock:
             room = self._rooms.get(meeting_id)
@@ -643,6 +729,33 @@ class MeetingManager:
         for conn in participants:
             self._send_to_participant(conn, message)
         return bool(participants)
+
+    @staticmethod
+    def _persist_transcript_segment(
+        meeting_id: str,
+        speaker_id: int,
+        speaker_name: str,
+        message: dict,
+    ) -> None:
+        """把最终转录句写入 transcript_segment（事实源）。"""
+        sequence = int(message["sequence"])
+        TranscriptSegmentDao.add(
+            TranscriptSegment(
+                meeting_id=meeting_id,
+                sequence=sequence,
+                speaker_id=str(speaker_id),
+                speaker_name=speaker_name,
+                text=message.get("text") or "",
+                start_ms=message.get("start_ms"),
+                end_ms=message.get("end_ms"),
+                word_timestamps=message.get("word_timestamps"),
+                is_final=True,
+            )
+        )
+        logger.debug(
+            f"[Meeting] transcript_segment 落库: meeting={meeting_id} "
+            f"seq={sequence} speaker={speaker_name}"
+        )
 
     def broadcast_speech_event(
         self,

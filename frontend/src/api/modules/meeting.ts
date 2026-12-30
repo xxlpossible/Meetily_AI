@@ -13,15 +13,16 @@ import type {
   Participant,
   MeetingStatusItem,
   MeetingResultData,
+  MinutesTemplate,
   TranscriptHistoryPage,
 } from '../types'
 
 export const meetingApi = {
-  /** 创建会议 */
-  async create(meetingName?: string, needSummary?: boolean): Promise<CreateMeetingData> {
+  /** 创建会议（template 默认 drucker） */
+  async create(meetingName?: string, template?: MinutesTemplate): Promise<CreateMeetingData> {
     const resp = await request.post<ApiResponse<CreateMeetingData>>('/meeting/create', {
       meeting_name: meetingName || null,
-      need_summary: needSummary !== undefined ? needSummary : true,
+      template: template || 'drucker',
     })
     if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
@@ -69,8 +70,8 @@ export const meetingApi = {
   },
 
   /** 主持人结束会议 */
-  async end(meetingId: string): Promise<{ task_id: string | null; need_summary: boolean }> {
-    const resp = await request.post<ApiResponse<{ task_id: string | null; need_summary: boolean }>>(`/meeting/${meetingId}/end`)
+  async end(meetingId: string): Promise<{ task_id: string | null; template: MinutesTemplate }> {
+    const resp = await request.post<ApiResponse<{ task_id: string | null; template: MinutesTemplate }>>(`/meeting/${meetingId}/end`)
     if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
   },
@@ -124,11 +125,12 @@ export const meetingApi = {
     throw new Error(resp.data.status_message)
   },
 
-  /** 上传录音文件，返回 task_id */
-  async uploadFile(file: File, taskName?: string): Promise<string> {
+  /** 上传录音文件，返回会议 meeting_id（会议状态为解析中） */
+  async uploadFile(file: File, taskName?: string, template?: MinutesTemplate): Promise<string> {
     const formData = new FormData()
     formData.append('audio_file', file)
     if (taskName) formData.append('task_name', taskName)
+    if (template) formData.append('template', template)
     const resp = await request.post<ApiResponse<string>>('/meeting/start_task', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
     })

@@ -1,56 +1,107 @@
 // ============================================================
-// useTempChat — 会议中临时对话（流式）
-// 调用后端 /chat/temp/question（NDJSON：{"delta": "..."} / {"event":"done"}），
-// 逐 token 累积，支持 abort
+// useTempChat — 会中问答（NDJSON 流，POST /api/v1/chat/temp/question）
+// 协议：首行 {"event":"session","session_id":"..."}
+//       {"delta":"token"} / {"event":"done","sources":[...]} / {"status":"error","message":"..."}
+// 后端按 meeting_id 自动 get_or_create_default_live（持久化默认会话），
+// 前端只需传 meeting_id + question + knowledge_ids + session_id? + enable_thinking。
 // ============================================================
 
 import { ref } from 'vue'
 import { chatApi } from '@/api'
+import type { ChatSource, TempChatEvent } from '@/api/types'
+
+export interface TempChatAskOptions {
+  meetingId: string
+  question: string
+  knowledgeIds?: string[]
+  /** 可选：前端已知的会话 ID（会中默认会话）；未传由服务端生成并首行返回 */
+  sessionId?: string | null
+  /** 客户端消息 ID（重试时复用同一值，后端据此避免重复落库用户消息） */
+  clientMsgId?: string
+  enableThinking?: boolean
+  onToken?: (text: string) => void
+  /** 收到首行 session 事件（服务端实际使用的默认会话 ID） */
+  onSession?: (sessionId: string) => void
+  /** 流正常结束（附 sources 引用来源） */
+  onDone?: (sources: ChatSource[]) => void
+  onError?: (message: string) => void
+}
+
+export interface TempChatAskResult {
+  answer: string
+  sources: ChatSource[]
+  sessionId: string | null
+}
 
 export function useTempChat() {
   const streaming = ref(false)
   const currentReply = ref('')
   const error = ref<string | null>(null)
+  /** 服务端返回的实际会话 ID（会中默认会话） */
+  const sessionId = ref<string | null>(null)
 
   let abortController: AbortController | null = null
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
 
+  /** 处理单行 NDJSON 事件 */
+  function handleEventLine(
+    line: string,
+    state: { full: string; sources: ChatSource[]; finished: boolean; sectionId: string | null },
+    options: TempChatAskOptions,
+  ): void {
+    const data = JSON.parse(line) as TempChatEvent
+    if (data.event === 'session' && data.session_id) {
+      state.sectionId = data.session_id
+      sessionId.value = data.session_id
+      options.onSession?.(data.session_id)
+      return
+    }
+    if (typeof data.delta === 'string' && data.delta) {
+      state.full += data.delta
+      currentReply.value = state.full
+      options.onToken?.(data.delta)
+      return
+    }
+    if (data.event === 'done') {
+      state.sources = data.sources || []
+      state.finished = true
+      return
+    }
+    if (data.status === 'error' || data.error) {
+      throw new Error(data.message || data.error || '对话失败')
+    }
+  }
+
   /**
-   * 发起临时对话
-   * @param context 当前实时转写上下文
-   * @param question 用户问题
-   * @param history 历史消息列表（扁平 [user, assistant, ...]）
-   * @param onToken 收到 token 时的回调
-   * @param onComplete 流式完成回调
-   * @param onError 出错回调
-   * @param knowledgeIds 选择的知识库 ID 列表（可选）
+   * 发起会中问答
    */
-  async function ask(
-    context: string,
-    question: string,
-    history: any[] = [],
-    onToken?: (text: string) => void,
-    onComplete?: () => void,
-    onError?: (message: string) => void,
-    knowledgeIds: string[] = [],
-  ): Promise<void> {
+  async function ask(options: TempChatAskOptions): Promise<TempChatAskResult> {
     streaming.value = true
     error.value = null
     currentReply.value = ''
+    const state: { full: string; sources: ChatSource[]; finished: boolean; sectionId: string | null } = {
+      full: '',
+      sources: [],
+      finished: false,
+      sectionId: null,
+    }
     abortController = new AbortController()
 
     try {
       const stream = await chatApi.tempQuestion(
-        context,
-        question,
-        history,
+        {
+          meeting_id: options.meetingId,
+          question: options.question,
+          knowledge_ids: options.knowledgeIds || [],
+          ...(options.sessionId ? { session_id: options.sessionId } : {}),
+          enable_thinking: !!options.enableThinking,
+          ...(options.clientMsgId ? { client_msg_id: options.clientMsgId } : {}),
+        },
         abortController.signal,
-        knowledgeIds,
       )
       reader = stream.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
-      let finished = false
 
       while (true) {
         const { done, value } = await reader.read()
@@ -64,19 +115,7 @@ export function useTempChat() {
           const line = rawLine.trim()
           if (!line) continue
           try {
-            const data = JSON.parse(line)
-            const delta = data.delta ?? data.text
-            if (typeof delta === 'string' && delta) {
-              currentReply.value += delta
-              onToken?.(delta)
-            }
-            if (data.event === 'done' || data.status === 'done') {
-              finished = true
-              break
-            }
-            if (data.status === 'error' || data.error) {
-              throw new Error(data.message || data.error || '对话失败')
-            }
+            handleEventLine(line, state, options)
           } catch (parseErr: any) {
             // JSON 解析失败忽略；显式错误信息向上抛
             if (parseErr instanceof Error && parseErr.message && parseErr.message !== 'Unexpected end of JSON input') {
@@ -84,18 +123,13 @@ export function useTempChat() {
             }
           }
         }
-        if (finished) break
+        if (state.finished) break
       }
 
       // 处理尾部最后一行（后端最后一行也可能没有换行符）
-      if (!finished && buffer.trim()) {
+      if (!state.finished && buffer.trim()) {
         try {
-          const data = JSON.parse(buffer.trim())
-          const delta = data.delta ?? data.text
-          if (typeof delta === 'string' && delta) {
-            currentReply.value += delta
-            onToken?.(delta)
-          }
+          handleEventLine(buffer.trim(), state, options)
         } catch {
           // 忽略解析失败
         }
@@ -103,17 +137,19 @@ export function useTempChat() {
 
       reader = null
       streaming.value = false
-      onComplete?.()
+      options.onDone?.(state.sources)
+      return { answer: state.full, sources: state.sources, sessionId: state.sectionId }
     } catch (e: any) {
       reader = null
       if (e?.name === 'AbortError') {
         streaming.value = false
-        return
+        return { answer: state.full, sources: state.sources, sessionId: state.sectionId }
       }
       const message = e?.message || '对话失败'
       error.value = message
       streaming.value = false
-      onError?.(message)
+      options.onError?.(message)
+      return { answer: state.full, sources: state.sources, sessionId: state.sectionId }
     }
   }
 
@@ -130,5 +166,5 @@ export function useTempChat() {
     streaming.value = false
   }
 
-  return { streaming, currentReply, error, ask, abort }
+  return { streaming, currentReply, error, sessionId, ask, abort }
 }

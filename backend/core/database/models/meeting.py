@@ -8,13 +8,21 @@
     (task_id)，承载会后整段转写 + 说话人分离 + AI 纪要的结果。
 """
 from datetime import datetime
-from enum import IntEnum
+from enum import Enum, IntEnum
 
-from sqlalchemy import JSON, Column, DateTime, and_, cast, desc, text
+from sqlalchemy import JSON, Column, DateTime, String, and_, cast, desc, text
 from sqlalchemy.sql import func
 from sqlmodel import Field, SQLModel, select
 
 from core.database.session import session_getter
+
+
+class MinutesTemplate(str, Enum):
+    """会议纪要模板类型（供全后端 import）。"""
+    DRUCKER = "drucker"
+    CORNELL = "cornell"
+    STAKEHOLDER = "stakeholder"
+    OKR = "okr"
 
 
 class MeetingStatus(IntEnum):
@@ -40,8 +48,12 @@ class MeetingBase(SQLModel):
     status: int | None = Field(default=MeetingStatus.ACTIVE.value, description="会议状态 0进行中 1结束解析中 2解析完成 -1异常")
     # 会议结束后关联的 Transcription.id，承载会后转录+纪要结果
     task_id: str | None = Field(default=None, description="结束后关联的转录任务ID")
-    # 会议结束后是否需要生成纪要（默认True，False则跳过转录任务）
-    need_summary: bool | None = Field(default=True, description="会议结束后是否需要生成纪要")
+    # 纪要模板：drucker/cornell/stakeholder/okr，会议结束一律生成纪要
+    template: str = Field(
+        default=MinutesTemplate.DRUCKER.value,
+        sa_column=Column(String(16), nullable=False, default=MinutesTemplate.DRUCKER.value,
+                         server_default=text("'drucker'"), comment="纪要模板 drucker/cornell/stakeholder/okr")
+    )
     # 会议时长（秒），会议结束时记录，供会议列表展示
     duration_seconds: int | None = Field(default=None, description="会议时长（秒）")
     # 会议来源：realtime=实时语音会议，upload=上传文件识别
@@ -114,12 +126,12 @@ class MeetingDao:
                 session.commit()
 
     @classmethod
-    def update_need_summary(cls, m_id: str, need_summary: bool):
-        """更新会议是否需要生成纪要。"""
+    def update_template(cls, m_id: str, template: str):
+        """更新会议纪要模板。"""
         with session_getter() as session:
             meeting = session.get(Meeting, m_id)
             if meeting:
-                meeting.need_summary = need_summary
+                meeting.template = template
                 session.commit()
 
     @classmethod

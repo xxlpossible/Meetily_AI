@@ -89,6 +89,51 @@ class RerankService:
         logger.info(f"知识库多集合重排序完成: 输入 {len(all_docs)} 条，输出 top_k={len(reranked_docs)} 条")
         return reranked_docs, per_collection_results
 
+    async def rerank_indexed(
+        self,
+        question: str,
+        documents: list[str],
+        top_k: int,
+    ) -> list[tuple[int, float]]:
+        """
+        带下标的统一重排序：返回 [(原始下标, relevance_score)]，按分数降序，长度 <= top_k。
+
+        调用失败时回退为原顺序前 top_k 条（score=0.0），不阻塞检索链路。
+        """
+        if not documents:
+            return []
+        top_k = max(0, min(top_k, len(documents)))
+        if top_k == 0:
+            return []
+
+        payload = {
+            "model": self.model,
+            "query": question,
+            "documents": documents,
+            "top_n": top_k,
+            "return_documents": False,
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.post(self.rerank_url, json=payload, headers=headers)
+                if r.status_code != 200:
+                    raise RuntimeError(f"Rerank 调用失败: {r.status_code} - {r.text}")
+                data = r.json()
+
+            pairs: list[tuple[int, float]] = []
+            for item in data.get("results", []):
+                index = item.get("index")
+                score = float(item.get("relevance_score", 0.0) or 0.0)
+                if index is None or not (0 <= int(index) < len(documents)):
+                    continue
+                pairs.append((int(index), score))
+            pairs.sort(key=lambda x: x[1], reverse=True)
+            return pairs[:top_k]
+        except Exception as e:
+            logger.error(f"Rerank(indexed) 调用失败: {e}")
+            return [(i, 0.0) for i in range(top_k)]
+
     async def _rerank(self, question: str, documents: list[str], top_k: int) -> list[str]:
         """
         内部方法：调用 rerank API 进行重排序

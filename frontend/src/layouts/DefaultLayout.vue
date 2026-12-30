@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 默认布局：左侧用户中心卡片 + 功能导航 + 最近会议 / 右侧显示内容；移动端使用底部 Tab
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useAuthStore, useMeetingStore } from '@/stores'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -13,6 +13,15 @@ const auth = useAuthStore()
 const meetingStore = useMeetingStore()
 const router = useRouter()
 const route = useRoute()
+
+// 登录用户变化时（首次解析出 userId / 切换账号）按用户隔离重新加载最近会议
+watch(
+  () => auth.userId,
+  () => {
+    meetingStore.syncRecentMeetingsOwner()
+  },
+  { immediate: true }
+)
 
 const navItems = [
   { name: 'dashboard', label: '首页', icon: 'HomeFilled' },

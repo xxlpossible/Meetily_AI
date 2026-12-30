@@ -1,21 +1,18 @@
-"""ChatAgent - Router 结构化输出模型。"""
+"""ChatAgent - Router 输出结构模型。"""
+
+from typing import Literal
 
 from pydantic import BaseModel, Field
-from typing import Literal
+
+# 意图枚举（与 prompts/router.py / rag/retrieval.py 的 doc_type 映射保持一致）
+Intent = Literal["summary", "action", "topic", "detail", "multi"]
+VALID_INTENTS: tuple[str, ...] = ("summary", "action", "topic", "detail", "multi")
 
 
 class RouterOutput(BaseModel):
-    """Router 节点结构化输出 —— 分析用户提问的类型、检索目标和过滤条件。"""
+    """Router 输出 —— 意图、检索关键词、涉及说话人、意图置信度。"""
 
-    intent: Literal[
-        "summary",    # 概括总结
-        "action",     # 行动项 / 待办
-        "topic",      # 主题 / 议题
-        "detail",     # 细节 / 某人的观点 / 具体讨论
-        "multi",      # 多类型混合
-    ]
-
-    speaker: list[str] = Field(default_factory=list)
-    topic: list[str] = Field(default_factory=list)
+    intent: Intent = "multi"
     keywords: list[str] = Field(default_factory=list)
-    confidence: float = Field(ge=0, le=1)
+    speaker: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0, le=1)

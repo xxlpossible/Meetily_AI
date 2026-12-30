@@ -1,7 +1,7 @@
 """Agent 抽象基类。
 
 定义统一的 Agent 接口模式：模型加载、Graph 构建/编译/运行。
-ChatAgent（异步流式）和 MeetingAgent（同步批量）均继承此基类。
+ChatAgent（异步流式）继承此基类；会议纪要生成见 agent/minutes/。
 """
 
 from abc import ABC, abstractmethod

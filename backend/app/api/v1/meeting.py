@@ -8,13 +8,14 @@ import base64
 import json
 import os
 import re
+import secrets
+import string
 import tempfile
 import time
 import uuid
+from datetime import datetime
 
 import aiofiles
-from dashscope.audio.qwen_omni import MultiModality, OmniRealtimeConversation
-from dashscope.audio.qwen_omni.omni_realtime import TranscriptionParams
 from fastapi import (
     APIRouter,
     Depends,
@@ -30,8 +31,16 @@ from loguru import logger
 from pydantic import BaseModel
 
 from app.api.schemas import resp_200
-from core.database.models.meeting import Meeting, MeetingDao, MeetingDelete, MeetingStatus
+from core.database.models.meeting import (
+    Meeting,
+    MeetingDao,
+    MeetingDelete,
+    MeetingStatus,
+    MinutesTemplate,
+)
 from core.cache.redis import redis_client
+from core.database.models.minutes import Minutes, MinutesDao, MinutesStatus
+from core.database.models.transcript_segment import TranscriptSegment, TranscriptSegmentDao
 from core.database.models.transcription import (
     Delete,
     Status,
@@ -43,6 +52,7 @@ from services import audio_service as audio_merger
 from services.audio_frame_protocol import decode_meeting_pcm_frame
 from services.meeting_callback import MeetingCallback
 from services.meeting_service import meeting_manager
+from services.qwen_streaming_asr import QwenStreamingASRClient, build_realtime_asr_url
 from services.resilient_realtime_asr import ResilientRealtimeASRSession
 from services.transcript_history_store import TranscriptHistoryStore
 from settings import settings
@@ -51,9 +61,6 @@ from app.api.deps import get_current_user
 from utils.security import TOKEN_TYPE_ACCESS, decode_token
 from utils.webrtc_ice import IceServerConfigurationError, get_ice_servers
 from core.storage.uploader import TmpFilesUploader
-from langchain_core.documents import Document
-from rag.embedding import db_manager
-from rag.splitter import Splitter
 
 router = APIRouter(prefix="/meeting", tags=["会议"])
 meeting_manager.set_transcript_history_store(TranscriptHistoryStore(redis_client))
@@ -71,8 +78,23 @@ MAX_MEETING_PCM_FRAME_BYTES = 64 * 1024
 # ----------------------------- 请求体 ----------------------------- #
 
 class CreateMeetingRequest(BaseModel):
+    # 会议名称选填：不传时服务端生成默认名称 {创建人}_{创建日期}_{随机四位字符}
     meeting_name: str | None = None
-    need_summary: bool | None = True  # 会议结束后是否需要生成纪要，默认需要
+    template: str = MinutesTemplate.DRUCKER.value  # 会议纪要模板 drucker/cornell/stakeholder/okr
+
+
+_DEFAULT_NAME_ALPHABET = string.ascii_letters + string.digits
+
+
+def _generate_default_meeting_name(username: str | None) -> str:
+    """默认会议名称：{创建人}_{创建日期}_{随机四位字符（字母或数字）}。
+
+    例：zhangsan_2026-12-30_a3K9
+    """
+    creator = (username or "user").strip() or "user"
+    date_part = datetime.now().strftime("%Y-%m-%d")
+    suffix = "".join(secrets.choice(_DEFAULT_NAME_ALPHABET) for _ in range(4))
+    return f"{creator}_{date_part}_{suffix}"
 
 
 class MeetingListRequest(BaseModel):
@@ -131,64 +153,60 @@ def _clear_live_note(meeting_id: str) -> None:
 _TRANSCRIPT_RANGE_PATTERN = re.compile(r"\[\s*(\d{1,2}):(\d{2})\s*~\s*(\d{1,2}):(\d{2})\s*\]")
 
 
-def _duration_from_transcript(result: dict | None, realtime_lines: list[str] | None) -> int | None:
-    """从转录文本的时间戳中推导会议时长（秒）；无法推导时返回 None。"""
-    candidates: list[str] = []
-    if isinstance(result, dict):
-        sentences = result.get("sentences_with_time")
-        if isinstance(sentences, list):
-            candidates.extend(str(s) for s in sentences)
-        elif isinstance(sentences, str):
-            candidates.append(sentences)
-    if isinstance(realtime_lines, list):
-        candidates.extend(str(s) for s in realtime_lines)
-
-    max_end = -1
-    for line in candidates:
-        for match in _TRANSCRIPT_RANGE_PATTERN.finditer(line):
-            end_seconds = int(match.group(3)) * 60 + int(match.group(4))
-            if end_seconds > max_end:
-                max_end = end_seconds
-    return max_end if max_end >= 0 else None
+def _duration_from_segments(meeting_id: str) -> int | None:
+    """从 transcript_segment 的最大 end_ms 推导会议时长（秒）。"""
+    try:
+        segments = TranscriptSegmentDao.get_all(meeting_id)
+    except Exception:  # noqa: BLE001 —— 时长推导失败不影响响应
+        return None
+    max_end = max((int(seg.end_ms or seg.start_ms or 0) for seg in segments), default=0)
+    return max_end // 1000 if max_end > 0 else None
 
 
-def _resolve_meeting_duration(m, task) -> int:
-    """解析会议时长：优先使用落库字段，其次活跃房间时钟，最后回退转录时间戳。"""
+def _format_ms(ms: int | None) -> str:
+    """毫秒时间戳格式化为 MM:SS（用于 sentences_with_time 展示）。"""
+    total = max(0, int(ms or 0)) // 1000
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _serialize_minutes(minutes: Minutes) -> dict:
+    """纪要记录的对外结构（与 /minutes 接口保持一致）。"""
+    from agent.minutes.schemas import TEMPLATE_LABELS
+
+    return {
+        "id": minutes.id,
+        "meeting_id": minutes.meeting_id,
+        "template": minutes.template,
+        "template_label": TEMPLATE_LABELS.get(minutes.template, minutes.template),
+        "version": minutes.version,
+        "content": minutes.content,
+        "status": minutes.status,
+        "is_generating": minutes.status == MinutesStatus.GENERATING.value,
+        "error_message": minutes.error_message,
+        "model": minutes.model,
+        "create_time": minutes.create_time.strftime("%Y-%m-%d %H:%M:%S") if minutes.create_time else None,
+        "update_time": minutes.update_time.strftime("%Y-%m-%d %H:%M:%S") if minutes.update_time else None,
+    }
+
+
+def _resolve_meeting_duration(m, task=None) -> int:
+    """解析会议时长：优先使用落库字段，其次活跃房间时钟，最后回退转录句时间戳。"""
     if m.duration_seconds is not None:
         return max(0, int(m.duration_seconds))
     if m.status == MeetingStatus.ACTIVE.value:
         room = meeting_manager.get_room(m.id)
         if room is not None:
             return max(0, int(time.time() - room.started_at))
-    if task is not None:
-        derived = _duration_from_transcript(task.task_result, task.realtime_asr_text)
-        if derived is not None:
-            return derived
+    derived = _duration_from_segments(m.id)
+    if derived is not None:
+        return derived
     return 0
 
 
-def _has_realtime_transcript(task) -> bool:
-    """判断转录记录是否包含非空的实时转录文本。"""
-    if task is None:
-        return False
-    raw = task.realtime_asr_text
-    if raw is None:
-        return False
-    if isinstance(raw, str):
-        text_value = raw.strip().lower()
-        return bool(text_value) and text_value not in {"null", "[]", "none"}
-    try:
-        return len(raw) > 0
-    except TypeError:
-        return bool(raw)
-
-
-def _resolve_meeting_source(m, task) -> str:
-    """解析会议来源：显式字段优先；历史数据按转录是否来自实时语音回退推断。"""
+def _resolve_meeting_source(m, task=None) -> str:
+    """解析会议来源：显式字段优先，缺省按实时会议处理。"""
     if m.source in {"realtime", "upload"}:
         return m.source
-    if m.task_id and not _has_realtime_transcript(task):
-        return "upload"
     return "realtime"
 
 
@@ -200,15 +218,19 @@ async def create_meeting(
         current_user: User = Depends(get_current_user),
 ):
     """会议发起人创建一场新会议，返回会议ID。"""
+    template = body.template or MinutesTemplate.DRUCKER.value
+    if template not in {item.value for item in MinutesTemplate}:
+        raise HTTPException(status_code=400, detail=f"未知纪要模板: {template}")
     meeting_id = uuid.uuid4().hex
+    meeting_name = (body.meeting_name or "").strip() or _generate_default_meeting_name(current_user.username)
     meeting = Meeting(
         id=meeting_id,
-        meeting_name=body.meeting_name or f"{current_user.username}的会议",
+        meeting_name=meeting_name,
         host_user_id=current_user.id,
         user_ids=[current_user.id],
         status=MeetingStatus.ACTIVE.value,
         task_id=None,
-        need_summary=body.need_summary,
+        template=template,
         source="realtime",
     )
     MeetingDao.add(meeting)
@@ -217,7 +239,7 @@ async def create_meeting(
         "meeting_id": meeting_id,
         "meeting_name": meeting.meeting_name,
         "host_user_id": current_user.id,
-        "need_summary": meeting.need_summary,
+        "template": meeting.template,
     })
 
 
@@ -261,7 +283,7 @@ async def list_meetings(
             "host_user_id": m.host_user_id,
             "status": m.status,
             "task_id": m.task_id,
-            "need_summary": m.need_summary if m.need_summary is not None else True,
+            "template": m.template or MinutesTemplate.DRUCKER.value,
             "create_time": m.create_time.strftime("%Y-%m-%d %H:%M:%S") if m.create_time else None,
             "duration_seconds": _resolve_meeting_duration(m, task),
             "source": _resolve_meeting_source(m, task),
@@ -341,23 +363,50 @@ async def get_participants(
     return resp_200(data={"participants": active})
 
 
-@router.get("/{meeting_id}/transcripts", summary="分页获取更早的实时转录")
+@router.get("/{meeting_id}/transcripts", summary="分页获取更早的转录句")
 async def get_meeting_transcript_history(
         meeting_id: str,
         before_sequence: int = Query(..., ge=1),
         limit: int = Query(200, ge=1, le=200),
         current_user: User = Depends(get_current_user),
 ):
+    """会议进行中从 Redis 实时历史分页；会议结束后从 transcript_segment 表分页。"""
     meeting = MeetingDao.get_by_id(m_id=meeting_id, user_id=current_user.id)
-    if not meeting or meeting.status != MeetingStatus.ACTIVE.value:
-        raise HTTPException(status_code=403, detail="无权访问或会议已结束")
-    page = await asyncio.to_thread(
-        meeting_manager.get_transcript_page,
+    if not meeting:
+        raise HTTPException(status_code=403, detail="无权访问或会议不存在")
+    if meeting.status == MeetingStatus.ACTIVE.value:
+        page = await asyncio.to_thread(
+            meeting_manager.get_transcript_page,
+            meeting_id,
+            before_sequence=before_sequence,
+            limit=limit,
+        )
+        return resp_200(data={"items": page.items, "has_more": page.has_more})
+
+    rows = await asyncio.to_thread(
+        TranscriptSegmentDao.get_by_meeting,
         meeting_id,
-        before_sequence=before_sequence,
-        limit=limit,
+        before_sequence,
+        limit + 1,
     )
-    return resp_200(data={"items": page.items, "has_more": page.has_more})
+    has_more = len(rows) > limit
+    rows = rows[-limit:] if has_more else rows
+    items = [
+        {
+            "sequence": seg.sequence,
+            "speaker_id": seg.speaker_id,
+            "speaker_name": seg.speaker_name,
+            "text": seg.text,
+            "start_ms": seg.start_ms,
+            "end_ms": seg.end_ms,
+            "word_timestamps": seg.word_timestamps,
+            "is_final": True,
+            "elapsed_seconds": int((seg.end_ms or 0) // 1000),
+            "speech_start_seconds": float((seg.start_ms or 0) / 1000),
+        }
+        for seg in rows
+    ]
+    return resp_200(data={"items": items, "has_more": has_more})
 
 
 @router.post("/status", summary="批量查询会议状态（轮询）")
@@ -391,7 +440,7 @@ async def get_meeting_status(
             "status": meeting.status,
             "status_label": status_labels.get(meeting.status, "未知状态"),
             "task_id": meeting.task_id,
-            "need_summary": meeting.need_summary if meeting.need_summary is not None else True,
+            "template": meeting.template or MinutesTemplate.DRUCKER.value,
         })
 
     return resp_200(data=results)
@@ -424,17 +473,39 @@ async def get_meeting_result(
     if not transcription:
         raise HTTPException(status_code=404, detail="解析结果不存在")
 
+    # 转录句来自 transcript_segment（事实源），纪要来自 minutes 表最新版本
+    segments = TranscriptSegmentDao.get_by_meeting(meeting.id)
+    sentences_with_time = [
+        f"[ {_format_ms(seg.start_ms)} ~ {_format_ms(seg.end_ms)} ] "
+        f"{seg.speaker_name or seg.speaker_id or '未知发言人'} : {seg.text}"
+        for seg in segments
+    ]
+    latest_minutes = MinutesDao.get_latest(meeting.id)
+
     return resp_200(data={
         "meeting_id": meeting.id,
         "meeting_name": meeting.meeting_name,
         "task_id": transcription.id,
         "task_name": transcription.task_name,
         "status": transcription.status,
-        "task_result": transcription.task_result,
+        "template": meeting.template or MinutesTemplate.DRUCKER.value,
+        "minutes": _serialize_minutes(latest_minutes) if latest_minutes else None,
+        "segments": [
+            {
+                "sequence": seg.sequence,
+                "speaker_id": seg.speaker_id,
+                "speaker_name": seg.speaker_name,
+                "text": seg.text,
+                "start_ms": seg.start_ms,
+                "end_ms": seg.end_ms,
+                "word_timestamps": seg.word_timestamps,
+            }
+            for seg in segments
+        ],
+        "sentences_with_time": sentences_with_time,
         "file_url": transcription.file_url,
-        "realtime_asr_text": transcription.realtime_asr_text,
         "note": transcription.note,
-        "need_summary": meeting.need_summary if meeting.need_summary is not None else True,
+        "error_message": transcription.error_message,
         "create_time": transcription.create_time.strftime("%Y-%m-%d %H:%M:%S") if transcription.create_time else None,
         "update_time": transcription.update_time.strftime("%Y-%m-%d %H:%M:%S") if transcription.update_time else None,
     })
@@ -473,10 +544,10 @@ async def update_meeting_note(
     if not transcription:
         raise HTTPException(status_code=404, detail="解析结果不存在")
 
-    transcription.note = body.note
-    TranscriptionDao.update(transcription)
+    # 定向更新 note，避免整对象 merge 覆盖并发归档的 file_url 或任务状态
+    TranscriptionDao.update_note(meeting.task_id, body.note)
     logger.info(f"用户 {current_user.id} 更新会议 {meeting_id} 笔记")
-    return resp_200(data={"note": transcription.note}, message="笔记已保存")
+    return resp_200(data={"note": body.note}, message="笔记已保存")
 
 
 @router.post("/{meeting_id}/end", summary="结束会议（仅主持人）")
@@ -486,13 +557,10 @@ async def end_meeting(
 ):
     """
     主持人结束会议：
-    1. 关闭所有参会者连接与 PCM 录音
-    2. ffmpeg 合并多路音频为 MP3
-    3. 上传 OSS 获取公网 URL
-    4. 创建 Transcription 记录（user_ids = 全体参会者）
-    5. 触发 Celery 转录任务（整段转写 + 说话人分离 + AI 纪要）
-    6. 更新 Meeting 状态 + 关联 task_id
-    7. 广播 meeting_ended 给全体参会者
+    1. 广播 meeting_ended 给全体参会者
+    2. 关闭所有参会者连接并收集 PCM 录音信息
+    3. 创建 Transcription 记录并关联 task_id，Meeting 置 END_AND_ANALYZE
+    4. 投递 Celery：按所选模板生成纪要（并重建向量索引）+ 异步归档音频（合并/上传 OSS/回填 file_url）
     """
     meeting = MeetingDao.get_by_id(m_id=meeting_id)
     if not meeting:
@@ -523,6 +591,15 @@ async def end_meeting(
     logger.info(f"会议 {meeting_id} 收集到 {len(participants_info)} 路录音")
 
     if not participants_info:
+        # 无 PCM 录音（如仅连接未采集音频）：已落库的转录句仍可生成纪要
+        if TranscriptSegmentDao.get_max_sequence(meeting_id) > 0:
+            logger.warning(f"会议 {meeting_id} 无录音数据但有转录句，继续生成纪要（不归档音频）")
+            if room_started_at is not None:
+                MeetingDao.update_duration(meeting_id, int(max(0, time.time() - room_started_at)))
+            task_id = await _execute_end_meeting(
+                meeting_id, [], meeting, task_id=t_id
+            )
+            return resp_200(data={"task_id": task_id, "template": meeting.template}, message="会议已结束，正在生成纪要")
         MeetingDao.update_status(meeting_id, MeetingStatus.ERROR.value)
         raise HTTPException(status_code=400, detail="会议无录音数据")
 
@@ -536,12 +613,9 @@ async def end_meeting(
     )
 
     if task_id:
-        if meeting.need_summary:
-            return resp_200(data={"task_id": task_id, "need_summary": True}, message="会议已结束，正在生成纪要")
-        else:
-            return resp_200(data={"task_id": task_id, "need_summary": False}, message="会议已结束")
+        return resp_200(data={"task_id": task_id, "template": meeting.template}, message="会议已结束，正在生成纪要")
     else:
-        return resp_200(data={"task_id": None, "need_summary": meeting.need_summary}, message="会议已结束")
+        return resp_200(data={"task_id": None, "template": meeting.template}, message="会议已结束")
 
 
 @router.put("/{meeting_id}", summary="重命名会议（仅主持人）")
@@ -595,6 +669,13 @@ async def delete_meeting(
     else:
         logger.info(f"会议 {meeting_id} 已软删除（无关联转录记录）")
 
+    # 清理转录句与纪要（硬删，避免孤儿数据）
+    try:
+        TranscriptSegmentDao.delete_by_meeting(meeting_id)
+        MinutesDao.delete_by_meeting(meeting_id)
+    except Exception as exc:  # noqa: BLE001 —— 清理失败不影响软删结果
+        logger.warning(f"会议 {meeting_id} 清理转录句/纪要失败: {exc}")
+
     return resp_200(message="会议已删除")
 
 
@@ -602,6 +683,7 @@ async def delete_meeting(
 async def upload_file(
         audio_file: UploadFile = File(...),
         task_name: str | None = Form(None),
+        template: str | None = Form(None),
         current_user: User = Depends(get_current_user)
 ):
     # 获取原始文件扩展名（如 .mp3 / .wav）
@@ -628,13 +710,17 @@ async def upload_file(
 
         # 创建任务对象（绑定当前用户为首个有权用户）
         t_id = uuid.uuid4().hex
+        template = template or MinutesTemplate.DRUCKER.value
+        if template not in {item.value for item in MinutesTemplate}:
+            raise HTTPException(status_code=400, detail=f"未知纪要模板: {template}")
         TranscriptionDao.add(Transcription(
             id=t_id,
             task_name=task_name,
             user_ids=[current_user.id],
             status=Status.PENDING.value,
-            task_result=None,
-            is_delete=Delete.NOT.value
+            is_delete=Delete.NOT.value,
+            # 上传音频的 OSS 公共 URL 落库，详情页可直接回放并可做文字跟随
+            file_url=public_url,
         ))
 
         # 同步创建 Meeting 记录，状态为 END_AND_ANALYZE
@@ -642,12 +728,12 @@ async def upload_file(
         meeting_id = uuid.uuid4().hex
         MeetingDao.add(Meeting(
             id=meeting_id,
-            meeting_name=task_name or f"{current_user.username}的语音会议",
+            meeting_name=(task_name or "").strip() or _generate_default_meeting_name(current_user.username),
             host_user_id=current_user.id,
             user_ids=[current_user.id],
             status=MeetingStatus.END_AND_ANALYZE.value,
             task_id=t_id,
-            need_summary=True,
+            template=template,
             source="upload",
         ))
         logger.info(f"已同步创建 Meeting 与 Transcription 对象: meeting_id={meeting_id} task_id={t_id}")
@@ -748,10 +834,14 @@ async def _meeting_websocket_loop(
     loop = asyncio.get_running_loop()
     username = user.username
 
-    # 3. 创建 DashScope 会话 + 会议回调
+    # 3. 创建 Qwen-Audio-ASR-Streaming 会话 + 会议回调
     dashscope_config = settings.get_dashscope_config()
-    workspace_id = dashscope_config.get("workspace_id", "")
-    ws_url = f'wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime' if workspace_id else None
+    try:
+        ws_url = build_realtime_asr_url(dashscope_config)
+    except ValueError as exc:
+        logger.error(f"[Meeting] 实时 ASR 端点配置错误: {exc}")
+        await websocket.close(code=4500)
+        return
     # 所有连接必须先取得同一个房间起点；首位参会者在此原子创建房间，
     # 后加入与重连连接复用该 started_at。
     room = meeting_manager.create_room(meeting_id)
@@ -764,11 +854,12 @@ async def _meeting_websocket_loop(
         room_started_at=room_started_at,
         websocket=websocket,
     )
+
     def handle_asr_status(status: str, details: dict):
         """Record provider health without exposing credentials or killing signaling."""
         if status == "connected":
             logger.info(
-                f"[Meeting] DashScope 会话已就绪: meeting={meeting_id} user={username}"
+                f"[Meeting] Qwen ASR 会话已就绪: meeting={meeting_id} user={username}"
             )
         elif status in {"provider_error", "reconnecting", "buffer_overflow"}:
             logger.warning(
@@ -781,24 +872,19 @@ async def _meeting_websocket_loop(
     # them on a dedicated worker so participant registration and WebRTC
     # signaling are immediate, and buffer startup/reconnect PCM in FIFO order.
     conversation = ResilientRealtimeASRSession(
-        OmniRealtimeConversation,
+        QwenStreamingASRClient,
         conversation_kwargs={
-            "model": "qwen3-asr-flash-realtime",
             "callback": callback,
             "api_key": dashscope_config.get("api_key"),
             "url": ws_url,
+            "model": settings.realtime_asr_model,
+            "sample_rate": 16000,
+            "audio_format": "pcm",
+            "vad_model": settings.realtime_asr_vad_model,
+            "max_sentence_silence": settings.realtime_asr_max_sentence_silence,
+            "language_hints": ["zh", "en"],
         },
-        session_kwargs={
-            "output_modalities": [MultiModality.TEXT],
-            "enable_input_audio_transcription": True,
-            "transcription_params": TranscriptionParams(
-                language="zh",
-                sample_rate=16000,
-                input_audio_format="pcm",
-            ),
-            "enable_turn_detection": True,
-            "turn_detection_type": "server_vad",
-        },
+        session_kwargs={},
         status_callback=handle_asr_status,
         # ScriptProcessor emits roughly four 4096-sample chunks per second.
         # Ten seconds covers normal startup while drop-oldest prevents stale
@@ -1015,13 +1101,21 @@ async def auto_end_meeting(
         MeetingDao.update_duration(meeting_id, int(max(0, time.time() - room_started_at)))
     
     if not participants_info:
+        # 无 PCM 录音但有转录句：仍生成纪要（音频归档跳过）
+        if TranscriptSegmentDao.get_max_sequence(meeting_id) > 0:
+            logger.warning(f"[AutoEnd] 会议 {meeting_id} 无录音数据但有转录句，继续生成纪要")
+            if room_started_at is not None:
+                MeetingDao.update_duration(meeting_id, int(max(0, time.time() - room_started_at)))
+            task_id = await _execute_end_meeting(meeting_id, [], meeting)
+            logger.info(f"[AutoEnd] 会议 {meeting_id} 自动结束（无音频）: task_id={task_id}")
+            return True
         logger.warning(f"[AutoEnd] 会议无录音数据，标为异常: {meeting_id}")
         MeetingDao.update_status(meeting_id, MeetingStatus.ERROR.value)
         return False
     
     # 复用 _execute_end_meeting 的合并+上传+任务逻辑
     task_id = await _execute_end_meeting(meeting_id, participants_info, meeting)
-    logger.info(f"[AutoEnd] 会议 {meeting_id} 自动结束成功，task_id={task_id}, need_summary={meeting.need_summary}")
+    logger.info(f"[AutoEnd] 会议 {meeting_id} 自动结束成功，task_id={task_id}, template={meeting.template}")
     return True
 
 
@@ -1029,151 +1123,44 @@ async def _execute_end_meeting(
         meeting_id: str,
         participants_info: list,
         meeting: Meeting,
-        realtime_lines: list | None = None,
         task_id: str | None = None,
 ) -> str | None:
     """
-    结束会议的核心逻辑：合并音频、OSS上传、创建Transcription、触发Celery、更新DB。
+    结束会议的核心逻辑：创建 Transcription、触发 Celery（纪要生成 + 音频归档）、更新 DB。
+    所有会议结束一律生成纪要、一律归档音频（供详情页回放与文字跟随）。
     供房主主动结束（end_meeting）和最后一人自动结束（auto_end）复用。
-    返回 task_id（无需生成纪要时也返回 task_id，但不执行后台任务）。
     """
-    # 如果调用方没有传入 realtime_lines（向后兼容），从 Redis 读取完整历史。
-    if realtime_lines is None:
-        realtime_lines = await asyncio.to_thread(
-            _get_realtime_transcript, meeting_id
-        )
-
     # 读取会议进行中暂存的笔记，写入 Transcription.note
     live_note = await _get_live_note_async(meeting_id) or None
 
-    # 房间时钟未记录时，回退用实时转录时间戳推导会议时长
+    # 房间时钟未记录时，回退用已落库的转录句时间戳推导会议时长
     if meeting.duration_seconds is None:
-        derived_duration = _duration_from_transcript(None, realtime_lines)
+        derived_duration = _duration_from_segments(meeting_id)
         if derived_duration is not None:
             MeetingDao.update_duration(meeting_id, derived_duration)
 
-    # 检查是否需要生成纪要
-    if not meeting.need_summary:
-        # 无需生成纪要：清理 PCM 文件，创建 Transcription 记录保存实时转录文本，不执行后台任务
-        logger.info(f"会议 {meeting_id} 无需生成纪要，跳过转录任务")
-        # 直接清理PCM音频数据，不生成纪要暂时没有必要将完整语音文件传入OSS
-        # 后续如果需要用到完整的语音文件，再将该逻辑重新补充上
-        _cleanup_pcm_files(meeting_id, participants_info)
-        # 创建 Transcription 记录，保存实时转录文本
-        t_id = task_id or uuid.uuid4().hex
-        TranscriptionDao.add(Transcription(
-            id=t_id,
-            task_name=meeting.meeting_name,
-            user_ids=meeting.user_ids,
-            status=Status.COMPLETE.value,
-            task_result=None,
-            is_delete=Delete.NOT.value,
-            realtime_asr_text=realtime_lines,
-            note=live_note,
-        ))
-        # 数据库成功接管完整历史后再删除 Redis，失败时保留以便重试。
-        await asyncio.to_thread(
-            meeting_manager.delete_transcript_history, meeting_id
-        )
-        _clear_live_note(meeting_id)
-        # 将实时转录文本存入向量数据库
-        if realtime_lines:
-            _store_realtime_vectors(meeting_id, realtime_lines)
-        MeetingDao.update_status(meeting_id, MeetingStatus.FINISH.value)
-        MeetingDao.update_task_id(meeting_id, t_id)
-        return t_id
-
-    # 实时转录已经是会议分析主数据。先创建任务并立即分析，耗时的音频
-    # 合并/上传作为独立归档任务执行，不再阻塞会议纪要生成。
+    # 转录句已由实时回调逐句落库 transcript_segment；
+    # 先创建转录记录并立即投递纪要生成，耗时的音频合并/上传作为独立归档任务执行。
     t_id = task_id or uuid.uuid4().hex
     TranscriptionDao.add(Transcription(
         id=t_id,
         task_name=meeting.meeting_name,
         user_ids=meeting.user_ids,
         status=Status.PENDING.value,
-        task_result=None,
         is_delete=Delete.NOT.value,
         file_url=None,
-        realtime_asr_text=realtime_lines,
         note=live_note,
     ))
-    # 数据库成功接管完整历史后再删除 Redis，失败时保留以便重试。
-    await asyncio.to_thread(
-        meeting_manager.delete_transcript_history, meeting_id
-    )
     _clear_live_note(meeting_id)
 
     # 更新 Meeting 状态为 END_AND_ANALYZE，关联 task_id
     MeetingDao.update_status(meeting_id, MeetingStatus.END_AND_ANALYZE.value)
     MeetingDao.update_task_id(meeting_id, t_id)
 
-    # 先投递分析，再投递归档；当前单 worker 部署下也会优先生成纪要。
+    # 先投递纪要生成，再投递归档（无录音时跳过归档）；当前部署下也会优先生成纪要。
     transcription.delay(None, t_id)
-    archive_meeting_audio.delay(t_id, meeting_id, participants_info)
-    logger.info(f"会议 {meeting_id} 分析与音频归档任务已提交: task_id={t_id}")
+    if participants_info:
+        archive_meeting_audio.delay(t_id, meeting_id, participants_info)
+    logger.info(f"会议 {meeting_id} 纪要与音频归档任务已提交: task_id={t_id}")
 
     return t_id
-
-
-def _get_realtime_transcript(meeting_id: str) -> list:
-    """从 Redis 中读取并格式化完整实时转录历史。"""
-    # 读取失败必须向上传播：只有完整历史读取成功并写入 MySQL 后，
-    # 才能删除 Redis 数据，否则会把临时故障误判成“无转录”。
-    return meeting_manager.get_all_transcript_lines(meeting_id)
-
-
-def _cleanup_pcm_files(meeting_id: str, participants_info: list):
-    """
-    会议结束后清理本地 PCM 录音文件。
-    合并后的 mp3 已上传 OSS（URL 保存在 Transcription.file_url），无需保留本地原始 PCM。
-    audio_merger.merge 内部已清理其生成的临时 WAV 文件，此处只清理服务端录音的 PCM 文件。
-    """
-    for p in participants_info:
-        pcm_path = p.get("audio_file_path")
-        if pcm_path and os.path.exists(pcm_path):
-            try:
-                os.remove(pcm_path)
-                logger.info(f"已删除 PCM 文件: {pcm_path}")
-            except Exception as e:
-                logger.warning(f"删除 PCM 文件失败: {pcm_path}, {e}")
-
-
-def _store_realtime_vectors(meeting_id: str, realtime_lines: list[str]) -> None:
-    """将无需生成纪要时的实时转录文本存入向量数据库。
-
-    仅存储带时间戳的句子和原文分块（无摘要/行动项/主题分段）。
-    参考 task/tasks.py 中 _store_meeting_vectors 的入库逻辑。
-    """
-    collection_name = f"collection_meeting_{meeting_id}"
-    db_manager.get_or_create_collection(name=collection_name)
-    logger.info(f"实时转录向量集合创建成功，集合名称：{collection_name}")
-
-    prefixed_sentences = [f"[带时间戳的会议记录]{s}" for s in realtime_lines]
-    db_manager.add_documents(
-        collection_name=collection_name,
-        documents=prefixed_sentences,
-        metadatas=[{"doc_type": "sentence"} for _ in realtime_lines],
-        ids=[uuid.uuid4().hex for _ in realtime_lines],
-    )
-    logger.info(f"实时转录 sentence 入库: {len(realtime_lines)} 条")
-
-    # 会议原文 chunk（仅提取文本内容，去掉时间戳和发言人前缀）
-    # realtime_line 格式: [MM:SS ~ MM:SS] [username]: text
-    def _extract_text(line: str) -> str:
-        m = re.match(r'^\[[^\]]+\]\s*\[[^\]]+\]:\s*(.*)', line)
-        return m.group(1) if m else line
-    
-    complete_text = "\n".join(_extract_text(line) for line in realtime_lines)
-    chunks = Splitter.split_documents([Document(page_content=complete_text)])
-    chunk_page_contents = [chunk.page_content for chunk in chunks]
-    if chunk_page_contents:
-        db_manager.add_documents(
-            collection_name=collection_name,
-            documents=chunk_page_contents,
-            metadatas=[
-                {"doc_type": "fine_chunk", "chunk_index": i, "meeting_id": meeting_id}
-                for i in range(len(chunk_page_contents))
-            ],
-            ids=[uuid.uuid4().hex for _ in chunk_page_contents],
-        )
-        logger.info(f"实时转录 chunk 入库: {len(chunk_page_contents)} 条 (doc_type=fine_chunk)")

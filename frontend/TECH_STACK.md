@@ -56,11 +56,11 @@
 
 - **TypeScript 原生支持**：Vue 3 从底层用 TS 重写，`<script setup lang="ts">` 提供完整的类型推断。后端接口的请求/响应类型可以统一定义，配合 Axios 拦截器实现端到端类型安全。
 
-- **生态成熟、中文社区活跃**：Vue Router、Pinia、Vite 都是 Vue 团队官方维护，版本兼容性有保障；中文文档完善，毕设答辩时技术资料充足。
+- **生态成熟、中文社区活跃**：Vue Router、Pinia、Vite 都是 Vue 团队官方维护，版本兼容性有保障；中文文档完善，技术资料充足。
 
 - **包体积小**：Vue 3 运行时仅 ~34KB (gzip)，配合 Vite 的 tree-shaking，首屏加载快。
 
-**对比 React 的取舍**：React 的 Hooks 也能处理复杂逻辑，但 React 的生态碎片化严重（状态管理有 Redux/Zustand/Jotai/Recoil 多种选择），对毕设项目来说决策成本太高。Vue 3 的官方全家桶（Router + Pinia）省去了选型烦恼。
+**对比 React 的取舍**：React 的 Hooks 也能处理复杂逻辑，但 React 的生态碎片化严重（状态管理有 Redux/Zustand/Jotai/Recoil 多种选择），对个人项目来说决策成本太高。Vue 3 的官方全家桶（Router + Pinia）省去了选型烦恼。
 
 ---
 
@@ -88,7 +88,7 @@
 
 - **WebRTC 信令类型安全**：会议模式的 WS 消息有多种类型（transcript/signal/participant_joined/left/speech_started/stopped/participants_list/meeting_ended），用 TS 的字面量联合类型 + switch 判断，漏处理一种消息类型编辑器会直接报红。
 
-- **重构安全**：毕设开发过程中需求可能变动，TS 的类型系统让重构时能立即发现影响范围，不用全局搜索担心遗漏。
+- **重构安全**：项目开发过程中需求可能变动，TS 的类型系统让重构时能立即发现影响范围，不用全局搜索担心遗漏。
 
 ---
 
@@ -104,7 +104,7 @@
 
 - **反馈组件完善**：`ElMessage`（操作提示）、`ElNotification`（会议结束通知）、`ElLoading`（文件上传/纪要生成中）覆盖了所有反馈场景。
 
-- **中文生态最成熟**：Element Plus 是 Element UI 的 Vue 3 重写版，中文文档完整，国内使用率最高，毕设答辩时评委熟悉度高。
+- **中文生态最成熟**：Element Plus 是 Element UI 的 Vue 3 重写版，中文文档完整，国内使用率最高，社区资料丰富。
 
 **与设计系统的冲突及解决方案**：
 
@@ -153,7 +153,7 @@
 **策略**：Element Plus 负责交互复杂的基础组件（表单、上传、对话框、消息提示），设计系统中的特色组件（会议卡片、转写行、聊天气泡、参与者胶囊、状态徽章）用自定义 SCSS 组件实现。这样既利用了 Element Plus 的工程效率，又保证了设计稿的视觉还原度。
 
 **对比其他方案**：
-- *Naive UI*：TS 更友好、主题定制更灵活，但中文社区小、组件数量少（无 Upload 拖拽上传），毕设风险高。
+- *Naive UI*：TS 更友好、主题定制更灵活，但中文社区小、组件数量少（无 Upload 拖拽上传），试错风险高。
 - *Ant Design Vue*：组件丰富但包体积大（~1.2MB），且设计风格偏企业后台，与"温暖工作室"差异更大。
 - *纯 Tailwind + Headless UI*：设计还原度最高，但表单校验、文件上传等复杂组件需要全部手写，开发周期至少多一倍。
 
@@ -275,11 +275,11 @@
 
 - **生态最广**：所有 npm 包都支持 npm 安装，不存在 pnpm/yarn 的兼容性问题。
 
-- **package-lock.json 保证可重现构建**：锁定依赖版本，毕设答辩环境与开发环境一致。
+- **package-lock.json 保证可重现构建**：锁定依赖版本，部署环境与开发环境一致。
 
 - **与 Vite 无缝配合**：Vite 官方文档所有示例都基于 npm。
 
-**对比 pnpm**：pnpm 的磁盘节省和速度优势在毕设这种中小项目中不明显，而 npm 的通用性更适合毕设评审环境。
+**对比 pnpm**：pnpm 的磁盘节省和速度优势在这种中小项目中不明显，而 npm 的通用性更适合各类部署环境。
 
 ---
 
@@ -303,7 +303,7 @@
 
 - **ESLint**：`@vue/eslint-config-typescript` 官方配置，检查 Vue SFC + TS 语法错误，强制 `no-unused-vars`、`no-explicit-any` 等规则。
 
-- **Prettier**：统一代码格式化，团队协作（即使是单人毕设，也方便未来扩展）风格一致。
+- **Prettier**：统一代码格式化，团队协作（即使是单人项目，也方便未来扩展）风格一致。
 
 - **Stylelint**：SCSS 代码规范，禁止硬编码颜色（必须使用设计 Token 变量），保证设计系统一致性。
 

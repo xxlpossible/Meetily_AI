@@ -5,17 +5,21 @@
 //      底部输入框 + 会议/知识库选择按钮（选择后才能开始对话）
 // ============================================================
 import { ref, computed, onMounted, nextTick, watch, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
-import { useChatStore } from '@/stores/chat'
+import ChatSourcesBlock from '@/components/ChatSourcesBlock.vue'
+import { MAX_CONTEXT_KNOWLEDGE, MAX_CONTEXT_MEETINGS, useChatStore } from '@/stores/chat'
 import { useChatSSE } from '@/composables/useChatSSE'
 import { renderMarkdown } from '@/utils/markdown'
 import type { ChatSession, MeetingItem, KnowledgeItem } from '@/api/types'
 import { MeetingStatus } from '@/api/types'
 import { useAuthStore } from '@/stores'
-import { meetingApi, knowledgeApi } from '@/api'
+import { meetingApi, knowledgeApi, chatApi } from '@/api'
 
+const route = useRoute()
+const router = useRouter()
 const chatStore = useChatStore()
 const chatSSE = useChatSSE()
 const auth = useAuthStore()
@@ -27,6 +31,9 @@ const inputTextareaRef = ref<HTMLTextAreaElement>()
 // ===== 上下文选择（会议 / 知识库） =====
 const selectedMeetingIds = ref<string[]>([])
 const selectedKnowledgeIds = ref<string[]>([])
+// 思考开关（会话级持久化，默认关闭）
+const enableThinking = ref(false)
+const thinkingSaving = ref(false)
 const contextModalOpen = ref(false)
 const contextTab = ref<'meeting' | 'knowledge'>('meeting')
 const contextSearch = ref('')
@@ -77,17 +84,48 @@ const selectedKnowledge = computed(() =>
     .filter((k): k is KnowledgeItem => !!k)
 )
 
-// ===== 历史会话抽屉 =====
+// ===== 历史会话弹窗（每页 8 条，服务端分页） =====
 const historyOpen = ref(false)
-const sessionSearch = ref('')
+const HISTORY_PAGE_SIZE = 8
+const historyLoading = ref(false)
+const historySessions = ref<ChatSession[]>([])
+const historyTotal = ref(0)
+const historyPage = ref(1)
 
-const filteredSessions = computed(() => {
-  const kw = sessionSearch.value.trim().toLowerCase()
-  if (!kw) return chatStore.sessionList
-  return chatStore.sessionList.filter((s) =>
-    (s.session_name || '新会话').toLowerCase().includes(kw)
-  )
-})
+const historyPages = computed(() =>
+  Math.max(1, Math.ceil(historyTotal.value / HISTORY_PAGE_SIZE))
+)
+
+async function loadHistoryPage(page = 1) {
+  const target = Math.min(Math.max(1, page), historyPages.value)
+  historyLoading.value = true
+  historyPage.value = target
+  try {
+    const data = await chatApi.getSessionList(target, HISTORY_PAGE_SIZE, { scope: 'global' })
+    historySessions.value = data.items || []
+    historyTotal.value = data.total || 0
+  } catch {
+    historySessions.value = []
+    historyTotal.value = 0
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+function handleHistoryPageChange(page: number) {
+  if (page < 1 || page > historyPages.value || historyLoading.value) return
+  loadHistoryPage(page)
+}
+
+function openHistoryModal() {
+  historyOpen.value = true
+  contextModalOpen.value = false
+  loadHistoryPage(1)
+}
+
+function closeHistory() {
+  historyOpen.value = false
+}
 
 // ===== 计算属性 =====
 const currentSession = computed(() => chatStore.currentSession)
@@ -195,6 +233,10 @@ function confirmContextSelection() {
 function toggleDraftMeeting(id: string) {
   const idx = draftMeetingIds.value.indexOf(id)
   if (idx === -1) {
+    if (draftMeetingIds.value.length >= MAX_CONTEXT_MEETINGS) {
+      ElMessage.warning(`最多只能选择 ${MAX_CONTEXT_MEETINGS} 个会议`)
+      return
+    }
     draftMeetingIds.value.push(id)
     const found = meetingOptions.value.find((m) => m.id === id)
     if (found) meetingMetaMap.value[id] = found
@@ -206,12 +248,25 @@ function toggleDraftMeeting(id: string) {
 function toggleDraftKnowledge(id: string) {
   const idx = draftKnowledgeIds.value.indexOf(id)
   if (idx === -1) {
+    if (draftKnowledgeIds.value.length >= MAX_CONTEXT_KNOWLEDGE) {
+      ElMessage.warning(`最多只能选择 ${MAX_CONTEXT_KNOWLEDGE} 个知识库`)
+      return
+    }
     draftKnowledgeIds.value.push(id)
     const found = knowledgeOptions.value.find((k) => k.id === id)
     if (found) knowledgeMetaMap.value[id] = found
   } else {
     draftKnowledgeIds.value.splice(idx, 1)
   }
+}
+
+/** 列表项是否因达到上限而禁用（未选中且已达上限） */
+function isMeetingDraftDisabled(id: string): boolean {
+  return !draftMeetingIds.value.includes(id) && draftMeetingIds.value.length >= MAX_CONTEXT_MEETINGS
+}
+
+function isKnowledgeDraftDisabled(id: string): boolean {
+  return !draftKnowledgeIds.value.includes(id) && draftKnowledgeIds.value.length >= MAX_CONTEXT_KNOWLEDGE
 }
 
 // ===== 展示格式化 =====
@@ -254,18 +309,13 @@ watch(contextModalOpen, (val) => {
 })
 
 // ===== 会话列表操作 =====
+/** 对话页仅展示全局（global）会话 */
 async function loadSessions() {
-  await chatStore.loadSessions()
+  await chatStore.loadSessions(1, { scope: 'global' })
 }
 
-async function selectSession(session: ChatSession) {
-  chatStore.setCurrentSession(session)
-  chatStore.restoreSelectionFromSession(session)
-  selectedMeetingIds.value = [...(session.meeting_ids || [])]
-  selectedKnowledgeIds.value = [...(session.knowledge_ids || [])]
-  historyOpen.value = false
-  await chatStore.loadHistory(session.session_id)
-  // 拉取已选会议的展示信息（分页接口单页仅 10 条，需按 id 补全标签名称与时长）
+/** 补全已选会议的展示信息（会话恢复后标签名称/时长用） */
+async function ensureMeetingMeta() {
   const missingMeetingIds = selectedMeetingIds.value.filter((id) => !meetingMetaMap.value[id])
   await Promise.all(
     missingMeetingIds.map(async (id) => {
@@ -278,15 +328,119 @@ async function selectSession(session: ChatSession) {
             host_user_id: 0,
             status: MeetingStatus.FINISH,
             task_id: result.task_id,
-            need_summary: result.need_summary,
+            template: result.template || 'drucker',
             create_time: result.create_time,
           } as MeetingItem
         }
       } catch {
         // 单个会议补全失败不影响会话加载
       }
-    })
+    }),
   )
+}
+
+/** 补全已选知识库的展示信息（会话恢复后标签名称用） */
+async function ensureKnowledgeMeta() {
+  const missingKnowledgeIds = selectedKnowledgeIds.value.filter((id) => !knowledgeMetaMap.value[id])
+  await Promise.all(
+    missingKnowledgeIds.map(async (id) => {
+      try {
+        const detail = await knowledgeApi.getDetail(id)
+        if (detail?.name) {
+          knowledgeMetaMap.value[id] = {
+            id,
+            name: detail.name,
+            description: detail.description ?? null,
+            creater: detail.creater,
+            accept_users: detail.accept_users,
+            create_time: detail.create_time ?? null,
+            update_time: detail.update_time ?? null,
+          } as KnowledgeItem
+        }
+      } catch {
+        // 单个知识库补全失败不影响会话加载
+      }
+    }),
+  )
+}
+
+/** 从 sessionId 恢复会话（路由 /chat/session/:sessionId 或历史抽屉点击） */
+async function restoreSessionById(sessionId: string) {
+  if (!sessionId) return
+  // 优先从已加载的会话列表找；列表里没有时按 id 精确查一次（scope=global）
+  let session = chatStore.sessionList.find((s) => s.session_id === sessionId) || null
+  if (!session) {
+    try {
+      const data = await chatApi.getSessionList(1, 100, { scope: 'global' })
+      session = (data.items || []).find((s) => s.session_id === sessionId) || null
+      if (session) {
+        // 合并进本地列表，供历史抽屉显示
+        if (!chatStore.sessionList.some((s) => s.session_id === session!.session_id)) {
+          chatStore.sessionList.unshift(session)
+        }
+      }
+    } catch {
+      // 查询失败按会话不存在处理
+    }
+  }
+  if (!session) return
+  await applySession(session)
+}
+
+/** 切换到指定会话（设置当前会话 + 恢复选择/思考开关 + 加载历史消息） */
+async function applySession(session: ChatSession) {
+  chatStore.setCurrentSession(session)
+  chatStore.restoreSelectionFromSession(session)
+  selectedMeetingIds.value = [...(session.meeting_ids || [])].slice(0, MAX_CONTEXT_MEETINGS)
+  selectedKnowledgeIds.value = [...(session.knowledge_ids || [])].slice(0, MAX_CONTEXT_KNOWLEDGE)
+  enableThinking.value = !!session.enable_thinking
+  historyOpen.value = false
+  await chatStore.loadHistory(session.session_id)
+  await ensureMeetingMeta()
+  await ensureKnowledgeMeta()
+}
+
+async function selectSession(session: ChatSession) {
+  await applySession(session)
+  if (route.params.sessionId !== session.session_id) {
+    router.replace({ name: 'chat-session', params: { sessionId: session.session_id } })
+  }
+}
+
+/** 会话首条消息落库后：把后端会话字段回填到本地当前会话并刷新列表 */
+async function syncSessionAfterDone(sessionId: string) {
+  try {
+    const data = await chatApi.getSessionList(1, 100, { scope: 'global' })
+    const remote = (data.items || []).find((s) => s.session_id === sessionId)
+    if (remote) {
+      // currentSession 是 store 的 computed 引用，直接就地合并字段（不可整体赋值）
+      if (currentSession.value?.session_id === sessionId) {
+        Object.assign(currentSession.value, remote)
+      }
+      const idx = chatStore.sessionList.findIndex((s) => s.session_id === sessionId)
+      if (idx !== -1) Object.assign(chatStore.sessionList[idx], remote)
+      else chatStore.sessionList.unshift(remote)
+    }
+  } catch {
+    // 列表刷新失败不影响当前对话
+  }
+}
+
+/** 思考开关切换：已有持久化会话时同步到后端，新会话随 SSE 请求落库 */
+async function handleToggleThinking() {
+  const next = enableThinking.value
+  const session = currentSession.value
+  if (session && session.update_time && !thinkingSaving.value) {
+    thinkingSaving.value = true
+    try {
+      await chatStore.updateEnableThinking(session.session_id, next)
+    } catch (e: any) {
+      enableThinking.value = !next
+      ElMessage.error(e?.message || '思考开关保存失败')
+    } finally {
+      thinkingSaving.value = false
+    }
+  }
 }
 
 // ===== 删除会话 =====
@@ -310,6 +464,9 @@ async function confirmDeleteSession() {
       selectedMeetingIds.value = []
       selectedKnowledgeIds.value = []
     }
+    if (route.params.sessionId === sessionId) {
+      router.replace({ name: 'chat' })
+    }
   } catch (e: any) {
     ElMessage.error(e.message || '删除失败')
   }
@@ -322,16 +479,14 @@ function startNewChat() {
   chatStore.clearSelection()
   selectedMeetingIds.value = []
   selectedKnowledgeIds.value = []
+  enableThinking.value = false
   contextModalOpen.value = false
   historyOpen.value = false
   inputText.value = ''
+  if (route.name === 'chat-session') {
+    router.replace({ name: 'chat' })
+  }
   nextTick(() => inputTextareaRef.value?.focus())
-}
-
-function openHistory() {
-  historyOpen.value = !historyOpen.value
-  contextModalOpen.value = false
-  if (historyOpen.value) loadSessions()
 }
 
 // ===== 消息发送 =====
@@ -347,23 +502,31 @@ async function handleSendMessage() {
     openContextModal()
     return
   }
+  if (selectedMeetingIds.value.length > MAX_CONTEXT_MEETINGS) {
+    ElMessage.warning(`最多只能选择 ${MAX_CONTEXT_MEETINGS} 个会议`)
+    return
+  }
+  if (selectedKnowledgeIds.value.length > MAX_CONTEXT_KNOWLEDGE) {
+    ElMessage.warning(`最多只能选择 ${MAX_CONTEXT_KNOWLEDGE} 个知识库`)
+    return
+  }
 
-  // 无当前会话时，以本次选择创建本地会话（首次发消息后由后端落库）
+  // 无当前会话时，以本次选择创建本地会话（首次发消息时由后端 SSE 建 ChatSession）
   if (!currentSession.value) {
     const sessionId = `session_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
     chatStore.createLocalSession(
       sessionId,
       [...selectedMeetingIds.value],
       [...selectedKnowledgeIds.value],
-      selectedKnowledgeIds.value.length > 0
+      { scope: 'global', enableThinking: enableThinking.value },
     )
   } else {
-    // 同步可能变化的上下文到会话
-    chatStore.needKb = selectedKnowledgeIds.value.length > 0
+    // 同步可能变化的上下文 / 思考开关到会话
     await chatStore.syncSessionContext(
       currentSession.value.session_id,
       [...selectedMeetingIds.value],
-      [...selectedKnowledgeIds.value]
+      [...selectedKnowledgeIds.value],
+      enableThinking.value,
     )
   }
 
@@ -373,13 +536,29 @@ async function handleSendMessage() {
   chatStore.addUserMessage(text)
 
   const session = currentSession.value!
-  await chatSSE.sendQuestion(
-    session.session_id,
-    text,
-    selectedMeetingIds.value,
-    selectedKnowledgeIds.value,
-    selectedKnowledgeIds.value.length > 0
-  )
+  const result = await chatSSE.sendQuestion(session.session_id, text, {
+    scope: 'global',
+    meetingIds: [...selectedMeetingIds.value],
+    knowledgeIds: [...selectedKnowledgeIds.value],
+    enableThinking: enableThinking.value,
+    onSessionId: (sid) => {
+      // 后端返回了实际 session_id（理论上与本地一致）
+      if (currentSession.value && currentSession.value.session_id === session.session_id) {
+        currentSession.value.session_id = sid
+      }
+    },
+    onDone: () => {
+      // 会话已落库：回填 session_name / update_time / user_id 并刷新历史列表
+      void syncSessionAfterDone(session.session_id)
+      // 路由同步为该会话
+      if (route.params.sessionId !== session.session_id) {
+        router.replace({ name: 'chat-session', params: { sessionId: session.session_id } })
+      }
+    },
+  })
+  if (result.sources.length > 0) {
+    chatStore.setMessageSources(result.sources)
+  }
 }
 
 function handleQuickQuestion(question: string) {
@@ -414,7 +593,22 @@ watch(() => {
 
 onMounted(async () => {
   await loadSessions()
+  // 路由 /chat/session/:sessionId 恢复对应会话
+  const routeSessionId = route.params.sessionId as string | undefined
+  if (routeSessionId) {
+    await restoreSessionById(routeSessionId)
+  }
 })
+
+// 路由参数变化（如侧边栏/历史链接跳转到另一个 session）时恢复会话
+watch(
+  () => route.params.sessionId as string | undefined,
+  async (sessionId) => {
+    if (!sessionId) return
+    if (chatStore.currentSession?.session_id === sessionId) return
+    await restoreSessionById(sessionId)
+  },
+)
 
 onUnmounted(() => {
   document.removeEventListener('keydown', handleContextKeydown)
@@ -436,7 +630,7 @@ onUnmounted(() => {
           class="topbar-icon-btn"
           :class="{ active: historyOpen }"
           title="对话历史"
-          @click="openHistory"
+          @click="openHistoryModal"
         >
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M3 12a9 9 0 1 0 3-6.7" />
@@ -485,7 +679,10 @@ onUnmounted(() => {
               v-html="renderMarkdown(msg.content)"
             />
             <div v-else class="msg-bubble">{{ msg.content }}</div>
-            <div class="msg-meta">{{ msg.timestamp }}</div>
+            <ChatSourcesBlock
+              v-if="msg.role === 'assistant' && (msg.sources?.length || 0) > 0"
+              :sources="msg.sources"
+            />
           </div>
         </div>
       </div>
@@ -550,6 +747,22 @@ onUnmounted(() => {
               <span v-if="hasContext" class="context-badge">{{ contextCount }}</span>
             </button>
 
+            <!-- 深度思考开关（位于输入栏右侧、发送按钮左侧） -->
+            <button
+              type="button"
+              class="input-thinking-btn"
+              :class="{ active: enableThinking, saving: thinkingSaving }"
+              :disabled="chatStore.isStreaming || thinkingSaving"
+              :title="enableThinking ? '深度思考已开启（回答更深入，但首字会更慢）' : '开启深度思考'"
+              aria-label="深度思考"
+              @click="enableThinking = !enableThinking; handleToggleThinking()"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 18h6M10 21h4" />
+                <path d="M12 3a6 6 0 0 0-3.5 10.9c.6.45 1 1.15 1 1.9V16h5v-.2c0-.75.4-1.45 1-1.9A6 6 0 0 0 12 3z" />
+              </svg>
+            </button>
+
             <button
               type="button"
               class="chat-send-btn"
@@ -565,57 +778,89 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- ========== 历史会话抽屉 ========== -->
-      <Transition name="drawer-fade">
-        <div v-if="historyOpen" class="history-overlay" @click="historyOpen = false" />
-      </Transition>
-      <Transition name="drawer-slide">
-        <aside v-if="historyOpen" class="history-drawer" @click.stop>
-          <div class="history-header">
-            <h2 class="history-title">对话历史</h2>
-            <button type="button" class="history-close" @click="historyOpen = false">✕</button>
-          </div>
-          <div class="history-search">
-            <input v-model="sessionSearch" type="text" placeholder="搜索对话..." />
-          </div>
-          <div class="history-list">
-            <div v-if="chatStore.sessionLoading" class="history-empty">加载中...</div>
-            <div v-else-if="filteredSessions.length === 0" class="history-empty">暂无对话记录</div>
-            <template v-else>
-              <div
-                v-for="session in filteredSessions"
-                :key="session.session_id"
-                class="history-item"
-                :class="{ active: currentSession?.session_id === session.session_id }"
-                @click="selectSession(session)"
-              >
-                <div class="history-item-info">
-                  <div class="history-item-title">{{ session.session_name || '新会话' }}</div>
-                  <div class="history-item-meta">{{ session.update_time || '刚刚' }}</div>
-                  <div class="history-item-tags">
-                    <span v-if="session.meeting_ids?.length" class="history-tag">
-                      {{ session.meeting_ids.length }} 个会议
-                    </span>
-                    <span v-if="session.knowledge_ids?.length" class="history-tag kb">
-                      {{ session.knowledge_ids.length }} 个知识库
-                    </span>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  class="history-item-delete"
-                  title="删除会话"
-                  @click.stop="handleDeleteSession(session.session_id, session.session_name || undefined)"
+      <!-- ========== 对话历史弹窗（每页 8 条，分页） ========== -->
+      <Teleport to="body">
+        <div v-if="historyOpen" class="history-modal-overlay" @click.self="closeHistory">
+          <div class="history-modal" role="dialog" aria-modal="true" aria-label="对话历史">
+            <div class="history-header">
+              <h2 class="history-title">对话历史</h2>
+              <button type="button" class="history-close" title="关闭" aria-label="关闭" @click="closeHistory">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                  <path d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+            </div>
+            <div class="history-list">
+              <div v-if="historyLoading && historySessions.length === 0" class="history-empty">加载中...</div>
+              <div v-else-if="historySessions.length === 0" class="history-empty">暂无对话记录</div>
+              <template v-else>
+                <div
+                  v-for="session in historySessions"
+                  :key="session.session_id"
+                  class="history-item"
+                  :class="{ active: currentSession?.session_id === session.session_id }"
+                  @click="selectSession(session)"
                 >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13" />
-                  </svg>
-                </button>
-              </div>
-            </template>
+                  <div class="history-item-info">
+                    <div class="history-item-title">{{ session.session_name || '新会话' }}</div>
+                    <div class="history-item-meta">{{ session.update_time || '刚刚' }}</div>
+                    <div class="history-item-tags">
+                      <span v-if="session.meeting_ids?.length" class="history-tag">
+                        {{ session.meeting_ids.length }} 个会议
+                      </span>
+                      <span v-if="session.knowledge_ids?.length" class="history-tag kb">
+                        {{ session.knowledge_ids.length }} 个知识库
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="history-item-delete"
+                    title="删除会话"
+                    @click.stop="handleDeleteSession(session.session_id, session.session_name || undefined)"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13" />
+                    </svg>
+                  </button>
+                </div>
+              </template>
+            </div>
+            <div v-if="historyPages > 1" class="history-pagination">
+              <button
+                type="button"
+                class="history-page-btn"
+                :disabled="historyPage <= 1 || historyLoading"
+                aria-label="上一页"
+                @click="handleHistoryPageChange(historyPage - 1)"
+              >
+                ‹
+              </button>
+              <button
+                v-for="p in historyPages"
+                :key="p"
+                type="button"
+                class="history-page-num"
+                :class="{ active: p === historyPage }"
+                :disabled="historyLoading"
+                :aria-current="p === historyPage ? 'page' : undefined"
+                @click="handleHistoryPageChange(p)"
+              >
+                {{ p }}
+              </button>
+              <button
+                type="button"
+                class="history-page-btn"
+                :disabled="historyPage >= historyPages || historyLoading"
+                aria-label="下一页"
+                @click="handleHistoryPageChange(historyPage + 1)"
+              >
+                ›
+              </button>
+            </div>
           </div>
-        </aside>
-      </Transition>
+        </div>
+      </Teleport>
     </div>
 
     <!-- ========== 选择会议和知识库弹窗（居中浮动） ========== -->
@@ -685,7 +930,7 @@ onUnmounted(() => {
                     :key="m.id"
                     type="button"
                     class="context-table-row"
-                    :class="{ selected: draftMeetingIds.includes(m.id) }"
+                    :class="{ selected: draftMeetingIds.includes(m.id), disabled: isMeetingDraftDisabled(m.id) }"
                     @click="toggleDraftMeeting(m.id)"
                   >
                     <span class="context-row-check" :class="{ checked: draftMeetingIds.includes(m.id) }">
@@ -741,7 +986,7 @@ onUnmounted(() => {
                     :key="k.id"
                     type="button"
                     class="context-table-row context-table-row-kb"
-                    :class="{ selected: draftKnowledgeIds.includes(k.id) }"
+                    :class="{ selected: draftKnowledgeIds.includes(k.id), disabled: isKnowledgeDraftDisabled(k.id) }"
                     @click="toggleDraftKnowledge(k.id)"
                   >
                     <span class="context-row-check" :class="{ checked: draftKnowledgeIds.includes(k.id) }">
@@ -783,7 +1028,9 @@ onUnmounted(() => {
 
           <div class="context-modal-footer">
             <span class="context-modal-tip">
-              {{ draftContextCount > 0 ? `已选 ${draftContextCount} 项` : '请至少选择一个会议或知识库' }}
+              {{ draftContextCount > 0
+                ? `已选 ${draftContextCount} 项（会议 ${draftMeetingIds.length}/${MAX_CONTEXT_MEETINGS}，知识库 ${draftKnowledgeIds.length}/${MAX_CONTEXT_KNOWLEDGE}）`
+                : '请至少选择一个会议或知识库' }}
             </span>
             <div class="context-modal-actions">
               <button type="button" class="context-modal-btn cancel" @click="closeContextModal">取消</button>
@@ -860,6 +1107,41 @@ onUnmounted(() => {
     background: var(--color-stone-900);
     border-color: var(--color-stone-900);
     color: #FFFFFF;
+  }
+}
+
+// 深度思考开关（位于输入栏内、发送按钮左侧）
+.input-thinking-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--color-stone-500);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
+  }
+
+  &.active {
+    background: #EEF2FF;
+    color: #4338CA;
+  }
+
+  &.saving {
+    opacity: 0.6;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
   }
 }
 
@@ -1052,15 +1334,6 @@ onUnmounted(() => {
     margin: 12px 0;
     border-radius: 0 10px 10px 0;
   }
-}
-
-.msg-meta {
-  font-size: 12px;
-  color: var(--color-stone-400);
-  margin-top: 6px;
-  padding: 0 4px;
-
-  .user & { text-align: right; }
 }
 
 .msg-bubble.streaming {
@@ -1461,6 +1734,13 @@ onUnmounted(() => {
 
     .context-row-name { color: #1D4ED8; font-weight: 600; }
   }
+
+  &.disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+
+    &:hover { background: transparent; }
+  }
 }
 
 .context-row-check {
@@ -1613,44 +1893,44 @@ onUnmounted(() => {
 }
 
 // ============================================================
-// 历史会话抽屉
+// 历史会话弹窗（居中，每页 8 条分页）
 // ============================================================
-.history-overlay {
+.history-modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(16, 18, 22, 0.28);
-  z-index: 90;
+  z-index: 1500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(16, 18, 22, 0.42);
+  backdrop-filter: blur(3px);
 }
 
-.history-drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(360px, 92vw);
-  background: #FFFFFF;
-  border-left: 1px solid var(--color-stone-200);
-  box-shadow: var(--shadow-xl);
-  z-index: 91;
+.history-modal {
+  width: min(620px, 100%);
+  max-height: min(640px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
+  background: #FFFFFF;
+  border-radius: 18px;
+  box-shadow: var(--shadow-xl);
+  overflow: hidden;
+  animation: modalIn 0.2s ease-out;
 }
 
-.drawer-fade-enter-active { transition: opacity 0.2s ease; }
-.drawer-fade-leave-active { transition: opacity 0.18s ease; }
-.drawer-fade-enter-from,
-.drawer-fade-leave-to { opacity: 0; }
-
-.drawer-slide-enter-active { transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1); }
-.drawer-slide-leave-active { transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1); }
-.drawer-slide-enter-from,
-.drawer-slide-leave-to { transform: translateX(100%); }
+@keyframes modalIn {
+  from { opacity: 0; transform: scale(0.96) translateY(8px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
 
 .history-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 20px 20px 12px;
+  padding: 18px 20px 12px;
+  border-bottom: 1px solid var(--color-stone-100);
 }
 
 .history-title {
@@ -1661,48 +1941,71 @@ onUnmounted(() => {
 }
 
 .history-close {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   border: none;
   border-radius: 8px;
-  background: var(--color-stone-100);
+  background: transparent;
   color: var(--color-stone-500);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
-  font-size: 14px;
 
   &:hover {
-    background: var(--color-stone-200);
+    background: var(--color-stone-100);
     color: var(--color-stone-800);
-  }
-}
-
-.history-search {
-  padding: 0 20px 12px;
-
-  input {
-    width: 100%;
-    padding: 9px 12px;
-    border: 1px solid var(--color-stone-200);
-    border-radius: 10px;
-    background: var(--color-stone-50);
-    font-size: 14px;
-    font-family: var(--font-body);
-    color: var(--color-stone-800);
-    outline: none;
-
-    &:focus {
-      border-color: var(--color-stone-400);
-      background: #FFFFFF;
-    }
-
-    &::placeholder { color: var(--color-stone-400); }
   }
 }
 
 .history-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0 12px 16px;
+  padding: 10px 14px 12px;
+}
+
+.history-pagination {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--color-stone-100);
+}
+
+.history-page-btn,
+.history-page-num {
+  min-width: 30px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 8px;
+  background: #FFFFFF;
+  color: var(--color-stone-600);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--color-stone-50);
+    border-color: var(--color-stone-300);
+  }
+
+  &.active {
+    background: var(--color-stone-800);
+    border-color: var(--color-stone-800);
+    color: #FFFFFF;
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
 }
 
 .history-empty {

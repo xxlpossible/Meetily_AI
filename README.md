@@ -1,10 +1,10 @@
-# Meetily AI：智能会议纪要助手
+# Meetily —— 实时会议与问答平台
 
-> 面向多人实时会议的 AI 工作空间，提供 WebRTC 语音协作、实时转写、结构化会议分析、会议与知识库 RAG 问答，以及会话式 AI 助手。
+> 个人项目。面向多人实时会议的 AI 工作空间，提供 WebRTC 语音协作、实时转录、四模板 AI 会议纪要，以及会议与知识库 RAG 问答。
 
 ## 项目简介
 
-Meetily AI 是一个前后端分离的智能会议系统。用户可以创建或加入实时会议，也可以直接上传历史录音；系统会保留带说话人和时间信息的转录，异步生成会议总结、行动项、主题分段和不确定信息，并将会议内容建立向量索引，供后续 AI 对话检索。
+Meetily 是一个前后端分离的实时会议与问答平台。用户可以创建或加入实时会议，也可以直接上传历史录音；系统会保留带说话人和时间信息的转录，按四种模板（德鲁克有效会议、康奈尔笔记、角色总结、OKR 复盘）异步生成结构化 AI 纪要，并将会议内容建立向量索引，供后续会议/知识库问答检索。
 
 系统同时提供独立知识库。文档、表格、演示文稿、图片、音频、文本和代码文件会在后台完成解析、分块与向量化，用户可以在对话中选择一个或多个会议、知识库作为讨论范围。
 
@@ -27,8 +27,9 @@ Meetily AI 是一个前后端分离的智能会议系统。用户可以创建或
 
 - 实时会议结束后直接复用已经持久化的最终转录，避免再次进行整段文件 ASR。
 - 支持上传 MP3、WAV 等历史录音，文件上传 OSS 后由 Celery 提交 DashScope 文件 ASR，并以非阻塞任务轮询结果。
-- MeetingAgent 使用确定性的 LangGraph 工作流：短/中会议单次结构化分析，长会议按转录片段切块并并行 Map，再按原顺序 Reduce。
-- 输出包含详细总结、明确行动项、主题及其证据片段范围、不确定信息，并兼容现有前端展示字段。
+- 会议纪要引擎使用确定性的 LangGraph 工作流：短/中会议单次结构化分析，长会议按转录片段切块并并行 Map，再按原顺序 Reduce。
+- 四种纪要模板：德鲁克有效会议（drucker）、康奈尔笔记（cornell）、角色总结（stakeholder）、OKR 复盘（okr）；同一会议同一模板可重复生成并按版本管理。
+- 输出为模板对应的结构化 JSON，包含总结、决定/行动项、主题及证据片段等，并兼容现有前端展示字段。
 - 会议分析、音频归档和向量索引彼此解耦；音频归档或索引失败不会撤销已经生成的纪要。
 - 会议向量索引覆盖原始句子、细粒度文本块、总结、行动项和主题，可被 ChatAgent 按问题类型检索。
 
@@ -95,7 +96,7 @@ Meetily AI 是一个前后端分离的智能会议系统。用户可以创建或
                                   ├→ DashScope 实时 ASR → Redis 转录历史 → 房间广播
                                   └→ 服务端分用户 PCM 文件
 
-会议结束 → 持久化最终转录 → MeetingAgent → MySQL 会议结果
+会议结束 → 持久化最终转录 → 四模板纪要引擎 → MySQL 纪要（版本化）
          ├→ Celery 音频合并/OSS 归档
          └→ Celery 会议向量索引 → ChromaDB
 ```
@@ -104,7 +105,7 @@ Meetily AI 是一个前后端分离的智能会议系统。用户可以创建或
 
 ```text
 录音上传 → OSS → 提交文件 ASR → Celery 定时轮询 → 带时间/说话人的转录
-       → MeetingAgent → 结构化纪要 → 独立向量索引
+       → 纪要引擎 → 四模板结构化纪要 → 独立向量索引
 ```
 
 ### RAG 对话
@@ -126,7 +127,7 @@ Meetily AI 是一个前后端分离的智能会议系统。用户可以创建或
 | Web/API | Python 3.11、FastAPI 0.121、Uvicorn |
 | 数据模型 | Pydantic 2、SQLModel、PyMySQL、MySQL 8 |
 | Agent | LangChain 1.x、LangGraph、OpenAI 兼容模型接口 |
-| 异步任务 | Celery 5.5、Redis 7；生产环境使用 solo 单并发 worker |
+| 异步任务 | Celery 5.5、Redis 7；生产环境使用 threads 池、并发 2 |
 | 向量检索 | ChromaDB、Embedding API、Rerank API |
 | 语音 | DashScope 实时/文件 ASR、ffmpeg |
 | 文档处理 | MarkItDown、pypdf、docx2txt、openpyxl、LibreOffice 可选 |
@@ -150,7 +151,7 @@ Meetily AI 是一个前后端分离的智能会议系统。用户可以创建或
 - Docker Compose + Nginx HTTPS/WSS 反向代理。
 - MySQL、Redis、ChromaDB、会议音频、上传文件和 checkpoint 使用独立数据卷。
 - Coturn 使用 Docker secret 读取共享密钥，并签发短期 REST 凭据。
-- 当前生产配置面向 2 核 2G ECS，并建议配置 2 GB swap。
+- 当前生产配置面向 4 核 4G 服务器（CentOS 7.6），正式入口 `https://meeting.meetilyai.cn`，建议配置 2 GB swap 兜底。
 
 ## 目录结构
 
@@ -167,7 +168,8 @@ the_graduation_project/
 │   │   └── api/v1/                     # auth/user/meeting/chat/session/kb/knowledge
 │   ├── agent/
 │   │   ├── chat/                       # 多路 RAG ChatAgent
-│   │   └── meeting/                    # 结构化 MeetingAgent + Map-Reduce
+│   │   ├── meeting/                    # 会议分析工作流 + Map-Reduce
+│   │   └── minutes/                    # 四模板纪要引擎（schema + prompts）
 │   ├── services/
 │   │   ├── meeting_service.py          # 房间生命周期、信令、音频与广播
 │   │   ├── resilient_realtime_asr.py   # ASR 缓冲、重连与重试
@@ -178,7 +180,7 @@ the_graduation_project/
 │   │   └── document_service.py         # 多格式知识文件解析
 │   ├── rag/                            # 分块、Embedding、检索、Rerank、记忆
 │   ├── core/
-│   │   ├── database/models/            # 8 个 SQLModel 业务模型
+│   │   ├── database/models/            # SQLModel 业务模型（10 张表）
 │   │   ├── cache/                      # Redis 客户端
 │   │   ├── llm/                        # 模型工厂与流式客户端
 │   │   └── storage/                    # OSS/MinIO/上传工具
@@ -227,13 +229,15 @@ the_graduation_project/
 
 ## 数据模型
 
-MySQL 主要包含八张业务表：
+MySQL（库名 `meetily_db`）包含十张业务表：
 
 | 表 | 作用 |
 |---|---|
 | `user` | 用户、密码哈希和头像 URL |
 | `meeting` | 会议、主持人、参会者、状态和解析任务关联 |
 | `transcription` | 转录、结构化结果、实时文本和录音 URL |
+| `transcript_segment` | 实时转录最终句段（说话人/时间/序号） |
+| `minutes` | 四模板结构化纪要，按版本管理 |
 | `knowledge` | 知识库、创建者和授权用户 |
 | `knowledgefile` | 知识文件、类型、解析状态和失败原因 |
 | `chatsession` | 对话会话及选中的会议/知识库范围 |
@@ -273,12 +277,21 @@ cp .env.production .env
 
 至少需要修改以下配置：
 
-- `MYSQL_ROOT_PASSWORD`
+- `MYSQL_ROOT_PASSWORD`（`MYSQL_DATABASE` 默认 `meetily_db`，与 `backend/config.yaml`、`sql/meetily_db.sql` 一致）
 - `JWT_SECRET_KEY`
-- `CHAT_MODEL_*`、`MEETING_MODEL_*`、`ROUTER_MODEL_*`
-- `DASHSCOPE_*` 和 `TRANSCRIPTION_*`
+- `LLM_MODEL` / `LLM_BASE_URL` / `LLM_API_KEY`：纪要生成与对话的统一模型（默认 `deepseek-v4.1-flash-1214`）；未配置时逐字段回退 `CHAT_MODEL_*`
+- `DECISION_MODEL_*`：意图路由专用决策模型；未配置时 base_url/api_key 回退 `DASHSCOPE_*`
+- `REALTIME_ASR_*`：DashScope 实时 ASR 模型、VAD 模型与句末静音参数
+- `DASHSCOPE_*` 和 `TRANSCRIPTION_*`（上传录音的文件 ASR）
 - `EMBEDDINGS_*`、`RERANK_*`
 - `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET_NAME`、`OSS_ENDPOINT`
+
+长会议切块参数可按需调整（`.env.production` 中的默认值）：
+
+```ini
+MEETING_CHUNK_CHARACTER_LIMIT=100000
+MEETING_CHUNK_OVERLAP_SEGMENTS=1
+```
 
 本地运行 MySQL/Redis 时还应设置：
 
@@ -358,7 +371,7 @@ START → router
 
 Router 输出结构化意图、说话人、主题和关键词。三个检索节点完成后由 `context_builder` 汇总，并根据可用上下文给出分级降级提示；`llm_call` 最终以流式方式生成回答。
 
-### MeetingAgent
+### 纪要引擎（MeetingAgent 工作流）
 
 ```text
 START → acquire_transcript
@@ -383,4 +396,4 @@ START → acquire_transcript
 
 ## License
 
-毕业设计项目，仅供学习与交流使用。
+个人项目，仅供学习与交流使用。

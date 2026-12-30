@@ -14,9 +14,10 @@ from core.database.models.knowledge import Knowledge, KnowledgeDao
 from core.database.models.knowledge_file import KnowledgeFileDao
 from core.database.models.user import User, UserDao
 from app.api.deps import get_current_user
-from rag.embedding import db_manager
+from services.kb_indexing_service import KbIndexingService
 
 router = APIRouter(prefix="/kb", tags=["knowledge"])
+_kb_indexing = KbIndexingService()
 
 
 def _file_count(knowledge_id: str) -> int:
@@ -96,7 +97,7 @@ async def create_knowledge(
     - 自动生成 UUID 主键。
     - 当前用户为知识库创建者（creater）。
     - accept_users 中的用户将被授予访问权限，创建者不存入 accept_users。
-    - 自动在 Chroma 中创建对应的向量集合 collection_kb_{knowledge_id}。
+    - 不再预建 Chroma 集合：知识文件统一写入 kb_chunks（metadata.knowledge_id 区分）。
     """
     # accept_users 仅为被授权用户，创建者不存入
     accept_users = body.accept_users if body.accept_users else []
@@ -114,15 +115,7 @@ async def create_knowledge(
     )
     KnowledgeDao.add(knowledge)
     logger.info(f"用户 {current_user.id} 创建知识库: {knowledge.id}, accept_users: {accept_users}")
-    
-    # 在 Chroma 中创建知识库对应的向量集合
-    try:
-        collection_name = f"collection_kb_{knowledge.id}"
-        db_manager.get_or_create_collection(name=collection_name)
-        logger.info(f"知识库向量集合创建成功，集合名称：{collection_name}")
-    except Exception:
-        logger.error("知识库向量集合创建失败", exc_info=True)
-    
+
     return resp_200(data=_serialize_knowledge(knowledge))
 
 
@@ -202,13 +195,21 @@ async def delete_knowledge(
     软删除知识库：将 is_delete 设为 -1，前端不再可见。
     - 仅知识库创建者可删除。
     - 删除知识库时同步软删除该知识库下的所有文件（del_flag=-1）。
+    - 同步删除 kb_chunks 中该知识库的全部向量块（delete_where knowledge_id）。
     """
     _ensure_knowledge_owner(body.knowledge_id, current_user)
-    
+
+    # 清理统一集合 kb_chunks 中该知识库的向量（失败不阻塞软删除）
+    deleted_vectors = 0
+    try:
+        deleted_vectors = _kb_indexing.delete_knowledge(body.knowledge_id)
+    except Exception as e:
+        logger.warning(f"清理知识库向量失败（knowledge={body.knowledge_id}）: {e}")
+
     # 先软删除该知识库下的所有文件
     deleted_files_count = KnowledgeFileDao.delete_all_by_knowledge_id(knowledge_id=body.knowledge_id)
     logger.info(f"用户 {current_user.id} 删除知识库 {body.knowledge_id} 时同步删除 {deleted_files_count} 个文件")
-    
+
     # 再软删除知识库本身
     KnowledgeDao.delete(k_id=body.knowledge_id, user_id=current_user.id)
     logger.info(f"用户 {current_user.id} 删除知识库: {body.knowledge_id}")

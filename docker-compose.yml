@@ -1,7 +1,7 @@
 # ============================================================
 # Meetily Docker Compose 生产环境部署
-# 适配：2核2G 云服务器（建议宿主机额外配置 2G swap）
-# 架构：Nginx → FastAPI + Celery Worker + MySQL + Redis
+# 适配：4核4G 云服务器（建议宿主机额外配置 2G swap 兜底）
+# 架构：Nginx → FastAPI + Celery Worker + MySQL + Redis + Coturn
 # ============================================================
 
 services:
@@ -19,6 +19,9 @@ services:
     volumes:
       # Mount the whole tree because live certificates are symlinks into archive/.
       - /etc/letsencrypt:/etc/letsencrypt:ro
+      # ACME HTTP-01 challenge webroot（certbot webroot 续期共用，见 docs/DEPLOY.md）
+      # 可写：nginx worker 需要为 challenge 文件创建临时文件
+      - certbot_webroot:/var/www/certbot
     environment:
       - TZ=Asia/Shanghai
     depends_on:
@@ -26,8 +29,8 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 48m
-    mem_reservation: 24m
+    mem_limit: 64m
+    mem_reservation: 32m
     logging:
       driver: "json-file"
       options:
@@ -68,11 +71,11 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    # Keep enough headroom above the observed ~241 MiB baseline without
-    # allowing this service to consume most of a 1.6 GiB host by itself.
-    mem_limit: 416m
-    mem_reservation: 256m
-    memswap_limit: 512m
+    # 4核4G：在 ~241 MiB 基线之上为 Chroma/文档处理峰值留足余量，
+    # 六服务限额合计 ~2.25 GiB，宿主机仍保留充足系统余量。
+    mem_limit: 768m
+    mem_reservation: 384m
+    memswap_limit: 1024m
     volumes:
       # 挂载 config.yaml，部署后可直接在服务器上编辑
       - ./backend/config.yaml:/app/config.yaml:ro
@@ -98,11 +101,13 @@ services:
     container_name: meetily-celery
     # 覆盖 entrypoint，直接启动 celery（不需要等 MySQL / 建表）
     entrypoint: []
+    # threads 池 + 并发 2：任务以 IO 等待为主（ASR 轮询、LLM、Embedding API），
+    # SQLModel session 按调用创建、Chroma PersistentClient 为进程内单例（线程安全）。
     command: >
       celery -A task.celery_app worker
       --loglevel=info
-      --concurrency=1
-      --pool=solo
+      --concurrency=2
+      --pool=threads
       --prefetch-multiplier=1
       --without-gossip
       --without-mingle
@@ -122,11 +127,11 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    # Heavy audio/document jobs run one at a time, so their peaks cannot stack.
-    # The limit still leaves headroom above the observed ~257 MiB idle RSS.
-    mem_limit: 352m
-    mem_reservation: 192m
-    memswap_limit: 512m
+    # 并发 2 时允许两个音频/文档任务的内存峰值叠加；
+    # 768m 在 ~257 MiB 空闲 RSS 之上为双任务峰值留足余量。
+    mem_limit: 768m
+    mem_reservation: 384m
+    memswap_limit: 1024m
     volumes:
       - ./backend/config.yaml:/app/config.yaml:ro
       # ChromaDB 向量库：必须与 backend 共用同一卷，否则 Celery 写入的向量
@@ -150,13 +155,13 @@ services:
     environment:
       TZ: Asia/Shanghai
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-123456}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-graduation_db}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-meetily_db}
       MYSQL_CHARSET: utf8mb4
       MYSQL_COLLATION: utf8mb4_unicode_ci
     command: >
       --character-set-server=utf8mb4
       --collation-server=utf8mb4_unicode_ci
-      --innodb-buffer-pool-size=134217728
+      --innodb-buffer-pool-size=268435456
       --innodb-log-buffer-size=8388608
       --innodb-log-file-size=67108864
       --max-connections=30
@@ -172,9 +177,10 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 256m
-    mem_reservation: 160m
-    memswap_limit: 320m
+    # 4核4G：buffer pool 256M + 连接/缓存开销，512m 上限留有余量。
+    mem_limit: 512m
+    mem_reservation: 320m
+    memswap_limit: 640m
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -199,7 +205,7 @@ services:
       TZ: Asia/Shanghai
     command: >
       redis-server
-      --maxmemory 48mb
+      --maxmemory 96mb
       --maxmemory-policy allkeys-lru
       --appendonly yes
       --appendfsync everysec
@@ -209,9 +215,9 @@ services:
     networks:
       - meetily-net
     restart: unless-stopped
-    mem_limit: 80m
-    mem_reservation: 48m
-    memswap_limit: 96m
+    mem_limit: 128m
+    mem_reservation: 96m
+    memswap_limit: 160m
     volumes:
       - redis_data:/data
     logging:
@@ -303,8 +309,8 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
-    mem_limit: 48m
-    mem_reservation: 24m
+    mem_limit: 64m
+    mem_reservation: 32m
     logging:
       driver: "json-file"
       options:
@@ -340,6 +346,8 @@ volumes:
     name: meetily-knowledge-uploads-data
   meeting_audio_data:
     name: meetily-meeting-audio-data
+  certbot_webroot:
+    name: meetily-certbot-webroot
 
 secrets:
   coturn_shared_secret:

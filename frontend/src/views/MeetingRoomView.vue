@@ -37,7 +37,7 @@ import {
   normalizeTranscriptTime,
   stripSpeakerBrackets,
 } from '@/utils/speakerColor'
-import type { MeetingStateMessage, Participant, TranscriptMessage } from '@/api/types'
+import type { MeetingStateMessage, Participant, TranscriptMessage, TranscriptWordTimestamp } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -61,6 +61,8 @@ const loadingOlderTranscripts = ref(false)
 const copyIdDone = ref(false)  // 复制 ID 成功反馈
 // 缩放 AI 对话区域：默认笔记折叠、对话占满右侧；缩放后对话收缩、笔记展开
 const chatShrunk = ref(false)
+// AI 对话区：深度思考开关（位于 MeetingRoomChat 输入栏内，这里仅同步其持久化状态）
+const roomThinking = ref(false)
 
 // ---- 参与者 ----
 const participants = reactive<Map<number, Participant>>(new Map())
@@ -69,16 +71,22 @@ const speakingSpeakers = reactive<Set<number>>(new Set())
 // ---- 转写记录 ----
 interface TranscriptEntry {
   sequence?: number
-  speaker_id: number
+  /** 后端发 int user_id；离线/历史句也可能是字符串 */
+  speaker_id: number | string
   speaker_name: string
   text: string
   time: string
   elapsed_seconds?: number
+  /** 相对会议时间轴的毫秒时间戳（最终句带 end_ms；中间结果 end_ms 可能为空） */
+  start_ms?: number | null
+  end_ms?: number | null
+  /** 字词级时间戳（仅最终句） */
+  word_timestamps?: TranscriptWordTimestamp[] | null
   is_final: boolean
 }
 
 const finalTranscripts = reactive<TranscriptEntry[]>([])
-const interimTranscripts = reactive<Map<number, TranscriptEntry>>(new Map())
+const interimTranscripts = reactive<Map<number | string, TranscriptEntry>>(new Map())
 const virtualListVersion = ref(0)
 let transcriptResizeObserver: ResizeObserver | null = null
 let hasHydratedTranscriptState = false
@@ -377,7 +385,9 @@ function refreshMeetingClock() {
 function toTranscriptEntry(msg: TranscriptMessage): TranscriptEntry {
   const transcriptElapsed = Number.isFinite(msg.elapsed_seconds)
     ? Math.max(0, Math.floor(msg.elapsed_seconds as number))
-    : elapsedSeconds.value
+    : typeof msg.start_ms === 'number' && Number.isFinite(msg.start_ms)
+      ? Math.max(0, Math.floor(msg.start_ms / 1000))
+      : elapsedSeconds.value
   return {
     sequence: msg.sequence,
     speaker_id: msg.speaker_id,
@@ -385,6 +395,9 @@ function toTranscriptEntry(msg: TranscriptMessage): TranscriptEntry {
     text: msg.text,
     time: formatElapsedTime(transcriptElapsed),
     elapsed_seconds: transcriptElapsed,
+    start_ms: typeof msg.start_ms === 'number' ? msg.start_ms : null,
+    end_ms: typeof msg.end_ms === 'number' ? msg.end_ms : null,
+    word_timestamps: Array.isArray(msg.word_timestamps) ? msg.word_timestamps : null,
     is_final: msg.is_final,
   }
 }
@@ -615,7 +628,7 @@ async function confirmEndMeeting() {
   }
   try {
     const result = await meetingApi.end(meetingId)
-    if (result.need_summary) {
+    if (result.task_id) {
       ElMessage.success('会议已结束，正在生成纪要')
     } else {
       ElMessage.success('会议已结束')
@@ -900,7 +913,12 @@ function formatElapsedTime(totalSeconds: number): string {
               </button>
             </div>
           </div>
-          <MeetingRoomChat :context="transcriptContext" />
+          <MeetingRoomChat
+            :context="transcriptContext"
+            :enable-thinking="roomThinking"
+            @update:enable-thinking="roomThinking = $event"
+            @thinking-change="roomThinking = $event"
+          />
         </section>
       </div>
     </div>
@@ -922,7 +940,7 @@ function formatElapsedTime(totalSeconds: number): string {
       :visible="showLeaveConfirmDialog"
       title="离开会议室"
       :message="isLastParticipant
-        ? '您是会议室内最后一人，您离开后，会议将在20秒内自动结束，以释放程序资源'
+        ? '您是会议室内最后一人，您离开后，会议将在约10秒后自动结束，以释放程序资源'
         : '确定要离开会议室吗？'"
       confirm-text="离开"
       cancel-text="取消"

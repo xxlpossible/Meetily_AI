@@ -7,6 +7,7 @@ import { defineStore } from 'pinia'
 import { ref, reactive, watch } from 'vue'
 import { meetingApi } from '@/api'
 import type { MeetingItem, Participant } from '@/api/types'
+import { useAuthStore } from './auth'
 
 /** 左侧栏最近会议快捷入口 */
 export interface RecentMeeting {
@@ -17,9 +18,34 @@ export interface RecentMeeting {
 const RECENT_MEETINGS_STORAGE_KEY = 'recent_meetings'
 const RECENT_MEETINGS_LIMIT = 13
 
-function loadRecentMeetings(): RecentMeeting[] {
+/** 当前登录用户 ID（从 JWT 解析；用于按用户隔离最近会议记录） */
+function resolveCurrentUserId(): string {
   try {
-    const raw = localStorage.getItem(RECENT_MEETINGS_STORAGE_KEY)
+    const auth = useAuthStore()
+    if (auth.userId != null) return String(auth.userId)
+    const token = auth.accessToken || localStorage.getItem('access_token')
+    if (token) {
+      const payload = JSON.parse(atob(token.split('.')[1]))
+      if (payload?.user_id != null) return String(payload.user_id)
+    }
+  } catch {
+    // 解析失败按匿名处理
+  }
+  return 'anonymous'
+}
+
+function scopedStorageKey(ownerId: string): string {
+  return ownerId ? `${RECENT_MEETINGS_STORAGE_KEY}:${ownerId}` : RECENT_MEETINGS_STORAGE_KEY
+}
+
+function loadRecentMeetings(ownerId: string): RecentMeeting[] {
+  try {
+    // 仅读取当前用户作用域的键：旧版本全局键（未关联用户）不再读取，避免串号
+    const key = scopedStorageKey(ownerId)
+    if (ownerId && ownerId !== 'anonymous') {
+      localStorage.removeItem(RECENT_MEETINGS_STORAGE_KEY)
+    }
+    const raw = localStorage.getItem(key)
     if (!raw) return []
     const list = JSON.parse(raw)
     if (!Array.isArray(list)) return []
@@ -39,14 +65,16 @@ export const useMeetingStore = defineStore('meeting', () => {
   const isHost = ref(false)
   const participants = reactive<Map<number, Participant>>(new Map())
   const speakingSpeakers = reactive<Set<number>>(new Set())
+  // 最近会议记录归属的当前用户（按用户隔离存储，避免不同账号互相看到对方的最近会议）
+  const recentOwnerId = ref<string>(resolveCurrentUserId())
   // 最近打开/创建/加入的会议（最新在前），用于左侧栏快捷入口
-  const recentMeetings = ref<RecentMeeting[]>(loadRecentMeetings())
+  const recentMeetings = ref<RecentMeeting[]>(loadRecentMeetings(recentOwnerId.value))
 
   watch(
     recentMeetings,
     (list) => {
       try {
-        localStorage.setItem(RECENT_MEETINGS_STORAGE_KEY, JSON.stringify(list))
+        localStorage.setItem(scopedStorageKey(recentOwnerId.value), JSON.stringify(list))
       } catch {
         // 存储不可用时忽略持久化失败
       }
@@ -54,15 +82,39 @@ export const useMeetingStore = defineStore('meeting', () => {
     { deep: true }
   )
 
+  /**
+   * 重新按当前登录用户加载最近会议（登录 / 切换账号后调用）。
+   * 若用户发生变化，先丢弃上一个用户的记录，再加载新用户的记录。
+   */
+  function syncRecentMeetingsOwner(): void {
+    const ownerId = resolveCurrentUserId()
+    if (ownerId === recentOwnerId.value) return
+    recentOwnerId.value = ownerId
+    recentMeetings.value = loadRecentMeetings(ownerId)
+  }
+
   // ---- Actions ----
 
-  /** 记录最近访问的会议（置顶去重并限制条数） */
+  /**
+   * 记录最近访问的会议：
+   * - 新会议：插入到列表首位（并限制条数）
+   * - 已在列表中：仅同步名称，保持原有位置（点击最近会议列表项不置顶）
+   */
   function recordRecentMeeting(meetingId: string, name?: string | null): void {
     if (!meetingId) return
+    // 写入前先确保归属当前登录用户（防止旧用户记录被带到新用户）
+    const ownerId = resolveCurrentUserId()
+    if (ownerId !== recentOwnerId.value) {
+      recentOwnerId.value = ownerId
+      recentMeetings.value = loadRecentMeetings(ownerId)
+    }
     const existing = recentMeetings.value.find((m) => m.id === meetingId)
     const nextName = (name || existing?.name || '未命名会议').trim() || '未命名会议'
-    const rest = recentMeetings.value.filter((m) => m.id !== meetingId)
-    recentMeetings.value = [{ id: meetingId, name: nextName }, ...rest].slice(0, RECENT_MEETINGS_LIMIT)
+    if (existing) {
+      if (existing.name !== nextName) existing.name = nextName
+      return
+    }
+    recentMeetings.value = [{ id: meetingId, name: nextName }, ...recentMeetings.value].slice(0, RECENT_MEETINGS_LIMIT)
   }
 
   /** 同步重命名后的会议名称 */
@@ -76,9 +128,15 @@ export const useMeetingStore = defineStore('meeting', () => {
     recentMeetings.value = recentMeetings.value.filter((m) => m.id !== meetingId)
   }
 
-  /** 清空最近会议 */
+  /** 清空最近会议（仅当前用户作用域；旧版本全局键一并清理） */
   function clearRecentMeetings(): void {
     recentMeetings.value = []
+    try {
+      localStorage.removeItem(scopedStorageKey(recentOwnerId.value))
+      localStorage.removeItem(RECENT_MEETINGS_STORAGE_KEY)
+    } catch {
+      // 存储不可用时忽略
+    }
   }
 
   /** 加载会议列表 */
@@ -163,6 +221,7 @@ export const useMeetingStore = defineStore('meeting', () => {
     renameRecentMeeting,
     removeRecentMeeting,
     clearRecentMeetings,
+    syncRecentMeetingsOwner,
     addParticipant,
     removeParticipant,
     setSpeaking,
