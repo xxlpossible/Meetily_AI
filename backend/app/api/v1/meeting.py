@@ -87,8 +87,45 @@ class MeetingRenameRequest(BaseModel):
     meeting_name: str
 
 
+class MeetingNoteRequest(BaseModel):
+    note: str = ""
+
+
 class MeetingStatusRequest(BaseModel):
     meeting_ids: list[str]
+
+
+_LIVE_NOTE_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _live_note_key(meeting_id: str) -> str:
+    """会议进行中笔记的 Redis 暂存键（会议结束后写入 Transcription.note）。"""
+    return f"meeting:live_note:{{{meeting_id}}}"
+
+
+def _read_live_note(meeting_id: str) -> str:
+    """同步读取会议进行中暂存的笔记；失败时返回空字符串。"""
+    try:
+        value = redis_client.get(_live_note_key(meeting_id))
+    except Exception as exc:
+        logger.warning(f"读取会议 {meeting_id} 暂存笔记失败: {exc}")
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="ignore")
+    return value if isinstance(value, str) else ""
+
+
+async def _get_live_note_async(meeting_id: str) -> str:
+    """在线程中读取暂存笔记，避免阻塞事件循环。"""
+    return await asyncio.to_thread(_read_live_note, meeting_id)
+
+
+def _clear_live_note(meeting_id: str) -> None:
+    """清理会议进行中暂存的笔记。"""
+    try:
+        redis_client.delete(_live_note_key(meeting_id))
+    except Exception as exc:
+        logger.warning(f"清理会议 {meeting_id} 暂存笔记失败: {exc}")
 
 
 _TRANSCRIPT_RANGE_PATTERN = re.compile(r"\[\s*(\d{1,2}):(\d{2})\s*~\s*(\d{1,2}):(\d{2})\s*\]")
@@ -286,6 +323,7 @@ async def join_meeting(
         "host_user_id": meeting.host_user_id,
         "is_host": meeting.host_user_id == current_user.id,
         "participants": active,
+        "note": await _get_live_note_async(meeting_id),
     })
 
 
@@ -395,10 +433,50 @@ async def get_meeting_result(
         "task_result": transcription.task_result,
         "file_url": transcription.file_url,
         "realtime_asr_text": transcription.realtime_asr_text,
+        "note": transcription.note,
         "need_summary": meeting.need_summary if meeting.need_summary is not None else True,
         "create_time": transcription.create_time.strftime("%Y-%m-%d %H:%M:%S") if transcription.create_time else None,
         "update_time": transcription.update_time.strftime("%Y-%m-%d %H:%M:%S") if transcription.update_time else None,
     })
+
+
+@router.put("/{meeting_id}/note", summary="保存会议笔记")
+async def update_meeting_note(
+        meeting_id: str,
+        body: MeetingNoteRequest,
+        current_user: User = Depends(get_current_user),
+):
+    """
+    保存当前用户对会议纪要的手写笔记。
+    - 会议进行中（ACTIVE 且尚未创建 Transcription）：暂存到 Redis，会议结束时写入 Transcription.note
+    - 会议已结束：直接更新 Transcription.note
+    """
+    meeting = MeetingDao.get_by_id(m_id=meeting_id, user_id=current_user.id)
+    if not meeting:
+        raise HTTPException(status_code=403, detail="无权访问或会议不存在")
+
+    if not meeting.task_id:
+        if meeting.status != MeetingStatus.ACTIVE.value:
+            raise HTTPException(status_code=400, detail="会议暂无解析任务")
+        key = _live_note_key(meeting_id)
+        try:
+            await asyncio.to_thread(
+                redis_client.set, key, body.note, _LIVE_NOTE_TTL_SECONDS
+            )
+        except Exception as exc:
+            logger.error(f"暂存会议 {meeting_id} 笔记失败: {exc}")
+            raise HTTPException(status_code=500, detail="笔记保存失败") from exc
+        logger.info(f"用户 {current_user.id} 暂存会议 {meeting_id} 笔记")
+        return resp_200(data={"note": body.note}, message="笔记已保存")
+
+    transcription = TranscriptionDao.get_by_id(t_id=meeting.task_id, user_id=current_user.id)
+    if not transcription:
+        raise HTTPException(status_code=404, detail="解析结果不存在")
+
+    transcription.note = body.note
+    TranscriptionDao.update(transcription)
+    logger.info(f"用户 {current_user.id} 更新会议 {meeting_id} 笔记")
+    return resp_200(data={"note": transcription.note}, message="笔记已保存")
 
 
 @router.post("/{meeting_id}/end", summary="结束会议（仅主持人）")
@@ -965,6 +1043,9 @@ async def _execute_end_meeting(
             _get_realtime_transcript, meeting_id
         )
 
+    # 读取会议进行中暂存的笔记，写入 Transcription.note
+    live_note = await _get_live_note_async(meeting_id) or None
+
     # 房间时钟未记录时，回退用实时转录时间戳推导会议时长
     if meeting.duration_seconds is None:
         derived_duration = _duration_from_transcript(None, realtime_lines)
@@ -988,11 +1069,13 @@ async def _execute_end_meeting(
             task_result=None,
             is_delete=Delete.NOT.value,
             realtime_asr_text=realtime_lines,
+            note=live_note,
         ))
         # 数据库成功接管完整历史后再删除 Redis，失败时保留以便重试。
         await asyncio.to_thread(
             meeting_manager.delete_transcript_history, meeting_id
         )
+        _clear_live_note(meeting_id)
         # 将实时转录文本存入向量数据库
         if realtime_lines:
             _store_realtime_vectors(meeting_id, realtime_lines)
@@ -1012,11 +1095,13 @@ async def _execute_end_meeting(
         is_delete=Delete.NOT.value,
         file_url=None,
         realtime_asr_text=realtime_lines,
+        note=live_note,
     ))
     # 数据库成功接管完整历史后再删除 Redis，失败时保留以便重试。
     await asyncio.to_thread(
         meeting_manager.delete_transcript_history, meeting_id
     )
+    _clear_live_note(meeting_id)
 
     # 更新 Meeting 状态为 END_AND_ANALYZE，关联 task_id
     MeetingDao.update_status(meeting_id, MeetingStatus.END_AND_ANALYZE.value)

@@ -116,6 +116,8 @@ export interface JoinMeetingData {
   host_user_id: number
   is_host: boolean
   participants: Participant[]
+  /** 会议进行中暂存的笔记（可选） */
+  note?: string | null
 }
 
 /** WebRTC ICE 服务配置（由后端按部署环境动态下发） */
@@ -172,6 +174,7 @@ export interface MeetingResultData {
   task_result: any
   file_url: string | null
   realtime_asr_text: string[] | null  // 实时转录文本行列表
+  note: string | null                 // 用户手写笔记
   need_summary: boolean              // 是否需要生成纪要
   create_time: string | null
   update_time: string | null

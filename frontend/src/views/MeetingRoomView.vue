@@ -1,12 +1,15 @@
 <script setup lang="ts">
 // ============================================================
 // MeetingRoomView — 实时会议室
-// 功能：麦克风采集 → WS 实时转写 / 视频停靠区 / 结束&离开
+// 布局与会议详情页一致：左侧实时转录结果 + 底部控制栏，
+// 右侧上方笔记书写区、下方 AI 对话区
 // ============================================================
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { DynamicSizeList } from 'element-plus'
+import DefaultLayout from '@/layouts/DefaultLayout.vue'
+import MeetingRoomChat from '@/components/MeetingRoomChat.vue'
 import { useMeetingStore } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
 import { meetingApi } from '@/api'
@@ -18,7 +21,6 @@ import {
   calculateMeetingElapsedSeconds,
   calculatePrependScrollOffset,
   createMeetingLifecycleGuard,
-  estimateTranscriptItemHeight,
   findFirstTranscriptGap,
   findTranscriptItemsBeforeFirst,
   getLastTranscriptSequence,
@@ -30,6 +32,11 @@ import {
 } from '@/utils/meetingRealtime'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import defaultAvatarUrl from '@/assets/default-avatar.png'
+import {
+  getSpeakerColorByIndex,
+  normalizeTranscriptTime,
+  stripSpeakerBrackets,
+} from '@/utils/speakerColor'
 import type { MeetingStateMessage, Participant, TranscriptMessage } from '@/api/types'
 
 const route = useRoute()
@@ -52,6 +59,8 @@ const transcriptViewportWidth = ref(0)
 const hasMoreTranscripts = ref(false)
 const loadingOlderTranscripts = ref(false)
 const copyIdDone = ref(false)  // 复制 ID 成功反馈
+// 缩放 AI 对话区域：默认笔记折叠、对话占满右侧；缩放后对话收缩、笔记展开
+const chatShrunk = ref(false)
 
 // ---- 参与者 ----
 const participants = reactive<Map<number, Participant>>(new Map())
@@ -74,18 +83,6 @@ const virtualListVersion = ref(0)
 let transcriptResizeObserver: ResizeObserver | null = null
 let hasHydratedTranscriptState = false
 let transcriptPinnedToBottom = true
-
-// ---- 视频停靠区 ----
-interface DockedVideo {
-  userId: number
-  userName: string
-  stream: MediaStream | null
-  minimizedAt: string
-}
-
-const dockedVideos = reactive<DockedVideo[]>([])
-
-const sidebarCollapsed = ref(false)
 
 // ---- Composables ----
 const { start: startAudio, stop: stopAudio, getStream, setTrackEnabled } = useAudioCapture()
@@ -117,15 +114,114 @@ const virtualTranscripts = computed(() => [
   ...interimTranscripts.values(),
 ])
 
+// 实时转写上下文：供会中 AI 对话作为资料
+const transcriptContext = computed(() =>
+  finalTranscripts
+    .map((t) => `${t.speaker_name}: ${t.text}`)
+    .join('\n')
+)
+
+// ---- 说话人配色 ----
+/** 说话人唯一键：优先使用姓名（去方括号），空时回退 speaker_id */
+function getSpeakerKey(entry: TranscriptEntry): string {
+  const name = stripSpeakerBrackets(entry.speaker_name)
+  return name || `id:${entry.speaker_id}`
+}
+
+/** 按说话人首次出现顺序映射到配色索引，保证同一说话人颜色稳定 */
+const speakerColorIndexMap = computed(() => {
+  const map = new Map<string, number>()
+  let next = 0
+  for (const entry of virtualTranscripts.value) {
+    const key = getSpeakerKey(entry)
+    if (!map.has(key)) {
+      map.set(key, next)
+      next += 1
+    }
+  }
+  return map
+})
+
+function getSpeakerColor(entry: TranscriptEntry): string {
+  return getSpeakerColorByIndex(speakerColorIndexMap.value.get(getSpeakerKey(entry)) ?? 0)
+}
+
+function getSpeakerLabel(entry: TranscriptEntry): string {
+  return stripSpeakerBrackets(entry.speaker_name) || '未知说话人'
+}
+
+function formatSpeakerTime(time: string): string {
+  return normalizeTranscriptTime(time)
+}
+
+// ---- 笔记（进行中暂存后端 Redis，会议结束后写入 Transcription.note） ----
+const noteText = ref('')
+const noteSaving = ref(false)
+const noteDirty = ref(false)
+const noteStatus = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
+let noteSaveTimer: ReturnType<typeof setTimeout> | null = null
+
+const noteStatusText = computed(() => {
+  if (noteStatus.value === 'saving') return '保存中…'
+  if (noteStatus.value === 'saved') return '已保存'
+  if (noteStatus.value === 'error') return '保存失败'
+  return noteDirty.value ? '未保存' : ''
+})
+
+function clearNoteSaveTimer() {
+  if (noteSaveTimer) {
+    clearTimeout(noteSaveTimer)
+    noteSaveTimer = null
+  }
+}
+
+function handleNoteInput() {
+  noteDirty.value = true
+  noteStatus.value = 'idle'
+  clearNoteSaveTimer()
+  noteSaveTimer = setTimeout(() => {
+    noteSaveTimer = null
+    saveNote()
+  }, 1200)
+}
+
+function handleNoteBlur() {
+  if (noteDirty.value) saveNote()
+}
+
+async function saveNote(force = false) {
+  clearNoteSaveTimer()
+  if ((!noteDirty.value && !force) || noteSaving.value) return
+  const content = noteText.value
+  noteSaving.value = true
+  noteStatus.value = 'saving'
+  let ok = false
+  try {
+    await meetingApi.updateNote(meetingId, content)
+    ok = true
+    if (noteText.value === content) {
+      noteDirty.value = false
+      noteStatus.value = 'saved'
+    } else {
+      noteStatus.value = 'idle'
+    }
+  } catch {
+    noteStatus.value = 'error'
+  } finally {
+    noteSaving.value = false
+  }
+  if (ok && noteDirty.value) {
+    noteSaveTimer = setTimeout(() => {
+      noteSaveTimer = null
+      saveNote()
+    }, 600)
+  }
+}
+
 /** 当前用户是否为会议室内最后一人 */
 const isLastParticipant = computed(() => {
   return participants.size <= 1
 })
-
-/** 根据用户 id 从参与者列表获取头像（transcript 中使用） */
-function getAvatar(userId: number): string {
-  return participants.get(userId)?.avatar || defaultAvatarUrl
-}
 
 // ---- 复制会议 ID ----
 async function copyMeetingId() {
@@ -157,6 +253,12 @@ onMounted(async () => {
     meetingName.value = data.meeting_name
     isHost.value = data.is_host
     meetingStore.setCurrentMeeting(meetingId, data.meeting_name, data.is_host)
+    // 记录到左侧栏最近会议快捷入口（创建 / 加入会议都会进入本页面）
+    meetingStore.recordRecentMeeting(meetingId, data.meeting_name)
+    // 恢复会议进行中已暂存的笔记
+    noteText.value = data.note || ''
+    noteDirty.value = false
+    noteStatus.value = 'idle'
 
     // 初始化参与者（包含自己）
     participants.clear()
@@ -336,15 +438,43 @@ function handleTranscript(msg: any) {
   if (transcriptPinnedToBottom) scrollTranscriptToBottom()
 }
 
+/**
+ * 实时转录行实际高度估算（与参考图格式的 CSS 严格对应，避免虚拟列表空隙）：
+ * 行容器上下内边距 0 + 条目上下内边距 24px + 头部（说话人 + 时间）22px + 头部与正文间距 6px
+ * + 正文行数 * 25.5px（15px 字号 × 1.7 行高）
+ * 说明：DynamicSizeList 不会测量真实 DOM，行高必须与样式精确一致。
+ */
+const TRANSCRIPT_ROW_PADDING_Y = 0
+const TRANSCRIPT_LINE_PADDING_Y = 24
+const TRANSCRIPT_HEAD_HEIGHT = 22
+const TRANSCRIPT_HEAD_GAP = 6
+const TRANSCRIPT_TEXT_LINE_HEIGHT = 25.5
+const TRANSCRIPT_CHAR_WIDTH = 15
+// 行内固定占位宽度：行左右内边距 32 + 滚动条余量 4
+const TRANSCRIPT_HORIZONTAL_FIXED_WIDTH = 36
+
+function estimateRoomTranscriptRowHeight(text: string, charactersPerLine: number): number {
+  const charsPerLine = Math.max(1, charactersPerLine)
+  const lines = Math.max(1, Math.ceil((text || '').length / charsPerLine))
+  return Math.ceil(
+    TRANSCRIPT_LINE_PADDING_Y +
+      TRANSCRIPT_HEAD_HEIGHT +
+      TRANSCRIPT_HEAD_GAP +
+      lines * TRANSCRIPT_TEXT_LINE_HEIGHT +
+      TRANSCRIPT_ROW_PADDING_Y,
+  )
+}
+
 function transcriptItemSize(index: number): number {
-  return estimateTranscriptItemHeight(
+  return estimateRoomTranscriptRowHeight(
     virtualTranscripts.value[index]?.text || '',
     transcriptCharactersPerLine(),
-  ) + 16
+  )
 }
 
 function transcriptCharactersPerLine(): number {
-  return Math.max(12, Math.floor((transcriptViewportWidth.value * 0.85 - 120) / 14))
+  const availableWidth = Math.max(0, transcriptViewportWidth.value - TRANSCRIPT_HORIZONTAL_FIXED_WIDTH)
+  return Math.max(12, Math.floor(availableWidth / TRANSCRIPT_CHAR_WIDTH))
 }
 
 function scrollTranscriptToBottom(force = false) {
@@ -401,11 +531,8 @@ async function loadOlderTranscripts() {
     if (newlyPrepended.length > 0) {
       const preservedOffset = calculatePrependScrollOffset(
         currentOffset,
-        newlyPrepended.map(
-          (entry) => estimateTranscriptItemHeight(
-            entry.text,
-            transcriptCharactersPerLine(),
-          ) + 16,
+        newlyPrepended.map((entry) =>
+          estimateRoomTranscriptRowHeight(entry.text, transcriptCharactersPerLine()),
         ),
       )
       virtualListVersion.value += 1
@@ -482,6 +609,10 @@ function endMeeting() {
 
 async function confirmEndMeeting() {
   showEndConfirmDialog.value = false
+  // 结束前先把未保存的笔记写入后端，避免丢失
+  if (noteDirty.value) {
+    await saveNote(true)
+  }
   try {
     const result = await meetingApi.end(meetingId)
     if (result.need_summary) {
@@ -499,6 +630,10 @@ async function confirmEndMeeting() {
 function handleMeetingEnded(_meetingId: string, _taskId: string | null) {
   // 立即停止采集和发送音频，确保后端不再接收数据
   cleanup()
+  // 被主持人结束前尝试补存未保存的笔记（不阻塞跳转）
+  if (noteDirty.value) {
+    meetingApi.updateNote(meetingId, noteText.value).catch(() => {})
+  }
   ElMessage.info('主持人结束会议')
   router.push('/dashboard')
 }
@@ -512,6 +647,11 @@ function leaveMeeting() {
 
 function confirmLeaveMeeting() {
   showLeaveConfirmDialog.value = false
+  // 离开前补存未保存的笔记（不阻塞跳转）
+  if (noteDirty.value) {
+    meetingApi.updateNote(meetingId, noteText.value).catch(() => {})
+    clearNoteSaveTimer()
+  }
   cleanup()
   meetingStore.reset()
   router.push('/dashboard')
@@ -532,6 +672,7 @@ function cleanup() {
     clearInterval(pollParticipantsTimer)
     pollParticipantsTimer = null
   }
+  clearNoteSaveTimer()
 }
 
 // ---- 计时器 ----
@@ -542,20 +683,6 @@ function startTimer() {
   }, 1000)
 }
 
-// ---- 视频停靠区 ----
-function removeDockedVideo(userId: number) {
-  const idx = dockedVideos.findIndex((v) => v.userId === userId)
-  if (idx !== -1) {
-    dockedVideos.splice(idx, 1)
-  }
-}
-
-function restoreVideo(userId: number) {
-  // 预留：将最小化的视频恢复到主显示区域
-  // 后续视频功能上架时实现
-  removeDockedVideo(userId)
-}
-
 // ---- 工具函数 ----
 function formatElapsedTime(totalSeconds: number): string {
   const total = Math.max(0, Math.floor(totalSeconds))
@@ -564,227 +691,219 @@ function formatElapsedTime(totalSeconds: number): string {
   const seconds = total % 60
   return `${hours > 0 ? `${hours}:` : ''}${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
-
-// ---- 侧边栏折叠 ----
-function toggleSidebar() {
-  sidebarCollapsed.value = !sidebarCollapsed.value
-}
 </script>
 
 <template>
-  <div class="meeting-layout" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
-    <!-- 左侧主区域 -->
-    <div class="main-area">
-      <!-- 会议室头部 -->
-      <header class="room-header">
-        <div class="room-title-block">
-          <div class="room-icon">会</div>
-          <div class="room-title-text">
-            <h2>{{ meetingName || '会议中' }}</h2>
-            <div class="room-title-meta">
-              <span class="live-dot"></span>
-              <span>实时转写中</span>
-              <span>·</span>
-              <span>会议ID: {{ meetingId.slice(0, 12) }}</span>
+  <DefaultLayout>
+    <div class="room-page">
+      <div class="room-columns" :class="{ 'chat-shrunk': chatShrunk }">
+        <!-- ========== 左侧：实时语音转录结果 ========== -->
+        <section class="pane pane-transcript">
+          <header class="transcript-header">
+            <div class="transcript-top">
               <button
-                class="copy-id-btn"
-                :class="{ copied: copyIdDone }"
-                title="复制会议 ID"
-                @click="copyMeetingId"
+                type="button"
+                class="round-btn home-btn"
+                title="返回首页"
+                aria-label="返回首页"
+                @click="router.push('/dashboard')"
               >
-                <svg v-if="!copyIdDone" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                  <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
-                </svg>
-                <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="20 6 9 17 4 12"/>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 10.5 12 4l8 6.5" />
+                  <path d="M6 9.5V20h12V9.5" />
+                  <path d="M10 20v-5h4v5" />
                 </svg>
               </button>
-              <span v-if="reconnecting" class="ws-status ws-status-offline">· 重连中</span>
-              <span v-else-if="!connected" class="ws-status ws-status-offline">· 离线</span>
-              <span v-else class="ws-status ws-status-online">· 在线</span>
+              <div class="transcript-title-wrap">
+                <span class="live-dot" aria-hidden="true"></span>
+                <h1 class="transcript-title" :title="meetingName || '会议中'">{{ meetingName || '会议中' }}</h1>
+                <span class="meeting-id-chip">
+                  <span class="meeting-id-text">会议ID: {{ meetingId.slice(0, 12) }}</span>
+                  <button
+                    class="copy-id-btn"
+                    :class="{ copied: copyIdDone }"
+                    title="复制会议 ID"
+                    aria-label="复制会议 ID"
+                    @click="copyMeetingId"
+                  >
+                    <svg v-if="!copyIdDone" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                      <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
+                    </svg>
+                    <svg v-else width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="20 6 9 17 4 12"/>
+                    </svg>
+                  </button>
+                </span>
+              </div>
+              <span v-if="reconnecting" class="ws-status ws-status-offline">重连中</span>
+              <span v-else-if="!connected" class="ws-status ws-status-offline">离线</span>
+              <span v-else class="ws-status ws-status-online">在线</span>
+              <div class="room-timer">{{ timerDisplay }}</div>
             </div>
-          </div>
-        </div>
-        <div class="room-timer">{{ timerDisplay }}</div>
-      </header>
 
-      <!-- 参与者条 -->
-      <div class="participants-bar">
-        <span class="participants-label">参会者</span>
-        <div
-          v-for="p in participantList"
-          :key="p.id"
-          class="participant-pill"
-          :class="{ speaking: speakingSpeakers.has(p.id) }"
-        >
-          <img :src="p.avatar || defaultAvatarUrl" class="pill-avatar-img" alt="" />
-          <span>{{ p.name }}</span>
-          <span v-if="p.id === authStore.userId" class="pill-host">我</span>
-          <div class="pill-dot"></div>
-        </div>
-        <div v-if="participantList.length === 0" class="no-participants">
-          暂无参会者
-        </div>
-      </div>
-
-      <!-- 转写内容区 -->
-      <div ref="transcriptArea" class="transcript-area">
-        <div v-if="loadingOlderTranscripts" class="transcript-loading">
-          正在加载更早的转录…
-        </div>
-        <DynamicSizeList
-          v-if="virtualTranscripts.length > 0 && transcriptViewportHeight > 0"
-          :key="virtualListVersion"
-          ref="transcriptList"
-          class-name="transcript-virtual-list"
-          :data="virtualTranscripts"
-          :total="virtualTranscripts.length"
-          :height="transcriptViewportHeight"
-          width="100%"
-          :item-size="transcriptItemSize"
-          :estimated-item-size="112"
-          :cache="5"
-          @scroll="handleTranscriptScroll"
-        >
-          <template #default="{ data, index, style }">
-            <div :style="style" class="transcript-row-shell">
+            <!-- 参与者条 -->
+            <div class="participants-bar">
               <div
-                class="transcript-line"
-                :class="{ interim: !data[index].is_final }"
+                v-for="p in participantList"
+                :key="p.id"
+                class="participant-pill"
+                :class="{ speaking: speakingSpeakers.has(p.id) }"
               >
-                <div class="tl-speaker">
-                  <img
-                    :src="getAvatar(data[index].speaker_id)"
-                    class="tl-avatar-img"
-                    alt=""
-                  />
-                  <span class="tl-speaker-name">{{ data[index].speaker_name }}</span>
-                </div>
-                <div class="tl-content">
-                  <div class="tl-time">{{ data[index].time }}</div>
-                  <div class="tl-text">{{ data[index].text }}</div>
-                </div>
+                <img :src="p.avatar || defaultAvatarUrl" class="pill-avatar-img" alt="" />
+                <span>{{ p.name }}</span>
+                <span v-if="p.id === authStore.userId" class="pill-host">我</span>
+                <div class="pill-dot"></div>
+              </div>
+              <div v-if="participantList.length === 0" class="no-participants">
+                暂无参会者
               </div>
             </div>
-          </template>
-        </DynamicSizeList>
+          </header>
 
-        <div
-          v-else-if="virtualTranscripts.length === 0"
-          class="transcript-empty"
-        >
-          <p>等待参会者发言...</p>
-        </div>
-      </div>
+          <!-- 转写内容区 -->
+          <div ref="transcriptArea" class="transcript-area">
+            <div v-if="loadingOlderTranscripts" class="transcript-loading">
+              正在加载更早的转录…
+            </div>
+            <DynamicSizeList
+              v-if="virtualTranscripts.length > 0 && transcriptViewportHeight > 0"
+              :key="virtualListVersion"
+              ref="transcriptList"
+              class-name="transcript-virtual-list"
+              :data="virtualTranscripts"
+              :total="virtualTranscripts.length"
+              :height="transcriptViewportHeight"
+              width="100%"
+              :item-size="transcriptItemSize"
+              :estimated-item-size="78"
+              :cache="5"
+              @scroll="handleTranscriptScroll"
+            >
+              <template #default="{ data, index, style }">
+                <div :style="style" class="transcript-row-shell">
+                  <div
+                    class="transcript-line"
+                    :class="{ interim: !data[index].is_final }"
+                  >
+                    <div class="tl-head">
+                      <span
+                        class="tl-speaker-name"
+                        :style="{ color: getSpeakerColor(data[index]) }"
+                      >{{ getSpeakerLabel(data[index]) }}</span>
+                      <span class="tl-time">{{ formatSpeakerTime(data[index].time) }}</span>
+                    </div>
+                    <div class="tl-text">{{ data[index].text }}</div>
+                  </div>
+                </div>
+              </template>
+            </DynamicSizeList>
 
-      <!-- 底部控制栏 -->
-      <div class="room-controls">
-        <div class="ctrl-group">
-          <button
-            class="ctrl-btn ctrl-btn-mic"
-            :class="{ muted: !micEnabled }"
-            @click="toggleMic"
-          >
-            <span>{{ micEnabled ? '🎤' : '🔇' }}</span>
-          </button>
-          <span class="ctrl-label">关闭<br>麦克风</span>
-        </div>
-        <div class="ctrl-group">
-          <button class="ctrl-btn ctrl-btn-leave" @click="leaveMeeting">
-            <span>🚪</span>
-          </button>
-          <span class="ctrl-label">离开<br>会议</span>
-        </div>
-        <div v-if="isHost" class="ctrl-group">
-          <button class="ctrl-btn ctrl-btn-end" @click="endMeeting">
-            <span>⏹</span>
-          </button>
-          <span class="ctrl-label">结束<br>会议</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- 侧边栏展开按钮（收起时显示） -->
-    <button
-      v-show="sidebarCollapsed"
-      class="sidebar-expand-btn"
-      @click="toggleSidebar"
-      title="展开视频停靠区"
-    >
-      ⟨
-    </button>
-
-    <!-- 右侧视频停靠区 -->
-    <aside class="sidebar">
-      <div class="sidebar-header">
-        <div class="sidebar-title">
-          <div class="sidebar-icon">📹</div>
-          <span>视频停靠区</span>
-        </div>
-        <button class="sidebar-toggle" @click="toggleSidebar">
-          {{ sidebarCollapsed ? '⟨' : '⟩' }}
-        </button>
-      </div>
-
-      <div class="sidebar-hint">
-        <span class="hint-badge">视频停靠</span>
-        <span>最小化的视频窗口将显示在此处</span>
-      </div>
-
-      <div class="sidebar-wip-banner">
-        <span class="wip-icon">🚧</span>
-        <span>视频功能开发中，敬请期待</span>
-      </div>
-
-      <!-- 停靠视频列表 -->
-      <div class="docked-videos">
-        <div
-          v-for="video in dockedVideos"
-          :key="video.userId"
-          class="docked-video-card"
-        >
-          <div class="docked-video-preview">
-            <video
-              v-if="video.stream"
-              :srcObject="video.stream"
-              autoplay
-              muted
-              playsinline
-              class="docked-video-element"
-            ></video>
-            <div v-else class="docked-video-placeholder">
-              <div class="docked-video-avatar">{{ video.userName?.charAt(0) || '?' }}</div>
+            <div
+              v-else-if="virtualTranscripts.length === 0"
+              class="transcript-empty"
+            >
+              <p>等待参会者发言...</p>
             </div>
           </div>
-          <div class="docked-video-info">
-            <span class="docked-video-name">{{ video.userName }}</span>
-            <span class="docked-video-time">{{ video.minimizedAt }}</span>
-          </div>
-          <button
-            class="docked-video-restore"
-            title="恢复视频"
-            @click="restoreVideo(video.userId)"
-          >
-            ↥
-          </button>
-          <button
-            class="docked-video-close"
-            title="关闭视频"
-            @click="removeDockedVideo(video.userId)"
-          >
-            ✕
-          </button>
-        </div>
 
-        <!-- 空状态 -->
-        <div v-if="dockedVideos.length === 0" class="docked-videos-empty">
-          <div class="empty-icon">🎥</div>
-          <p>暂无停靠的视频</p>
-          <p class="empty-hint">开启摄像头并最小化后，视频将出现在这里</p>
-        </div>
+          <!-- 底部控制栏 -->
+          <footer class="room-controls">
+            <div class="ctrl-group">
+              <button
+                class="ctrl-btn ctrl-btn-mic"
+                :class="{ muted: !micEnabled }"
+                :title="micEnabled ? '关闭麦克风' : '开启麦克风'"
+                @click="toggleMic"
+              >
+                <span>{{ micEnabled ? '🎤' : '🔇' }}</span>
+              </button>
+              <span class="ctrl-label">{{ micEnabled ? '关闭麦克风' : '开启麦克风' }}</span>
+            </div>
+            <div class="ctrl-group">
+              <button class="ctrl-btn ctrl-btn-leave" title="离开会议" @click="leaveMeeting">
+                <span>🚪</span>
+              </button>
+              <span class="ctrl-label">离开会议</span>
+            </div>
+            <div v-if="isHost" class="ctrl-group">
+              <button class="ctrl-btn ctrl-btn-end" title="结束会议" @click="endMeeting">
+                <span>⏹</span>
+              </button>
+              <span class="ctrl-label">结束会议</span>
+            </div>
+          </footer>
+        </section>
+
+        <!-- ========== 右上：笔记书写区（浅米色背景） ========== -->
+        <section class="pane pane-notes" :class="{ collapsed: !chatShrunk }">
+          <div class="side-header">
+            <h2 class="side-title">
+              <span class="title-dot dot-amber" aria-hidden="true"></span>
+              笔记
+            </h2>
+            <div class="note-tools">
+              <span v-if="noteStatusText" class="note-status" :class="`note-status-${noteStatus}`">
+                {{ noteStatusText }}
+              </span>
+              <button
+                type="button"
+                class="round-btn round-btn-sm"
+                :disabled="!noteDirty || noteSaving"
+                title="保存笔记 (Ctrl + S)"
+                aria-label="保存笔记"
+                @click="saveNote()"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 4h11l3 3v13H5z" />
+                  <path d="M8 4v5h7V4M8 20v-6h8v6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <textarea
+            v-model="noteText"
+            class="note-editor"
+            placeholder="在此记录会议笔记，内容会自动保存…"
+            spellcheck="false"
+            @input="handleNoteInput"
+            @blur="handleNoteBlur"
+            @keydown.ctrl.s.prevent="saveNote()"
+            @keydown.meta.s.prevent="saveNote()"
+          />
+        </section>
+
+        <!-- ========== 右下：AI 对话区 ========== -->
+        <section class="pane pane-chat" :class="{ shrunk: chatShrunk }">
+          <div class="side-header">
+            <h2 class="side-title">
+              <span class="title-dot dot-blue" aria-hidden="true"></span>
+              AI 对话
+            </h2>
+            <div class="chat-tools">
+              <button
+                type="button"
+                class="icon-action-btn"
+                :class="{ active: chatShrunk }"
+                :title="chatShrunk ? '还原' : '缩小'"
+                :aria-label="chatShrunk ? '还原' : '缩小'"
+                @click="chatShrunk = !chatShrunk"
+              >
+                <svg v-if="!chatShrunk" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M15 4v5h5" />
+                  <path d="M9 20v-5H4" />
+                </svg>
+                <svg v-else width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M15 5h5v5" />
+                  <path d="M4 14v5h5" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <MeetingRoomChat :context="transcriptContext" />
+        </section>
       </div>
-    </aside>
+    </div>
 
     <!-- 结束会议确认弹窗 -->
     <ConfirmDialog
@@ -812,125 +931,291 @@ function toggleSidebar() {
       @close="showLeaveConfirmDialog = false"
       @confirm="confirmLeaveMeeting"
     />
-  </div>
+  </DefaultLayout>
 </template>
 
 <style scoped lang="scss">
 @use '@/styles/mixins.scss' as *;
 
-// ---- 变量 ----
-:host {
-  --sb-w: 380px;
-}
-
-.meeting-layout {
-  display: grid;
-  grid-template-columns: 1fr 380px;
-  height: 100vh;
-  background: var(--color-stone-100);
-
-  &.sidebar-collapsed {
-    grid-template-columns: 1fr;
-
-    .sidebar {
-      display: none;
-    }
-  }
-}
-
-// ---- 侧边栏展开按钮（折叠时悬浮在右侧） ----
-.sidebar-expand-btn {
-  position: fixed;
-  right: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 32px;
-  height: 64px;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 8px 0 0 8px;
-  background: white;
-  color: var(--color-stone-500);
-  font-size: 17px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-  box-shadow: -2px 0 8px rgba(0, 0, 0, 0.06);
-  transition: all 0.2s;
-
-  &:hover {
-    background: var(--color-stone-50);
-    color: var(--color-stone-700);
-    border-color: var(--color-stone-300);
-    box-shadow: -2px 0 12px rgba(0, 0, 0, 0.1);
-  }
-}
-
-// ---- 左侧主区域 ----
-.main-area {
+// ============================================================
+// 页面容器：与会议详情页一致的灰底 + 卡片间隙
+// ============================================================
+.room-page {
+  height: 100%;
+  min-height: 0;
+  padding: 6px;
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  overflow: hidden;
+  background: rgb(223, 225, 229);
 }
 
-// ---- 会议室头部 ----
-.room-header {
-  background: white;
-  border-bottom: 1px solid var(--color-stone-200);
-  padding: 16px 24px;
+// 绝对定位布局：缩放 AI 对话时对卡片 left/top/width/height 做过渡动画
+// 默认态与会议详情页默认态一致：笔记折叠为右上标题条，AI 对话占满右下
+.room-columns {
+  --gap: 6px;
+  --left-width: calc((100% - var(--gap)) * 1.06 / 2.06);
+  --right-width: calc(100% - var(--gap) - var(--left-width));
+  --notes-collapsed-height: 58px;
+  --chat-shrunk-height: clamp(220px, 34vh, 280px);
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.room-columns .pane {
+  position: absolute;
+  transition:
+    left 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    top 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: left, top, width, height;
+}
+
+.room-columns .pane-transcript {
+  left: 0;
+  top: 0;
+  width: var(--left-width);
+  height: 100%;
+}
+
+// 默认态：笔记折叠为右上标题条，AI 对话从右上标题条下方一直延伸到右下
+.room-columns .pane-notes {
+  left: calc(var(--left-width) + var(--gap));
+  top: 0;
+  width: var(--right-width);
+  height: var(--notes-collapsed-height);
+}
+
+.room-columns .pane-chat {
+  left: calc(var(--left-width) + var(--gap));
+  top: calc(var(--notes-collapsed-height) + var(--gap));
+  width: var(--right-width);
+  height: calc(100% - var(--notes-collapsed-height) - var(--gap));
+}
+
+// 缩小 AI 对话：笔记区域自动扩展，AI 对话收缩为右下底部卡片
+.room-columns.chat-shrunk .pane-notes {
+  height: calc(100% - var(--chat-shrunk-height) - var(--gap));
+}
+
+.room-columns.chat-shrunk .pane-chat {
+  top: calc(100% - var(--chat-shrunk-height));
+  height: var(--chat-shrunk-height);
+}
+
+.pane {
+  min-width: 0;
+  min-height: 0;
   display: flex;
+  flex-direction: column;
+  background: #FFFFFF;
+  border-radius: 18px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.pane-notes {
+  // 笔记书写区背景色：浅米色
+  background: rgb(247, 246, 243);
+  padding: 14px 18px 12px;
+}
+
+.pane-chat {
+  padding: 14px 18px 12px;
+}
+
+// 默认态：笔记区域折叠为标题栏（与会议详情页一致）
+.pane-notes.collapsed {
+  padding: 0 18px;
+  justify-content: center;
+
+  .note-editor {
+    display: none;
+  }
+
+  .side-header {
+    margin-bottom: 0;
+  }
+}
+
+// ============================================================
+// 通用元素
+// ============================================================
+.round-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--color-stone-200);
+  background: #FFFFFF;
+  color: var(--color-stone-600);
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
+    border-color: var(--color-stone-300);
+  }
+
+  &:active:not(:disabled) {
+    transform: scale(0.95);
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+}
+
+.round-btn-sm {
+  width: 30px;
+  height: 30px;
+}
+
+.home-btn {
+  width: 30px;
+  height: 30px;
+  border: none;
+  background: transparent;
+
+  &:hover:not(:disabled) {
+    background: var(--color-stone-100);
+    border-color: transparent;
+  }
+}
+
+.title-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
   flex-shrink: 0;
 }
 
-.room-title-block {
+.dot-amber { background: #F5B400; }
+.dot-blue { background: #4B7FE3; }
+
+.side-header {
   display: flex;
   align-items: center;
-  gap: 14px;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+  margin-bottom: 10px;
 }
 
-.room-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, var(--color-stone-800), var(--color-stone-700));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 20px;
-  color: #FFFFFF;
-  font-weight: 700;
-  font-family: var(--font-display);
-}
-
-.room-title-text h2 {
-  font-size: 17px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-}
-
-.room-title-meta {
-  font-size: 13px;
-  color: var(--color-stone-400);
+.side-title {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 2px;
+  font-family: var(--font-body);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--color-stone-800);
+}
+
+// ============================================================
+// 左侧：实时转录
+// ============================================================
+.transcript-header {
+  flex-shrink: 0;
+  padding: 12px 16px 12px;
+  border-bottom: 1px solid var(--color-stone-100);
+}
+
+.transcript-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.transcript-title-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.transcript-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-family: var(--font-body);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--color-stone-800);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-error);
+  flex-shrink: 0;
+  animation: pulse 1.2s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(0.8); }
+}
+
+.room-timer {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-stone-600);
+  background: var(--color-stone-50);
+  padding: 4px 10px;
+  border-radius: 8px;
+}
+
+.meeting-id-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 220px;
+  padding: 3px 6px 3px 10px;
+  border-radius: 999px;
+  background: var(--color-stone-50);
+  border: 1px solid var(--color-stone-200);
+  font-size: 12px;
+  color: var(--color-stone-500);
+}
+
+.meeting-id-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
 }
 
 .ws-status {
+  font-size: 12px;
   font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
 }
 
 .ws-status-online {
-  color: var(--color-success);
+  color: #065F46;
+  background: #ECFDF5;
 }
 
 .ws-status-offline {
-  color: var(--color-error);
+  color: #991B1B;
+  background: #FEF2F2;
 }
 
 // 复制会议 ID 按钮
@@ -949,7 +1234,7 @@ function toggleSidebar() {
   flex-shrink: 0;
 
   &:hover {
-    background: var(--color-amber-50);
+    background: var(--color-stone-100);
     color: var(--color-stone-700);
   }
 
@@ -958,71 +1243,37 @@ function toggleSidebar() {
   }
 
   &.copied {
-    background: var(--color-amber-50);
-    color: var(--color-stone-700);
+    background: #ECFDF5;
+    color: #065F46;
   }
-}
-
-.live-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--color-error);
-  animation: pulse 1.2s infinite;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.5; transform: scale(0.8); }
-}
-
-.room-timer {
-  font-family: var(--font-mono);
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--color-stone-600);
-  background: var(--color-stone-50);
-  padding: 4px 10px;
-  border-radius: 6px;
 }
 
 // ---- 参与者条 ----
 .participants-bar {
-  background: white;
-  border-bottom: 1px solid var(--color-stone-200);
-  padding: 12px 24px;
   display: flex;
   align-items: center;
-  gap: 16px;
-  flex-shrink: 0;
+  gap: 8px;
+  margin-top: 10px;
   flex-wrap: wrap;
 }
 
-.participants-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-stone-500);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
 .no-participants {
-  font-size: 14px;
+  font-size: 13px;
   color: var(--color-stone-400);
 }
 
 .participant-pill {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: 20px;
+  gap: 6px;
+  padding: 4px 10px 4px 5px;
+  border-radius: 999px;
   background: var(--color-stone-50);
   border: 1px solid var(--color-stone-200);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--color-stone-700);
-  transition: all 0.2s;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
 
   &.speaking {
     background: #ecfdf5;
@@ -1036,26 +1287,9 @@ function toggleSidebar() {
   }
 }
 
-.pill-avatar {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  font-weight: 700;
-  color: #FFFFFF;
-}
-
-.pill-avatar-0 { background: var(--color-info); }
-.pill-avatar-1 { background: var(--color-success); }
-.pill-avatar-2 { background: var(--color-warning); }
-.pill-avatar-3 { background: var(--color-purple); }
-
 .pill-avatar-img {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   object-fit: cover;
   display: block;
@@ -1070,11 +1304,11 @@ function toggleSidebar() {
 }
 
 .pill-host {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
   color: var(--color-stone-800);
-  background: var(--color-amber-50);
-  padding: 2px 6px;
+  background: var(--color-stone-200);
+  padding: 1px 5px;
   border-radius: 4px;
 }
 
@@ -1092,7 +1326,8 @@ function toggleSidebar() {
 
 .transcript-row-shell {
   box-sizing: border-box;
-  padding: 8px 24px;
+  // 高度估算约定：行容器上下内边距 0，条目自身上下内边距 12px
+  padding: 0 16px;
 }
 
 .transcript-loading {
@@ -1110,33 +1345,29 @@ function toggleSidebar() {
 }
 
 .transcript-empty {
-  text-align: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
   color: var(--color-stone-400);
-  padding: 60px 20px;
-  font-size: 15px;
-  width: 100%;
+  padding: 24px;
+  font-size: 14px;
+  text-align: center;
 }
 
+// 参考图格式：无头像、无卡片，仅「彩色说话人名 + 灰色时间」头部 + 正文
 .transcript-line {
-  display: inline-flex;
-  gap: 14px;
-  padding: 14px 18px;
-  background: white;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--color-stone-200);
+  padding: 12px 0;
+  background: transparent;
   animation: slideIn 0.3s ease-out;
-  transition: all 0.2s;
-  max-width: 85%;
-  align-self: flex-start;
-
-  &:hover {
-    border-color: var(--color-stone-300);
-    box-shadow: var(--shadow-sm);
-  }
 
   &.interim {
     opacity: 0.7;
-    border-style: dashed;
+
+    .tl-text {
+      color: var(--color-stone-500);
+      font-style: italic;
+    }
   }
 }
 
@@ -1145,81 +1376,52 @@ function toggleSidebar() {
   to { opacity: 1; transform: translateY(0); }
 }
 
-.tl-speaker {
-  flex-shrink: 0;
+.tl-head {
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-}
-
-.tl-avatar {
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  font-weight: 700;
-  color: #FFFFFF;
-}
-
-.tl-avatar-0 { background: var(--color-info); }
-.tl-avatar-1 { background: var(--color-success); }
-.tl-avatar-2 { background: var(--color-warning); }
-.tl-avatar-3 { background: var(--color-purple); }
-
-.tl-avatar-img {
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  object-fit: cover;
-  display: block;
+  align-items: baseline;
+  gap: 10px;
+  height: 22px;
+  margin-bottom: 6px;
+  min-width: 0;
 }
 
 .tl-speaker-name {
-  font-size: 12px;
+  flex-shrink: 0;
+  max-width: 60%;
+  font-size: 15px;
+  line-height: 22px;
   font-weight: 600;
-  color: var(--color-stone-500);
-}
-
-.tl-content {
-  min-width: 0;
-  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tl-time {
+  flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 22px;
   color: var(--color-stone-400);
-  margin-bottom: 4px;
 }
 
 .tl-text {
-  font-size: 16px;
-  line-height: 1.6;
+  font-size: 15px;
+  line-height: 1.7;
   color: var(--color-stone-800);
   white-space: pre-wrap;
   word-wrap: break-word;
   word-break: break-word;
 }
 
-.transcript-line.interim .tl-text {
-  color: var(--color-stone-400);
-  font-style: italic;
-}
-
 // ---- 底部控制栏 ----
 .room-controls {
-  background: white;
-  border-top: 1px solid var(--color-stone-200);
-  padding: 12px 24px max(12px, var(--safe-area-bottom));
+  flex-shrink: 0;
+  border-top: 1px solid var(--color-stone-100);
+  padding: 8px 12px 4px;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 48px;
-  flex-shrink: 0;
+  gap: 32px;
 }
 
 .ctrl-group {
@@ -1230,20 +1432,25 @@ function toggleSidebar() {
 }
 
 .ctrl-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 52px;
-  height: 52px;
+  width: 42px;
+  height: 42px;
   border-radius: 50%;
   border: 1.5px solid var(--color-stone-200);
-  background: white;
+  background: #FFFFFF;
   color: var(--color-stone-700);
-  font-size: 22px;
+  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
-  transition: all 0.15s;
+  transition: all 0.15s ease;
 
   span { line-height: 1; }
+
+  &:hover {
+    border-color: var(--color-stone-300);
+    background: var(--color-stone-50);
+  }
 
   &:active {
     transform: scale(0.92);
@@ -1255,6 +1462,7 @@ function toggleSidebar() {
   color: var(--color-stone-500);
   text-align: center;
   line-height: 1.3;
+  white-space: nowrap;
 }
 
 .ctrl-btn-mic {
@@ -1274,9 +1482,8 @@ function toggleSidebar() {
   border-color: var(--color-error);
   color: #FFFFFF;
 
-  &:active {
-    background: #dc2626;
-  }
+  &:hover { background: #dc2626; border-color: #dc2626; }
+  &:active { background: #dc2626; }
 }
 
 .ctrl-btn-leave {
@@ -1284,437 +1491,169 @@ function toggleSidebar() {
   border-color: var(--color-warning);
   color: #FFFFFF;
 
-  &:active {
-    background: #d97706;
-  }
+  &:hover { background: #d97706; border-color: #d97706; }
+  &:active { background: #d97706; }
 }
 
-// ---- 右侧视频停靠侧边栏 ----
-.sidebar {
-  background: white;
-  border-left: 1px solid var(--color-stone-200);
+// ============================================================
+// 右侧：笔记 + AI 对话
+// ============================================================
+.chat-tools {
   display: flex;
-  flex-direction: column;
-  height: 100vh;
-  overflow: hidden;
-}
-
-.sidebar-header {
-  padding: 16px 20px;
-  border-bottom: 1px solid var(--color-stone-200);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-shrink: 0;
-}
-
-.sidebar-title {
-  font-family: var(--font-display);
-  font-size: 17px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.sidebar-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, var(--color-stone-800), var(--color-stone-700));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 15px;
-  color: #FFFFFF;
-  font-weight: 700;
-}
-
-.sidebar-toggle {
-  width: 32px;
-  height: 32px;
-  border: none;
-  background: var(--color-stone-100);
-  border-radius: 6px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-stone-500);
-  transition: all 0.15s;
-  font-size: 20px;
-
-  &:hover {
-    background: var(--color-stone-200);
-    color: var(--color-stone-700);
-  }
-}
-
-// ---- 停靠区提示 ----
-.sidebar-hint {
-  padding: 8px 20px;
-  border-bottom: 1px solid var(--color-stone-100);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--color-stone-400);
-}
-
-.hint-badge {
-  display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px;
-  background: var(--color-info-light, #e0f2fe);
-  border: 1px solid var(--color-info-border, #bae6fd);
-  border-radius: 4px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--color-info, #0284c7);
-}
-
-// ---- 视频功能未完提示 ----
-.sidebar-wip-banner {
-  margin: 8px 16px;
-  padding: 8px 14px;
-  background: var(--color-warning-light, #fef3c7);
-  border: 1px solid var(--color-warning-border, #fcd34d);
-  border-radius: var(--radius-md);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--color-warning, #b45309);
-
-  .wip-icon {
-    font-size: 15px;
-    flex-shrink: 0;
-  }
-}
-
-// ---- 停靠视频列表 ----
-.docked-videos {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.docked-video-card {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  background: var(--color-stone-50);
-  border: 1px solid var(--color-stone-200);
-  border-radius: var(--radius-md);
-  animation: slideIn 0.25s ease-out;
-  transition: all 0.15s;
-
-  &:hover {
-    border-color: var(--color-stone-300);
-    box-shadow: var(--shadow-sm);
-  }
-}
-
-.docked-video-preview {
-  width: 56px;
-  height: 42px;
-  border-radius: 6px;
-  overflow: hidden;
   flex-shrink: 0;
-  background: var(--color-stone-200);
-  display: flex;
-  align-items: center;
-  justify-content: center;
 }
 
-.docked-video-element {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.docked-video-placeholder {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(135deg, var(--color-stone-300), var(--color-stone-400));
-}
-
-.docked-video-avatar {
-  font-size: 17px;
-  font-weight: 700;
-  color: #FFFFFF;
-}
-
-.docked-video-info {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.docked-video-name {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-stone-700);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.docked-video-time {
-  font-size: 12px;
-  color: var(--color-stone-400);
-  font-family: var(--font-mono);
-}
-
-.docked-video-restore,
-.docked-video-close {
+.icon-action-btn {
   width: 28px;
   height: 28px;
   border: none;
-  border-radius: 6px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-stone-600);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   flex-shrink: 0;
-  font-size: 15px;
-  transition: all 0.15s;
-}
-
-.docked-video-restore {
-  background: var(--color-info-light, #e0f2fe);
-  color: var(--color-info, #0284c7);
+  transition: background 0.15s ease, color 0.15s ease;
 
   &:hover {
-    background: var(--color-info, #0284c7);
-    color: #FFFFFF;
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
+  }
+
+  &.active {
+    background: var(--color-stone-100);
+    color: var(--color-stone-900);
+  }
+
+  &:active {
+    transform: scale(0.94);
   }
 }
 
-.docked-video-close {
-  background: var(--color-stone-100);
-  color: var(--color-stone-500);
-
-  &:hover {
-    background: var(--color-error);
-    color: #FFFFFF;
-  }
-}
-
-// ---- 停靠区空状态 ----
-.docked-videos-empty {
-  flex: 1;
+.note-tools {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  text-align: center;
-  padding: 40px 20px;
-  color: var(--color-stone-400);
-
-  .empty-icon {
-    font-size: 36px;
-    margin-bottom: 12px;
-    opacity: 0.6;
-  }
-
-  p {
-    font-size: 15px;
-    margin: 0 0 4px;
-    color: var(--color-stone-500);
-  }
-
-  .empty-hint {
-    font-size: 13px;
-    color: var(--color-stone-400);
-    margin-top: 4px;
-  }
+  gap: 8px;
 }
 
-// ---- 响应式 ----
-@media (max-width: 1024px) {
-  .meeting-layout {
-    grid-template-columns: 1fr 320px;
+.note-status {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-stone-400);
+  white-space: nowrap;
+}
+
+.note-status-saving { color: var(--color-stone-500); }
+.note-status-saved { color: var(--color-success); }
+.note-status-error { color: var(--color-error); }
+
+.note-editor {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  padding: 0;
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.75;
+  color: var(--color-stone-700);
+
+  &::placeholder { color: var(--color-stone-400); }
+}
+
+// ============================================================
+// 响应式
+// ============================================================
+@include respond-to(lg) {
+  .room-page {
+    height: auto;
+    min-height: 100%;
+  }
+
+  .room-columns {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+
+    .pane {
+      position: static;
+      width: 100%;
+      transition: none;
+    }
+
+    .pane-transcript { order: 1; height: 420px; }
+    .pane-notes { order: 2; height: auto; }
+    .pane-chat { order: 3; height: 380px; }
+
+    &.chat-shrunk {
+      .pane-notes { height: 220px; }
+      .pane-chat { height: 260px; }
+    }
   }
 }
 
 @include respond-to(md) {
-  .meeting-layout {
-    grid-template-columns: 1fr;
-
-    .sidebar {
-      display: none;
-    }
+  .room-page {
+    padding: 6px;
   }
 
-  .room-header {
-    padding: 12px 16px;
-    flex-wrap: wrap;
-    gap: 10px;
-  }
-
-  .room-title-text h2 {
-    font-size: 15px;
-  }
-
-  .room-title-meta {
-    flex-wrap: wrap;
-    gap: 6px;
-    font-size: 12px;
-  }
-
-  .room-timer {
-    font-size: 13px;
-    padding: 3px 8px;
-  }
-
-  .participants-bar {
-    padding: 10px 16px;
-    gap: 10px;
-  }
-
-  .participants-label {
-    font-size: 12px;
-  }
-
-  .participant-pill {
-    padding: 4px 10px;
-    font-size: 13px;
-    gap: 6px;
-  }
-
-  .pill-avatar {
-    width: 20px;
-    height: 20px;
-    font-size: 10px;
-  }
-
-  .transcript-area {
-    padding: 0;
-  }
-
-  .transcript-row-shell {
-    padding: 6px 16px;
-  }
-
-  .transcript-line {
-    max-width: 95%;
+  .transcript-header {
     padding: 12px 14px;
   }
 
-  .tl-text {
-    font-size: 15px;
-  }
-
-  .room-controls {
-    padding: 12px 16px;
-    gap: 32px;
-    flex-wrap: wrap;
-  }
-
-  .ctrl-btn {
-    padding: 8px 14px;
-    font-size: 14px;
-    gap: 4px;
-
-    span {
-      font-size: 15px;
-    }
-  }
-}
-
-@include respond-to(sm) {
-  // 头部渐变背景（参照 mobile-responsive 设计 meeting-room-header）
-  .room-header {
-    background: linear-gradient(160deg, var(--color-amber-50) 0%, var(--color-stone-50) 100%);
-    border-bottom: 1px solid var(--color-stone-100);
-  }
-
-  .room-title-block {
-    gap: 8px;
-  }
-
-  .room-icon {
-    width: 32px;
-    height: 32px;
-    font-size: 15px;
-  }
-
-  .participants-bar {
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    flex-wrap: nowrap;
-
-    &::-webkit-scrollbar { height: 0; }
-    -ms-overflow-style: none;
-    scrollbar-width: none;
-  }
-
-  // 参与者 chip：头像放大 + 说话时琥珀描边
-  .participant-pill {
-    flex-shrink: 0;
-
-    &.speaking {
-      background: white;
-      border-color: var(--color-stone-800);
-
-      .pill-avatar,
-      .pill-avatar-img {
-        box-shadow: 0 0 0 2px var(--color-stone-800);
-      }
-    }
-  }
-
-  .pill-avatar,
-  .pill-avatar-img {
-    width: 28px;
-    height: 28px;
-    font-size: 12px;
-  }
-
-  .transcript-area {
-    padding: 0;
-  }
-
-  .transcript-row-shell {
-    padding: 5px 12px;
-  }
-
-  .transcript-line {
-    max-width: 100%;
-    padding: 10px 12px;
-    gap: 10px;
-  }
-
-  .tl-avatar {
-    width: 28px;
-    height: 28px;
-    font-size: 12px;
-  }
-
-  .tl-speaker-name {
-    font-size: 11px;
-  }
-
-  .tl-text {
-    font-size: 14px;
+  .pane-notes,
+  .pane-chat {
+    padding: 12px 14px 10px;
   }
 
   .room-controls {
     gap: 24px;
-    padding: 10px 16px max(10px, var(--safe-area-bottom));
+  }
+}
+
+@include respond-to(sm) {
+  .room-columns {
+    .pane-transcript { height: 360px; }
+    .pane-notes { height: auto; }
+    .pane-chat { height: 360px; }
+
+    &.chat-shrunk {
+      .pane-notes { height: 190px; }
+      .pane-chat { height: 240px; }
+    }
+  }
+
+  .transcript-title {
+    font-size: 15px;
+  }
+
+  .meeting-id-chip {
+    max-width: 150px;
+  }
+
+  .participants-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+
+    &::-webkit-scrollbar { display: none; }
+  }
+
+  .participant-pill {
+    flex-shrink: 0;
+  }
+
+  .ctrl-btn {
+    width: 38px;
+    height: 38px;
+    font-size: 16px;
   }
 }
 </style>

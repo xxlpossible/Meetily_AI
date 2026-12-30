@@ -8,11 +8,12 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules, UploadRequestOptions } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
-import { useAuthStore } from '@/stores'
+import { useAuthStore, useMeetingStore } from '@/stores'
 import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 const router = useRouter()
 const auth = useAuthStore()
+const meetingStore = useMeetingStore()
 
 function getErrorMessage(e: any, fallback: string): string {
   return e?.response?.data?.detail || e?.message || fallback
@@ -131,6 +132,7 @@ async function handleChangePassword() {
     pwdForm.newPassword = ''
     pwdForm.confirmPassword = ''
     auth.logout()
+    meetingStore.clearRecentMeetings()
     router.push('/login')
   } catch (e: any) {
     ElMessage.error(getErrorMessage(e, '修改密码失败，请稍后重试'))

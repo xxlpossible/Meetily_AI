@@ -116,10 +116,82 @@ async def chat_sse(
     )
 
 
+async def _retrieve_temp_kb_context(
+    question: str,
+    knowledge_ids: list[str],
+    user_id: int,
+) -> str:
+    """会中临时对话：按用户选择的知识库检索相关片段（仅检索有权访问的知识库）。"""
+    from core.database.models.knowledge import KnowledgeDao
+    from rag.embedding import db_manager
+    from rag.rerank import rerank
+
+    accessible_ids = [
+        kb_id for kb_id in knowledge_ids
+        if KnowledgeDao.get_by_id(k_id=kb_id, user_id=user_id) is not None
+    ]
+    if not accessible_ids:
+        return ""
+
+    collection_docs: dict[str, list[str]] = {}
+    for kb_id in accessible_ids:
+        col_name = f"collection_kb_{kb_id}"
+        try:
+            result = await asyncio.to_thread(
+                db_manager.search,
+                collection_name=col_name,
+                query_text=question,
+                n_results=8,
+            )
+            docs = (result.get("documents") or [[]])[0]
+            filtered = [
+                d.strip() for d in docs
+                if d and isinstance(d, str) and d.strip()
+            ]
+            if filtered:
+                collection_docs[col_name] = list(dict.fromkeys(filtered))
+        except Exception as exc:
+            logger.warning(f"[temp_chat] 检索知识库 {kb_id} 失败: {exc}")
+
+    if not collection_docs:
+        return ""
+
+    try:
+        reranked, _ = await rerank.rerank_multi_collection(
+            question=question,
+            collection_docs=collection_docs,
+            top_k=5,
+        )
+        return "\n".join(reranked)
+    except Exception as exc:
+        logger.warning(f"[temp_chat] 知识库重排序失败: {exc}")
+        merged: list[str] = []
+        for docs in collection_docs.values():
+            merged.extend(docs)
+        return "\n".join(merged[:5])
+
+
 @router.post('/temp/question', description="临时对话")
 async def temp_chat(body: UserTempQA, current_user: User = Depends(get_current_user)):
+    knowledge_ids = [kb for kb in (body.knowledge_ids or []) if kb]
+    if knowledge_ids:
+        kb_context = await _retrieve_temp_kb_context(
+            body.question or "",
+            knowledge_ids,
+            current_user.id,
+        )
+        if kb_context:
+            context = (
+                f"{body.text or ''}\n\n"
+                f"【相关知识库文件片段】\n{kb_context}"
+            )
+        else:
+            context = body.text or ""
+    else:
+        context = body.text or ""
+
     async def stream_response():
-        async for chunk in llm_service.stream_answer(body.text, body.question, chat_history=body.history):
+        async for chunk in llm_service.stream_answer(context, body.question, chat_history=body.history):
             yield chunk
 
     generator = stream_response()

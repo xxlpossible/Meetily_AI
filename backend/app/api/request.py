@@ -16,6 +16,8 @@ class UserTempQA(SQLModel):
     text: str | None = Field(default=None)
     question: str | None = Field(default=None)
     history: list[str] | None = Field(default=None)
+    # 可选：会中对话选择的用户知识库 ID 列表
+    knowledge_ids: list[str] | None = Field(default=None)
 
 
 class ChatMessageQuery(SQLModel):

@@ -5,7 +5,7 @@
 //          悬停显示 checkbox 与三点菜单（重命名/删除/授权）；多选后底部操作栏（全选/删除/授权）
 // 详情视图：知识库文件列表（按文件类型分类）+ 上传文件按钮
 // ============================================================
-import { ref, reactive, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
@@ -35,8 +35,9 @@ const allCurrentSelected = computed(
     && knowledgeStore.knowledgeList.every((k) => selectedKbIds.value.includes(k.id))
 )
 
-// 卡片三点菜单
+// 卡片三点菜单（菜单通过 Teleport 挂载到 body，使用 fixed 定位避免被卡片裁剪）
 const openMenuId = ref<string | null>(null)
+const menuPos = ref({ top: 0, left: 0 })
 
 // 详情视图状态
 const activeKnowledgeId = ref('')
@@ -61,14 +62,6 @@ const fileTypeOptions = [
 // 弹窗状态
 // ================================================================
 const uploadDialogVisible = ref(false)
-const chunksDialogVisible = ref(false)
-const chunksLoading = ref(false)
-const chunksText = ref<string[]>([])
-const chunksFileName = ref('')
-
-const showSingleChunkModal = ref(false)
-const activeChunkIndex = ref(0)
-const activeChunkContent = ref('')
 
 const deleteFileDialogVisible = ref(false)
 const deleteFileId = ref('')
@@ -76,6 +69,7 @@ const deleteFileName = ref('')
 
 // 新建知识库
 const createKbDialogVisible = ref(false)
+const createKbStep = ref<1 | 2>(1)
 const createKbForm = reactive({ name: '', description: '' })
 const createKbUserSearch = ref('')
 const createKbSelectedUsers = ref<number[]>([])
@@ -185,17 +179,27 @@ const filteredFiles = computed(() => {
   return result
 })
 
-// 通用：授权用户筛选与分页
+// 通用：授权用户筛选与分页（每页 10 条）
+const USER_PAGE_SIZE = 10
+
 function pagedUsers(search: string, page: number) {
   const all = knowledgeStore.userList
   const k = search.trim().toLowerCase()
   const filtered = k ? all.filter((u) => (u.username || '').toLowerCase().includes(k)) : all
   const total = filtered.length
-  const pages = Math.max(1, Math.ceil(total / 5))
+  const pages = Math.max(1, Math.ceil(total / USER_PAGE_SIZE))
   const current = Math.min(page, pages)
-  const start = (current - 1) * 5
-  return { items: filtered.slice(start, start + 5), total, pages }
+  const start = (current - 1) * USER_PAGE_SIZE
+  return { items: filtered.slice(start, start + USER_PAGE_SIZE), total, pages }
 }
+
+watch(grantUserSearch, () => {
+  grantUserPage.value = 1
+})
+
+watch(createKbUserSearch, () => {
+  createKbUserPage.value = 1
+})
 
 const grantPagedUsers = computed(() => pagedUsers(grantUserSearch.value, grantUserPage.value))
 const createPagedUsers = computed(() => pagedUsers(createKbUserSearch.value, createKbUserPage.value))
@@ -216,12 +220,6 @@ function getTypeClass(type?: number | string) {
   if (type === 1 || type === 'audio') return 'audio'
   if (type === 2 || type === 'image') return 'image'
   return 'text'
-}
-
-function getTypeLabel(type?: number | string) {
-  if (type === 1 || type === 'audio') return '音频'
-  if (type === 2 || type === 'image') return '图片'
-  return '文档'
 }
 
 function toggleError(fileId: string) {
@@ -359,7 +357,20 @@ function cancelSelection() {
 function toggleMenu(id: string, event: MouseEvent) {
   event.stopPropagation()
   if (selectionMode.value) return
-  openMenuId.value = openMenuId.value === id ? null : id
+  if (openMenuId.value === id) {
+    openMenuId.value = null
+    return
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const menuWidth = 132
+  const menuHeight = 132
+  let top = rect.bottom + 6
+  let left = rect.right - menuWidth
+  if (top + menuHeight > window.innerHeight - 12) top = rect.top - menuHeight - 6
+  if (left < 12) left = 12
+  if (left + menuWidth > window.innerWidth - 12) left = window.innerWidth - menuWidth - 12
+  menuPos.value = { top: Math.max(12, top), left }
+  openMenuId.value = id
 }
 
 function closeMenu() {
@@ -402,12 +413,25 @@ async function openCreateKbDialog() {
   createKbSelectedUsers.value = []
   createKbUserSearch.value = ''
   createKbUserPage.value = 1
+  createKbStep.value = 1
   createKbDialogVisible.value = true
   try {
     await knowledgeStore.loadUserList()
   } catch {
     ElMessage.error('获取用户列表失败')
   }
+}
+
+function nextCreateKbStep() {
+  if (!createKbForm.name.trim()) {
+    ElMessage.warning('请输入知识库名称')
+    return
+  }
+  createKbStep.value = 2
+}
+
+function prevCreateKbStep() {
+  createKbStep.value = 1
 }
 
 function toggleCreateUser(userId: number) {
@@ -608,26 +632,6 @@ async function confirmDeleteFile() {
   }
 }
 
-async function handleViewChunks(file: KnowledgeFileItem) {
-  chunksFileName.value = file.file_name
-  chunksLoading.value = true
-  chunksDialogVisible.value = true
-  try {
-    chunksText.value = await knowledgeStore.getFileChunks(file.id)
-  } catch (e: any) {
-    ElMessage.error(e?.response?.data?.detail || e?.message || '获取分块失败')
-    chunksDialogVisible.value = false
-  } finally {
-    chunksLoading.value = false
-  }
-}
-
-function openSingleChunk(chunk: string, index: number) {
-  activeChunkContent.value = chunk
-  activeChunkIndex.value = index + 1
-  showSingleChunkModal.value = true
-}
-
 // ================================================================
 // 轮询
 // ================================================================
@@ -786,11 +790,18 @@ onUnmounted(() => {
                     <circle cx="19" cy="12" r="1.8" />
                   </svg>
                 </button>
-                <div v-if="openMenuId === item.id" class="kb-card-menu" @click.stop>
-                  <button type="button" class="kb-card-menu-item" @click="openRenameKbDialog(item)">重命名</button>
-                  <button type="button" class="kb-card-menu-item" @click="openGrantDialog([item])">授权</button>
-                  <button type="button" class="kb-card-menu-item danger" @click="openDeleteKbDialog(item)">删除</button>
-                </div>
+                <Teleport to="body">
+                  <div
+                    v-if="openMenuId === item.id"
+                    class="kb-card-menu"
+                    :style="{ top: `${menuPos.top}px`, left: `${menuPos.left}px` }"
+                    @click.stop
+                  >
+                    <button type="button" class="kb-card-menu-item" @click="openRenameKbDialog(item)">重命名</button>
+                    <button type="button" class="kb-card-menu-item" @click="openGrantDialog([item])">授权</button>
+                    <button type="button" class="kb-card-menu-item danger" @click="openDeleteKbDialog(item)">删除</button>
+                  </div>
+                </Teleport>
               </div>
             </article>
 
@@ -1042,7 +1053,24 @@ onUnmounted(() => {
               :class="{ expanded: expandedErrorId === file.id }"
             >
               <div class="file-type-icon" :class="`ft-${getTypeClass(file.type)}`">
-                {{ getTypeLabel(file.type) }}
+                <!-- 音频 -->
+                <svg v-if="getTypeClass(file.type) === 'audio'" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 18V5l10-2v13" />
+                  <circle cx="6" cy="18" r="3" />
+                  <circle cx="16" cy="16" r="3" />
+                </svg>
+                <!-- 图片 -->
+                <svg v-else-if="getTypeClass(file.type) === 'image'" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="16" rx="3" />
+                  <circle cx="8.5" cy="9.5" r="1.5" />
+                  <path d="m21 15-4.5-4.5L7 20" />
+                </svg>
+                <!-- 文档（默认） -->
+                <svg v-else width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+                  <path d="M14 3v5h5" />
+                  <path d="M9 13h6M9 17h4" />
+                </svg>
               </div>
               <div class="file-info">
                 <div class="file-name" :title="file.file_name">
@@ -1051,7 +1079,6 @@ onUnmounted(() => {
                 </div>
                 <div class="file-meta">
                   <span class="file-meta-item">{{ formatDate(file.create_time) }}</span>
-                  <span v-if="file.chunks_counts" class="file-meta-item">{{ file.chunks_counts }} 个分块</span>
                 </div>
                 <div v-if="getStatusInfo(file).type === 'error' && file.fail_reason && expandedErrorId === file.id" class="error-detail">
                   <strong>错误原因：</strong>{{ file.fail_reason }}
@@ -1067,18 +1094,6 @@ onUnmounted(() => {
                 {{ getStatusInfo(file).label }}
               </button>
               <div class="file-actions">
-                <button
-                  v-if="getStatusInfo(file).type === 'complete'"
-                  type="button"
-                  class="file-action-btn"
-                  title="查看分块"
-                  @click="handleViewChunks(file)"
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z" />
-                    <circle cx="12" cy="12" r="3" />
-                  </svg>
-                </button>
                 <button
                   type="button"
                   class="file-action-btn danger"
@@ -1105,21 +1120,31 @@ onUnmounted(() => {
           <div class="modal-header">
             <div>
               <h2 class="modal-title">新建知识库</h2>
-              <p class="modal-subtitle">创建一个新的知识库并设置访问权限</p>
+              <p class="modal-subtitle">
+                {{ createKbStep === 1 ? '第一步：填写知识库名称与描述' : '第二步：选择授权对象（可选）' }}
+              </p>
             </div>
             <button class="modal-close" @click="createKbDialogVisible = false">✕</button>
           </div>
+          <div class="step-indicator">
+            <span class="step-dot" :class="{ active: createKbStep === 1, done: createKbStep === 2 }">1</span>
+            <span class="step-label" :class="{ active: createKbStep === 1 }">基本信息</span>
+            <span class="step-line" :class="{ done: createKbStep === 2 }"></span>
+            <span class="step-dot" :class="{ active: createKbStep === 2 }">2</span>
+            <span class="step-label" :class="{ active: createKbStep === 2 }">授权对象</span>
+          </div>
           <div class="modal-body">
-            <div class="form-group">
-              <label class="form-label">知识库名称</label>
-              <input v-model="createKbForm.name" class="form-input" placeholder="输入知识库名称，如：用户调研报告" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">描述（可选）</label>
-              <textarea v-model="createKbForm.description" class="form-input form-textarea" placeholder="描述这个知识库的用途和内容..."></textarea>
-            </div>
-            <div class="grant-section">
-              <label class="form-label">授权用户（可选）</label>
+            <template v-if="createKbStep === 1">
+              <div class="form-group">
+                <label class="form-label">知识库名称</label>
+                <input v-model="createKbForm.name" class="form-input" placeholder="输入知识库名称，如：用户调研报告" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">描述（可选）</label>
+                <textarea v-model="createKbForm.description" class="form-input form-textarea" placeholder="描述这个知识库的用途和内容..."></textarea>
+              </div>
+            </template>
+            <template v-else>
               <div class="grant-search">
                 <input v-model="createKbUserSearch" type="text" placeholder="搜索用户名..." />
               </div>
@@ -1149,11 +1174,13 @@ onUnmounted(() => {
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6" /></svg>
                 </button>
               </div>
-            </div>
+            </template>
           </div>
           <div class="modal-footer">
+            <button v-if="createKbStep === 2" class="btn-secondary" @click="prevCreateKbStep">上一步</button>
             <button class="btn-secondary" @click="createKbDialogVisible = false">取消</button>
-            <button class="btn-primary" :disabled="createKbSubmitting" @click="handleCreateKb">
+            <button v-if="createKbStep === 1" class="btn-primary" @click="nextCreateKbStep">下一步</button>
+            <button v-else class="btn-primary" :disabled="createKbSubmitting" @click="handleCreateKb">
               {{ createKbSubmitting ? '创建中...' : '确认创建' }}
             </button>
           </div>
@@ -1321,44 +1348,6 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 切片列表弹窗 -->
-      <el-dialog
-        v-model="chunksDialogVisible"
-        :title="`文档切片列表 - ${chunksFileName}`"
-        width="75%"
-        class="fixed-chunk-dialog"
-        append-to-body
-        align-center
-      >
-        <div class="chunk-grid-container" v-loading="chunksLoading">
-          <el-empty v-if="!chunksLoading && chunksText.length === 0" description="暂无切片数据" />
-          <div v-else class="chunk-grid">
-            <div v-for="(chunk, index) in chunksText" :key="index" class="chunk-card">
-              <div class="chunk-card-head">
-                <span class="fragment-title">片段 {{ index + 1 }}</span>
-                <span class="chunk-meta">{{ chunk?.length ?? 0 }} 个字符</span>
-              </div>
-              <div class="chunk-body">{{ chunk }}</div>
-              <button type="button" class="chunk-view-btn" @click="openSingleChunk(chunk, index)">查看详情</button>
-            </div>
-          </div>
-        </div>
-        <template #footer>
-          <div class="dialog-footer">
-            <button type="button" class="btn-secondary" @click="chunksDialogVisible = false">关闭列表</button>
-          </div>
-        </template>
-      </el-dialog>
-
-      <!-- 单个切片详情弹窗 -->
-      <el-dialog v-model="showSingleChunkModal" :title="`片段 ${activeChunkIndex} 详情`" width="600px" append-to-body align-center>
-        <div class="single-chunk-content">{{ activeChunkContent }}</div>
-        <template #footer>
-          <div class="dialog-footer">
-            <button type="button" class="btn-secondary" @click="showSingleChunkModal = false">关闭</button>
-          </div>
-        </template>
-      </el-dialog>
     </div>
   </DefaultLayout>
 </template>
@@ -1813,11 +1802,9 @@ onUnmounted(() => {
 }
 
 .kb-card-menu {
-  position: absolute;
-  top: 36px;
-  right: 0;
-  z-index: 20;
-  min-width: 112px;
+  position: fixed;
+  z-index: 2000;
+  min-width: 132px;
   padding: 6px;
   background: #FFFFFF;
   border: 1px solid var(--color-stone-200);
@@ -2227,14 +2214,12 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
-  font-weight: 600;
   flex-shrink: 0;
-  background: var(--color-stone-100);
-  color: var(--color-stone-600);
+  background: #EEF4FF;
+  color: #2563EB;
 
-  &.ft-audio { background: #F5F6F8; color: #B45309; }
-  &.ft-image { background: #F5F6F8; color: #1D4ED8; }
+  &.ft-audio { background: #FFF5E6; color: #D97706; }
+  &.ft-image { background: #ECFDF5; color: #059669; }
 }
 
 .file-info {
@@ -2678,12 +2663,12 @@ onUnmounted(() => {
 }
 
 .grant-user-list {
-  max-height: 170px;
+  max-height: 440px;
   overflow-y: auto;
   border: 1px solid var(--color-stone-200);
   border-radius: 12px;
   padding: 4px;
-  min-height: 96px;
+  min-height: 120px;
 }
 
 .grant-user-item {
@@ -2778,6 +2763,61 @@ onUnmounted(() => {
   &:disabled { opacity: 0.4; cursor: not-allowed; }
 }
 
+// 新建知识库：步骤指示器
+.step-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 24px 14px;
+}
+
+.step-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--color-stone-100);
+  color: var(--color-stone-400);
+  flex-shrink: 0;
+  transition: all 0.2s;
+
+  &.active {
+    background: var(--color-stone-900);
+    color: #FFFFFF;
+  }
+
+  &.done {
+    background: #E8F0FE;
+    color: #2F62C9;
+  }
+}
+
+.step-label {
+  font-size: 13px;
+  color: var(--color-stone-400);
+  white-space: nowrap;
+
+  &.active {
+    color: var(--color-stone-800);
+    font-weight: 600;
+  }
+}
+
+.step-line {
+  flex: 1;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--color-stone-200);
+
+  &.done {
+    background: #9DB7E8;
+  }
+}
+
 .grant-pagination-text {
   font-size: 12px;
   color: var(--color-stone-500);
@@ -2822,112 +2862,6 @@ onUnmounted(() => {
   font-size: 13px;
   color: var(--color-stone-400);
   line-height: 1.6;
-}
-
-.chunk-grid-container {
-  max-height: 70vh;
-  overflow-y: auto;
-  min-height: 320px;
-}
-
-.chunk-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 14px;
-  padding: 6px 0;
-}
-
-.chunk-card {
-  background: #FFFFFF;
-  border: 1px solid var(--color-stone-200);
-  border-radius: var(--radius-lg);
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  transition: all 0.2s;
-
-  &:hover {
-    border-color: var(--color-stone-300);
-    box-shadow: var(--shadow-md);
-  }
-}
-
-.chunk-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-
-.fragment-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-}
-
-.chunk-meta {
-  font-size: 13px;
-  color: var(--color-stone-400);
-}
-
-.chunk-body {
-  flex: 1;
-  font-size: 14px;
-  line-height: 1.6;
-  color: var(--color-stone-700);
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 5;
-  -webkit-box-orient: vertical;
-  white-space: pre-wrap;
-  word-break: break-all;
-  background: var(--color-stone-50);
-  padding: 10px 12px;
-  border-radius: 10px;
-  margin-bottom: 10px;
-  min-height: 80px;
-}
-
-.chunk-view-btn {
-  width: 100%;
-  padding: 8px;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 9px;
-  background: #FFFFFF;
-  color: var(--color-stone-700);
-  font-size: 14px;
-  font-weight: 500;
-  font-family: var(--font-body);
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &:hover {
-    background: var(--color-stone-100);
-    color: var(--color-stone-900);
-  }
-}
-
-.single-chunk-content {
-  max-height: 60vh;
-  overflow-y: auto;
-  font-size: 15px;
-  line-height: 1.8;
-  color: var(--color-stone-800);
-  white-space: pre-wrap;
-  word-break: break-all;
-  padding: 16px;
-  background: var(--color-stone-50);
-  border-radius: 10px;
-  border: 1px solid var(--color-stone-200);
-}
-
-.dialog-footer {
-  display: flex;
-  justify-content: center;
-}
-
-:deep(.el-dialog) {
-  border-radius: 18px;
 }
 
 // ============================================================
@@ -3060,10 +2994,6 @@ onUnmounted(() => {
   .file-actions {
     width: 100%;
     justify-content: flex-end;
-  }
-
-  .chunk-grid {
-    grid-template-columns: 1fr;
   }
 
   .selection-bar {

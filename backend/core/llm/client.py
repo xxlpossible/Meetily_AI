@@ -31,10 +31,10 @@ class LLMService:
             for i in range(0, len(chat_history), 2):
                 if i < len(chat_history):
                     user_msg = chat_history[i]
-                    history_str += f"助手: {user_msg}\n"
+                    history_str += f"用户: {user_msg}\n"
                 if i + 1 < len(chat_history):
                     assistant_msg = chat_history[i + 1]
-                    history_str += f"用户: {assistant_msg}\n"
+                    history_str += f"助手: {assistant_msg}\n"
             history_str += "\n"
 
         user_content = (

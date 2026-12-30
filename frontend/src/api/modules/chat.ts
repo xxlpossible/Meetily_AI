@@ -88,10 +88,17 @@ export const chatApi = {
   // ==================== 临时对话（SSE）====================
 
   /**
-   * 会中临时对话（SSE 流式）
-   * 使用 fetch + ReadableStream 消费 SSE，因为需要 POST 请求体
+   * 会中临时对话（流式）
+   * 后端返回 NDJSON（{"delta": "..."} / {"event":"done"}），需要 POST 请求体
+   * knowledgeIds 可选：选择的知识库 ID 列表（后端检索增强）
    */
-  async tempQuestion(text: string, question: string, history: any[] = []): Promise<ReadableStream<Uint8Array>> {
+  async tempQuestion(
+    text: string,
+    question: string,
+    history: string[] = [],
+    signal?: AbortSignal,
+    knowledgeIds: string[] = [],
+  ): Promise<ReadableStream<Uint8Array>> {
     const token = localStorage.getItem('access_token')
     const resp = await fetch('/api/v1/chat/temp/question', {
       method: 'POST',
@@ -99,7 +106,13 @@ export const chatApi = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ text, question, history }),
+      body: JSON.stringify({
+        text,
+        question,
+        history,
+        knowledge_ids: knowledgeIds,
+      }),
+      signal,
     })
     if (!resp.ok || !resp.body) {
       throw new Error(`临时对话请求失败: ${resp.status}`)

@@ -9,11 +9,13 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 import { meetingApi } from '@/api'
+import { useMeetingStore } from '@/stores'
 import type { MeetingItem, MeetingStatusItem } from '@/api/types'
 import { MeetingStatus } from '@/api/types'
 import mascotUrl from '@/assets/mascot.png'
 
 const router = useRouter()
+const meetingStore = useMeetingStore()
 
 // ---- 列表状态 ----
 const loading = ref(false)
@@ -256,6 +258,7 @@ function handleCardClick(m: MeetingItem) {
   }
   const type = getStatusType(m)
   if (type === 'active') {
+    meetingStore.recordRecentMeeting(m.id, m.meeting_name)
     router.push(`/meeting/room/${m.id}`)
     return
   }
@@ -267,6 +270,7 @@ function handleCardClick(m: MeetingItem) {
     ElMessage.error('会议解析出错，无法查看详情')
     return
   }
+  meetingStore.recordRecentMeeting(m.id, m.meeting_name)
   router.push(`/meeting/detail/${m.id}`)
 }
 
@@ -377,6 +381,7 @@ async function confirmRename() {
     renameDialogVisible.value = false
     const target = meetingList.value.find((m) => m.id === renameTarget.value!.id)
     if (target) target.meeting_name = name
+    meetingStore.renameRecentMeeting(renameTarget.value.id, name)
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || e.message || '重命名失败')
   } finally {
@@ -406,6 +411,7 @@ async function confirmDelete() {
   for (const m of targets) {
     try {
       await meetingApi.deleteMeeting(m.id)
+      meetingStore.removeRecentMeeting(m.id)
       success++
     } catch (e: any) {
       lastError = e?.response?.data?.detail || e.message || '删除失败'
@@ -490,6 +496,7 @@ async function handleCreateConfirm() {
     const data = await meetingApi.create(createMeetingName.value.trim() || undefined, createNeedSummary.value)
     createDialogVisible.value = false
     ElMessage.success('会议已创建')
+    meetingStore.recordRecentMeeting(data.meeting_id, data.meeting_name)
     router.push(`/meeting/room/${data.meeting_id}`)
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || e.message || '创建会议失败')

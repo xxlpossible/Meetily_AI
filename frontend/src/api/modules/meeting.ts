@@ -160,4 +160,16 @@ export const meetingApi = {
     if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
   },
+
+  /**
+   * 保存会议手写笔记
+   * 后端 PUT /meeting/{meeting_id}/note
+   */
+  async updateNote(meetingId: string, note: string): Promise<{ note: string }> {
+    const resp = await request.put<ApiResponse<{ note: string }>>(`/meeting/${meetingId}/note`, {
+      note,
+    })
+    if (resp.data.status_code === 200) return resp.data.data
+    throw new Error(resp.data.status_message)
+  },
 }

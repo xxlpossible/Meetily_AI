@@ -1,12 +1,16 @@
 <script setup lang="ts">
-// 默认布局：左侧用户中心卡片 + 功能导航 / 右侧显示内容；移动端使用底部 Tab
+// 默认布局：左侧用户中心卡片 + 功能导航 + 最近会议 / 右侧显示内容；移动端使用底部 Tab
 import { ref, computed } from 'vue'
-import { useAuthStore } from '@/stores'
+import { useAuthStore, useMeetingStore } from '@/stores'
 import { useRouter, useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { meetingApi } from '@/api'
+import { MeetingStatus } from '@/api/types'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 const auth = useAuthStore()
+const meetingStore = useMeetingStore()
 const router = useRouter()
 const route = useRoute()
 
@@ -25,6 +29,7 @@ const tabItems = [
 ]
 
 const showLogoutConfirm = ref(false)
+const recentNavigatingId = ref<string | null>(null)
 
 const displayPhone = computed(() => auth.phoneMasked || '未绑定手机号')
 
@@ -33,7 +38,18 @@ const activeNav = computed(() => {
   if (name.startsWith('knowledge')) return 'knowledge'
   if (name.startsWith('chat')) return 'chat'
   if (name.startsWith('profile')) return 'profile'
+  // 会议详情 / 会议室：高亮由左侧「最近会议」标签体现，功能导航不选中
+  if (name === 'meeting-room' || name === 'meeting-detail') return ''
   return 'dashboard'
+})
+
+// 当前路由对应的会议 ID（用于高亮最近会议标签）
+const activeMeetingId = computed(() => {
+  const name = route.name?.toString() || ''
+  if (name === 'meeting-room' || name === 'meeting-detail') {
+    return route.params.meetingId?.toString() || ''
+  }
+  return ''
 })
 
 function handleLogout() {
@@ -43,6 +59,7 @@ function handleLogout() {
 function confirmLogout() {
   showLogoutConfirm.value = false
   auth.logout()
+  meetingStore.clearRecentMeetings()
   router.push('/login')
 }
 
@@ -52,6 +69,31 @@ function handleNavClick(item: { name: string }) {
 
 function handleTabClick(item: { name: string }) {
   router.push({ name: item.name })
+}
+
+/** 点击最近会议快捷入口：进行中回到会议室，其余进入会议详情 */
+async function openRecentMeeting(meetingId: string) {
+  if (recentNavigatingId.value) return
+  recentNavigatingId.value = meetingId
+  try {
+    let target = `/meeting/detail/${meetingId}`
+    try {
+      const list = await meetingApi.getStatus([meetingId])
+      const item = list.find((s) => s.meeting_id === meetingId)
+      if (item && item.status === MeetingStatus.ACTIVE) {
+        target = `/meeting/room/${meetingId}`
+      }
+    } catch {
+      // 状态查询失败时回退到详情页
+    }
+    if (route.path !== target) {
+      await router.push(target)
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.message || '打开会议失败')
+  } finally {
+    recentNavigatingId.value = null
+  }
 }
 </script>
 
@@ -81,6 +123,24 @@ function handleTabClick(item: { name: string }) {
         >
           <el-icon :size="18"><component :is="item.icon" /></el-icon>
           <span>{{ item.label }}</span>
+        </button>
+      </nav>
+
+      <!-- 最近会议快捷入口 -->
+      <nav v-if="meetingStore.recentMeetings.length > 0" class="recent-nav">
+        <div class="side-nav-label">最近会议</div>
+        <button
+          v-for="m in meetingStore.recentMeetings"
+          :key="m.id"
+          type="button"
+          class="recent-meeting-btn"
+          :class="{ active: activeMeetingId === m.id }"
+          :title="m.name"
+          :disabled="recentNavigatingId === m.id"
+          @click="openRecentMeeting(m.id)"
+        >
+          <el-icon :size="16"><Headset /></el-icon>
+          <span class="recent-meeting-name">{{ m.name }}</span>
         </button>
       </nav>
 
@@ -139,26 +199,27 @@ function handleTabClick(item: { name: string }) {
 }
 
 // ============================================================
-// 左侧区块
+// 左侧区块（收窄宽度）
 // ============================================================
 .left-rail {
-  width: 240px;
+  width: 200px;
   flex-shrink: 0;
   background: transparent;
   border-right: none;
   display: flex;
   flex-direction: column;
-  padding: 10px 10px 12px 14px;
+  padding: 10px 8px 12px 12px;
   height: 100%;
   box-sizing: border-box;
   overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .user-card {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 12px;
+  gap: 8px;
+  padding: 10px 8px 10px 10px;
   border-radius: 16px;
   background: #F2F3F5;
   border: 1px solid #E1E4E7;
@@ -176,8 +237,8 @@ function handleTabClick(item: { name: string }) {
 }
 
 .user-avatar-wrap {
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   overflow: hidden;
   flex-shrink: 0;
@@ -233,20 +294,20 @@ function handleTabClick(item: { name: string }) {
   font-weight: 600;
   color: var(--color-stone-400);
   letter-spacing: 0.06em;
-  padding: 0 12px 6px;
+  padding: 0 10px 6px;
 }
 
 .side-nav-btn {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
-  padding: 11px 18px;
+  padding: 10px 14px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
   color: var(--color-stone-500);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 500;
   font-family: var(--font-body);
   cursor: pointer;
@@ -264,6 +325,76 @@ function handleTabClick(item: { name: string }) {
     color: var(--color-stone-900);
     font-weight: 600;
   }
+}
+
+// ============================================================
+// 最近会议快捷入口
+// ============================================================
+.recent-nav {
+  margin-top: 18px;
+  min-height: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+
+  .side-nav-label {
+    padding-bottom: 2px;
+  }
+}
+
+.recent-meeting-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-stone-500);
+  font-size: 13px;
+  font-weight: 500;
+  font-family: var(--font-body);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--transition-fast), color var(--transition-fast);
+
+  .el-icon {
+    flex-shrink: 0;
+    color: var(--color-stone-400);
+  }
+
+  &:hover:not(:disabled) {
+    background: #E0E3E6;
+    color: var(--color-stone-800);
+
+    .el-icon { color: var(--color-stone-600); }
+  }
+
+  &.active {
+    background: #DADEE2;
+    color: var(--color-stone-900);
+    font-weight: 600;
+
+    .el-icon { color: var(--color-stone-800); }
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+}
+
+.recent-meeting-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .side-bottom {
@@ -361,7 +492,7 @@ function handleTabClick(item: { name: string }) {
 
 @include respond-to(md) {
   .left-rail {
-    width: 210px;
+    width: 180px;
   }
 }
 </style>

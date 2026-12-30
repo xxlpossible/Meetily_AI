@@ -27,13 +27,37 @@ const inputTextareaRef = ref<HTMLTextAreaElement>()
 // ===== 上下文选择（会议 / 知识库） =====
 const selectedMeetingIds = ref<string[]>([])
 const selectedKnowledgeIds = ref<string[]>([])
-const contextPanelOpen = ref(false)
+const contextModalOpen = ref(false)
 const contextTab = ref<'meeting' | 'knowledge'>('meeting')
 const contextSearch = ref('')
 
+// 弹窗内草稿选择：点击"确定"后才写回已选上下文，取消则丢弃本次改动
+const draftMeetingIds = ref<string[]>([])
+const draftKnowledgeIds = ref<string[]>([])
+const draftContextCount = computed(
+  () => draftMeetingIds.value.length + draftKnowledgeIds.value.length
+)
+
+// 弹窗内列表分页（每页 8 条，两个列表各自独立分页）
+const CONTEXT_PAGE_SIZE = 8
 const meetingOptions = ref<MeetingItem[]>([])
 const knowledgeOptions = ref<KnowledgeItem[]>([])
+const meetingOptionsTotal = ref(0)
+const knowledgeOptionsTotal = ref(0)
+const meetingContextPage = ref(1)
+const knowledgeContextPage = ref(1)
 const optionsLoading = ref(false)
+
+const meetingContextPages = computed(() =>
+  Math.max(1, Math.ceil(meetingOptionsTotal.value / CONTEXT_PAGE_SIZE))
+)
+const knowledgeContextPages = computed(() =>
+  Math.max(1, Math.ceil(knowledgeOptionsTotal.value / CONTEXT_PAGE_SIZE))
+)
+
+// 已选项的展示信息缓存（跨分页/搜索仍能显示已选标签）
+const meetingMetaMap = ref<Record<string, MeetingItem>>({})
+const knowledgeMetaMap = ref<Record<string, KnowledgeItem>>({})
 
 const hasContext = computed(
   () => selectedMeetingIds.value.length > 0 || selectedKnowledgeIds.value.length > 0
@@ -43,10 +67,14 @@ const contextCount = computed(
 )
 
 const selectedMeetings = computed(() =>
-  meetingOptions.value.filter((m) => selectedMeetingIds.value.includes(m.id))
+  selectedMeetingIds.value
+    .map((id) => meetingMetaMap.value[id])
+    .filter((m): m is MeetingItem => !!m)
 )
 const selectedKnowledge = computed(() =>
-  knowledgeOptions.value.filter((k) => selectedKnowledgeIds.value.includes(k.id))
+  selectedKnowledgeIds.value
+    .map((id) => knowledgeMetaMap.value[id])
+    .filter((k): k is KnowledgeItem => !!k)
 )
 
 // ===== 历史会话抽屉 =====
@@ -71,37 +99,139 @@ const canSend = computed(
 async function loadContextOptions() {
   optionsLoading.value = true
   try {
+    const keyword = contextSearch.value.trim() || undefined
     const [meetings, kbs] = await Promise.all([
-      meetingApi.list(1, 50, contextSearch.value.trim() || undefined, MeetingStatus.FINISH),
-      knowledgeApi.list(1, 50, contextSearch.value.trim() || undefined),
+      meetingApi.list(meetingContextPage.value, CONTEXT_PAGE_SIZE, keyword, MeetingStatus.FINISH),
+      knowledgeApi.list(knowledgeContextPage.value, CONTEXT_PAGE_SIZE, keyword),
     ])
     meetingOptions.value = meetings.data || []
     knowledgeOptions.value = kbs.items || []
+    meetingOptionsTotal.value = meetings.total || 0
+    knowledgeOptionsTotal.value = kbs.total || 0
+    meetingOptions.value.forEach((m) => {
+      if (selectedMeetingIds.value.includes(m.id) || draftMeetingIds.value.includes(m.id)) {
+        meetingMetaMap.value[m.id] = m
+      }
+    })
+    knowledgeOptions.value.forEach((k) => {
+      if (selectedKnowledgeIds.value.includes(k.id) || draftKnowledgeIds.value.includes(k.id)) {
+        knowledgeMetaMap.value[k.id] = k
+      }
+    })
   } catch {
     meetingOptions.value = []
     knowledgeOptions.value = []
+    meetingOptionsTotal.value = 0
+    knowledgeOptionsTotal.value = 0
   } finally {
     optionsLoading.value = false
   }
 }
 
-function toggleContextPanel() {
-  contextPanelOpen.value = !contextPanelOpen.value
-  if (contextPanelOpen.value) {
-    loadContextOptions()
+function resetContextPages() {
+  meetingContextPage.value = 1
+  knowledgeContextPage.value = 1
+}
+
+function handleContextSearch() {
+  resetContextPages()
+  loadContextOptions()
+}
+
+function handleMeetingContextPageChange(page: number) {
+  if (page < 1 || page > meetingContextPages.value) return
+  meetingContextPage.value = page
+  loadContextOptions()
+}
+
+function handleKnowledgeContextPageChange(page: number) {
+  if (page < 1 || page > knowledgeContextPages.value) return
+  knowledgeContextPage.value = page
+  loadContextOptions()
+}
+
+function switchContextTab(tab: 'meeting' | 'knowledge') {
+  if (contextTab.value === tab) return
+  contextTab.value = tab
+  // 切换 Tab 时重置搜索与页码，保持两个列表分页状态干净
+  contextSearch.value = ''
+  resetContextPages()
+  loadContextOptions()
+}
+
+function openContextModal() {
+  draftMeetingIds.value = [...selectedMeetingIds.value]
+  draftKnowledgeIds.value = [...selectedKnowledgeIds.value]
+  contextSearch.value = ''
+  resetContextPages()
+  contextTab.value = 'meeting'
+  contextModalOpen.value = true
+  loadContextOptions()
+}
+
+function closeContextModal() {
+  contextModalOpen.value = false
+}
+
+function confirmContextSelection() {
+  selectedMeetingIds.value = [...draftMeetingIds.value]
+  selectedKnowledgeIds.value = [...draftKnowledgeIds.value]
+  // 清理已移除的选项缓存
+  const mMap: Record<string, MeetingItem> = {}
+  for (const id of selectedMeetingIds.value) {
+    const cached = meetingMetaMap.value[id]
+    if (cached) mMap[id] = cached
+  }
+  meetingMetaMap.value = mMap
+  const kMap: Record<string, KnowledgeItem> = {}
+  for (const id of selectedKnowledgeIds.value) {
+    const cached = knowledgeMetaMap.value[id]
+    if (cached) kMap[id] = cached
+  }
+  knowledgeMetaMap.value = kMap
+  contextModalOpen.value = false
+}
+
+function toggleDraftMeeting(id: string) {
+  const idx = draftMeetingIds.value.indexOf(id)
+  if (idx === -1) {
+    draftMeetingIds.value.push(id)
+    const found = meetingOptions.value.find((m) => m.id === id)
+    if (found) meetingMetaMap.value[id] = found
+  } else {
+    draftMeetingIds.value.splice(idx, 1)
   }
 }
 
-function toggleMeetingSelection(id: string) {
-  const idx = selectedMeetingIds.value.indexOf(id)
-  if (idx === -1) selectedMeetingIds.value.push(id)
-  else selectedMeetingIds.value.splice(idx, 1)
+function toggleDraftKnowledge(id: string) {
+  const idx = draftKnowledgeIds.value.indexOf(id)
+  if (idx === -1) {
+    draftKnowledgeIds.value.push(id)
+    const found = knowledgeOptions.value.find((k) => k.id === id)
+    if (found) knowledgeMetaMap.value[id] = found
+  } else {
+    draftKnowledgeIds.value.splice(idx, 1)
+  }
 }
 
-function toggleKnowledgeSelection(id: string) {
-  const idx = selectedKnowledgeIds.value.indexOf(id)
-  if (idx === -1) selectedKnowledgeIds.value.push(id)
-  else selectedKnowledgeIds.value.splice(idx, 1)
+// ===== 展示格式化 =====
+function formatMeetingTime(time: string | null | undefined): string {
+  if (!time) return '--'
+  return time.length > 16 ? time.slice(0, 16) : time
+}
+
+function formatMeetingDuration(seconds?: number | null): string {
+  if (seconds === null || seconds === undefined) return '--:--:--'
+  const total = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(h)}:${pad(m)}:${pad(s)}`
+}
+
+function getMeetingSourceLabel(m: MeetingItem): string {
+  return m.source === 'upload' ? '上传文件' : '实时会议'
 }
 
 function removeContext(kind: 'meeting' | 'knowledge', id: string) {
@@ -112,9 +242,16 @@ function removeContext(kind: 'meeting' | 'knowledge', id: string) {
   }
 }
 
-function closeContextPanel() {
-  contextPanelOpen.value = false
+function handleContextKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && contextModalOpen.value) {
+    contextModalOpen.value = false
+  }
 }
+
+watch(contextModalOpen, (val) => {
+  if (val) document.addEventListener('keydown', handleContextKeydown)
+  else document.removeEventListener('keydown', handleContextKeydown)
+})
 
 // ===== 会话列表操作 =====
 async function loadSessions() {
@@ -128,6 +265,28 @@ async function selectSession(session: ChatSession) {
   selectedKnowledgeIds.value = [...(session.knowledge_ids || [])]
   historyOpen.value = false
   await chatStore.loadHistory(session.session_id)
+  // 拉取已选会议的展示信息（分页接口单页仅 10 条，需按 id 补全标签名称与时长）
+  const missingMeetingIds = selectedMeetingIds.value.filter((id) => !meetingMetaMap.value[id])
+  await Promise.all(
+    missingMeetingIds.map(async (id) => {
+      try {
+        const result = await meetingApi.getResult(id)
+        if (result.meeting_name) {
+          meetingMetaMap.value[id] = {
+            id,
+            meeting_name: result.meeting_name,
+            host_user_id: 0,
+            status: MeetingStatus.FINISH,
+            task_id: result.task_id,
+            need_summary: result.need_summary,
+            create_time: result.create_time,
+          } as MeetingItem
+        }
+      } catch {
+        // 单个会议补全失败不影响会话加载
+      }
+    })
+  )
 }
 
 // ===== 删除会话 =====
@@ -163,7 +322,7 @@ function startNewChat() {
   chatStore.clearSelection()
   selectedMeetingIds.value = []
   selectedKnowledgeIds.value = []
-  contextPanelOpen.value = false
+  contextModalOpen.value = false
   historyOpen.value = false
   inputText.value = ''
   nextTick(() => inputTextareaRef.value?.focus())
@@ -171,7 +330,7 @@ function startNewChat() {
 
 function openHistory() {
   historyOpen.value = !historyOpen.value
-  contextPanelOpen.value = false
+  contextModalOpen.value = false
   if (historyOpen.value) loadSessions()
 }
 
@@ -185,7 +344,7 @@ async function handleSendMessage() {
 
   if (!hasContext.value) {
     ElMessage.warning('请先选择会议或知识库')
-    contextPanelOpen.value = true
+    openContextModal()
     return
   }
 
@@ -226,7 +385,7 @@ async function handleSendMessage() {
 function handleQuickQuestion(question: string) {
   if (!hasContext.value) {
     ElMessage.warning('请先选择会议或知识库')
-    contextPanelOpen.value = true
+    openContextModal()
     return
   }
   inputText.value = question
@@ -253,21 +412,12 @@ watch(() => {
   scrollToBottom()
 })
 
-function onDocClick(e: MouseEvent) {
-  const target = e.target as HTMLElement | null
-  if (!target) return
-  if (target.closest('.context-popover') || target.closest('.input-context-btn')) return
-  if (contextPanelOpen.value) contextPanelOpen.value = false
-}
-
 onMounted(async () => {
   await loadSessions()
-  loadContextOptions()
-  document.addEventListener('click', onDocClick)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', onDocClick)
+  document.removeEventListener('keydown', handleContextKeydown)
 })
 </script>
 
@@ -385,107 +535,20 @@ onUnmounted(() => {
             @keydown.enter.exact.prevent="handleSendMessage"
           />
           <div class="input-actions">
-            <div class="context-select-wrap">
-              <button
-                type="button"
-                class="input-context-btn"
-                :class="{ active: contextPanelOpen, selected: hasContext }"
-                :title="'选择会议和知识库' + (hasContext ? `（已选 ${contextCount} 项）` : '')"
-                @click.stop="toggleContextPanel"
-              >
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-                  <circle cx="17.5" cy="16.5" r="4.2" fill="#FFFFFF" stroke="currentColor" stroke-width="1.9" />
-                  <path d="M17.5 14.4v4.2M15.4 16.5h4.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
-                </svg>
-                <span v-if="hasContext" class="context-badge">{{ contextCount }}</span>
-              </button>
-
-              <div v-if="contextPanelOpen" class="context-popover" @click.stop>
-                <div class="popover-header">
-                  <div class="popover-tabs">
-                    <button
-                      type="button"
-                      class="popover-tab"
-                      :class="{ active: contextTab === 'meeting' }"
-                      @click="contextTab = 'meeting'"
-                    >
-                      会议
-                      <span v-if="selectedMeetingIds.length" class="tab-count">{{ selectedMeetingIds.length }}</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="popover-tab"
-                      :class="{ active: contextTab === 'knowledge' }"
-                      @click="contextTab = 'knowledge'"
-                    >
-                      知识库
-                      <span v-if="selectedKnowledgeIds.length" class="tab-count">{{ selectedKnowledgeIds.length }}</span>
-                    </button>
-                  </div>
-                  <input
-                    v-model="contextSearch"
-                    type="text"
-                    class="popover-search"
-                    placeholder="搜索名称..."
-                    @keyup.enter="loadContextOptions"
-                  />
-                </div>
-
-                <div class="popover-body">
-                  <div v-if="optionsLoading" class="popover-empty">加载中...</div>
-                  <template v-else-if="contextTab === 'meeting'">
-                    <div v-if="meetingOptions.length === 0" class="popover-empty">暂无可选的会议</div>
-                    <button
-                      v-for="m in meetingOptions"
-                      :key="m.id"
-                      type="button"
-                      class="option-row"
-                      :class="{ selected: selectedMeetingIds.includes(m.id) }"
-                      @click="toggleMeetingSelection(m.id)"
-                    >
-                      <span class="option-check" :class="{ checked: selectedMeetingIds.includes(m.id) }">
-                        <svg v-if="selectedMeetingIds.includes(m.id)" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2">
-                          <polyline points="20 6 9 17 4 12" />
-                        </svg>
-                      </span>
-                      <span class="option-info">
-                        <span class="option-name">{{ m.meeting_name || '未命名会议' }}</span>
-                        <span class="option-meta">{{ (m.create_time || '').slice(0, 16) || '--' }}</span>
-                      </span>
-                    </button>
-                  </template>
-                  <template v-else>
-                    <div v-if="knowledgeOptions.length === 0" class="popover-empty">暂无可选的知识库</div>
-                    <button
-                      v-for="k in knowledgeOptions"
-                      :key="k.id"
-                      type="button"
-                      class="option-row"
-                      :class="{ selected: selectedKnowledgeIds.includes(k.id) }"
-                      @click="toggleKnowledgeSelection(k.id)"
-                    >
-                      <span class="option-check" :class="{ checked: selectedKnowledgeIds.includes(k.id) }">
-                        <svg v-if="selectedKnowledgeIds.includes(k.id)" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2">
-                          <polyline points="20 6 9 17 4 12" />
-                        </svg>
-                      </span>
-                      <span class="option-info">
-                        <span class="option-name">{{ k.name }}</span>
-                        <span class="option-meta">{{ k.file_count ?? 0 }} 个文件</span>
-                      </span>
-                    </button>
-                  </template>
-                </div>
-
-                <div class="popover-footer">
-                  <span class="popover-tip">
-                    {{ hasContext ? `已选 ${contextCount} 项` : '请至少选择一个会议或知识库' }}
-                  </span>
-                  <button type="button" class="popover-confirm-btn" @click="closeContextPanel">完成</button>
-                </div>
-              </div>
-            </div>
+            <button
+              type="button"
+              class="input-context-btn"
+              :class="{ active: contextModalOpen, selected: hasContext }"
+              :title="'选择会议和知识库' + (hasContext ? `（已选 ${contextCount} 项）` : '')"
+              @click="openContextModal"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+                <circle cx="17.5" cy="16.5" r="4.2" fill="#FFFFFF" stroke="currentColor" stroke-width="1.9" />
+                <path d="M17.5 14.4v4.2M15.4 16.5h4.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              </svg>
+              <span v-if="hasContext" class="context-badge">{{ contextCount }}</span>
+            </button>
 
             <button
               type="button"
@@ -554,6 +617,189 @@ onUnmounted(() => {
         </aside>
       </Transition>
     </div>
+
+    <!-- ========== 选择会议和知识库弹窗（居中浮动） ========== -->
+    <Teleport to="body">
+      <div v-if="contextModalOpen" class="context-modal-overlay" @click.self="closeContextModal">
+        <div class="context-modal">
+          <div class="context-modal-header">
+            <h2 class="context-modal-title">选择会议与知识库</h2>
+            <button type="button" class="context-modal-close" title="关闭" @click="closeContextModal">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="context-modal-toolbar">
+            <div class="context-modal-tabs">
+              <button
+                type="button"
+                class="context-modal-tab"
+                :class="{ active: contextTab === 'meeting' }"
+                @click="switchContextTab('meeting')"
+              >
+                会议
+                <span v-if="draftMeetingIds.length" class="tab-count">{{ draftMeetingIds.length }}</span>
+              </button>
+              <button
+                type="button"
+                class="context-modal-tab"
+                :class="{ active: contextTab === 'knowledge' }"
+                @click="switchContextTab('knowledge')"
+              >
+                知识库
+                <span v-if="draftKnowledgeIds.length" class="tab-count">{{ draftKnowledgeIds.length }}</span>
+              </button>
+            </div>
+
+            <div class="context-modal-search">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+              <input
+                v-model="contextSearch"
+                type="text"
+                placeholder="搜索名称..."
+                @keyup.enter="handleContextSearch"
+              />
+            </div>
+          </div>
+
+          <div class="context-modal-body">
+            <div v-if="optionsLoading && ((contextTab === 'meeting' && meetingOptions.length === 0) || (contextTab === 'knowledge' && knowledgeOptions.length === 0))" class="context-modal-empty">加载中...</div>
+            <template v-else-if="contextTab === 'meeting'">
+              <div v-if="meetingOptions.length === 0" class="context-modal-empty">暂无可选的会议</div>
+              <template v-else>
+                <div :class="{ 'context-list-fetching': optionsLoading }">
+                  <div class="context-table-head">
+                    <span></span>
+                    <span>名称</span>
+                    <span>创建时间</span>
+                    <span>时长</span>
+                    <span>来源</span>
+                  </div>
+                  <button
+                    v-for="m in meetingOptions"
+                    :key="m.id"
+                    type="button"
+                    class="context-table-row"
+                    :class="{ selected: draftMeetingIds.includes(m.id) }"
+                    @click="toggleDraftMeeting(m.id)"
+                  >
+                    <span class="context-row-check" :class="{ checked: draftMeetingIds.includes(m.id) }">
+                      <svg v-if="draftMeetingIds.includes(m.id)" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2">
+                        <polyline points="20 6 9 17 4 12" />
+                      </svg>
+                    </span>
+                    <span class="context-row-name" :title="m.meeting_name || '未命名会议'">
+                      {{ m.meeting_name || '未命名会议' }}
+                    </span>
+                    <span class="context-row-meta">{{ formatMeetingTime(m.create_time) }}</span>
+                    <span class="context-row-meta">{{ formatMeetingDuration(m.duration_seconds) }}</span>
+                    <span class="context-row-meta">{{ getMeetingSourceLabel(m) }}</span>
+                  </button>
+                </div>
+                <div v-if="meetingContextPages > 1" class="context-pagination">
+                  <button
+                    type="button"
+                    class="context-pagination-btn"
+                    :disabled="meetingContextPage <= 1 || optionsLoading"
+                    @click="handleMeetingContextPageChange(meetingContextPage - 1)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                      <path d="M15 18l-6-6 6-6" />
+                    </svg>
+                  </button>
+                  <span class="context-pagination-text">{{ meetingContextPage }} / {{ meetingContextPages }}</span>
+                  <button
+                    type="button"
+                    class="context-pagination-btn"
+                    :disabled="meetingContextPage >= meetingContextPages || optionsLoading"
+                    @click="handleMeetingContextPageChange(meetingContextPage + 1)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                      <path d="M9 18l6-6-6-6" />
+                    </svg>
+                  </button>
+                </div>
+              </template>
+            </template>
+            <template v-else>
+              <div v-if="knowledgeOptions.length === 0" class="context-modal-empty">暂无可选的知识库</div>
+              <template v-else>
+                <div :class="{ 'context-list-fetching': optionsLoading }">
+                  <div class="context-table-head context-table-head-kb">
+                    <span></span>
+                    <span>名称</span>
+                    <span>创建时间</span>
+                    <span>文件数</span>
+                  </div>
+                  <button
+                    v-for="k in knowledgeOptions"
+                    :key="k.id"
+                    type="button"
+                    class="context-table-row context-table-row-kb"
+                    :class="{ selected: draftKnowledgeIds.includes(k.id) }"
+                    @click="toggleDraftKnowledge(k.id)"
+                  >
+                    <span class="context-row-check" :class="{ checked: draftKnowledgeIds.includes(k.id) }">
+                      <svg v-if="draftKnowledgeIds.includes(k.id)" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2">
+                        <polyline points="20 6 9 17 4 12" />
+                      </svg>
+                    </span>
+                    <span class="context-row-name" :title="k.name">{{ k.name }}</span>
+                    <span class="context-row-meta">{{ formatMeetingTime(k.create_time) }}</span>
+                    <span class="context-row-meta">{{ k.file_count ?? 0 }} 个文件</span>
+                  </button>
+                </div>
+                <div v-if="knowledgeContextPages > 1" class="context-pagination">
+                  <button
+                    type="button"
+                    class="context-pagination-btn"
+                    :disabled="knowledgeContextPage <= 1 || optionsLoading"
+                    @click="handleKnowledgeContextPageChange(knowledgeContextPage - 1)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                      <path d="M15 18l-6-6 6-6" />
+                    </svg>
+                  </button>
+                  <span class="context-pagination-text">{{ knowledgeContextPage }} / {{ knowledgeContextPages }}</span>
+                  <button
+                    type="button"
+                    class="context-pagination-btn"
+                    :disabled="knowledgeContextPage >= knowledgeContextPages || optionsLoading"
+                    @click="handleKnowledgeContextPageChange(knowledgeContextPage + 1)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                      <path d="M9 18l6-6-6-6" />
+                    </svg>
+                  </button>
+                </div>
+              </template>
+            </template>
+          </div>
+
+          <div class="context-modal-footer">
+            <span class="context-modal-tip">
+              {{ draftContextCount > 0 ? `已选 ${draftContextCount} 项` : '请至少选择一个会议或知识库' }}
+            </span>
+            <div class="context-modal-actions">
+              <button type="button" class="context-modal-btn cancel" @click="closeContextModal">取消</button>
+              <button
+                type="button"
+                class="context-modal-btn confirm"
+                :disabled="draftContextCount === 0"
+                @click="confirmContextSelection"
+              >
+                确定
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <ConfirmDialog
       :visible="showDeleteConfirmDialog"
@@ -967,10 +1213,6 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-.context-select-wrap {
-  position: relative;
-}
-
 .input-context-btn {
   position: relative;
   width: 38px;
@@ -1012,67 +1254,6 @@ onUnmounted(() => {
   text-align: center;
 }
 
-.context-popover {
-  position: absolute;
-  right: 0;
-  bottom: 50px;
-  width: 330px;
-  max-height: 420px;
-  background: #FFFFFF;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 16px;
-  box-shadow: var(--shadow-xl);
-  display: flex;
-  flex-direction: column;
-  z-index: 80;
-  overflow: hidden;
-  animation: popIn 0.16s ease-out;
-}
-
-@keyframes popIn {
-  from { opacity: 0; transform: translateY(8px) scale(0.98); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
-}
-
-.popover-header {
-  padding: 12px 14px 10px;
-  border-bottom: 1px solid var(--color-stone-100);
-}
-
-.popover-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 10px;
-  background: var(--color-stone-100);
-  margin-bottom: 10px;
-}
-
-.popover-tab {
-  flex: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 7px 0;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--color-stone-500);
-  font-size: 14px;
-  font-weight: 500;
-  font-family: var(--font-body);
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &.active {
-    background: #FFFFFF;
-    color: var(--color-stone-900);
-    font-weight: 600;
-    box-shadow: var(--shadow-sm);
-  }
-}
-
 .tab-count {
   min-width: 16px;
   height: 16px;
@@ -1085,57 +1266,204 @@ onUnmounted(() => {
   text-align: center;
 }
 
-.popover-search {
+// ============================================================
+// 选择文件弹窗（居中）
+// ============================================================
+.context-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(16, 18, 22, 0.42);
+  backdrop-filter: blur(3px);
+}
+
+.context-modal {
   width: 100%;
+  max-width: 760px;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  background: #FFFFFF;
+  border-radius: 20px;
+  box-shadow: var(--shadow-xl);
+  overflow: hidden;
+  animation: contextModalIn 0.2s ease-out;
+}
+
+@keyframes contextModalIn {
+  from { opacity: 0; transform: scale(0.96) translateY(8px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+.context-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 24px 12px;
+  flex-shrink: 0;
+}
+
+.context-modal-title {
+  font-family: var(--font-body);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--color-stone-800);
+}
+
+.context-modal-close {
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--color-stone-500);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s;
+
+  &:hover {
+    background: var(--color-stone-100);
+    color: var(--color-stone-800);
+  }
+}
+
+.context-modal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 24px 14px;
+  border-bottom: 1px solid var(--color-stone-100);
+  flex-shrink: 0;
+}
+
+.context-modal-tabs {
+  display: flex;
+  align-items: center;
+  gap: 32px;
+}
+
+.context-modal-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 4px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--color-stone-500);
+  font-size: 16px;
+  font-weight: 600;
+  font-family: var(--font-body);
+  cursor: pointer;
+  transition: all 0.15s;
+
+  &:hover { color: var(--color-stone-800); }
+
+  &.active {
+    color: #2563EB;
+    border-bottom-color: #2563EB;
+  }
+}
+
+.context-modal-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 220px;
   padding: 8px 12px;
   border: 1px solid var(--color-stone-200);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--color-stone-50);
-  font-size: 13px;
-  font-family: var(--font-body);
-  color: var(--color-stone-800);
-  outline: none;
+  color: var(--color-stone-400);
 
-  &:focus {
+  &:focus-within {
     border-color: var(--color-stone-400);
     background: #FFFFFF;
   }
 
-  &::placeholder { color: var(--color-stone-400); }
+  input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    font-size: 14px;
+    font-family: var(--font-body);
+    color: var(--color-stone-800);
+    outline: none;
+
+    &::placeholder { color: var(--color-stone-400); }
+  }
 }
 
-.popover-body {
+.context-modal-body {
   flex: 1;
+  min-height: 220px;
   overflow-y: auto;
-  padding: 8px;
-  min-height: 120px;
+  padding: 4px 24px 18px;
 }
 
-.popover-empty {
+// 翻页/切换时的加载态（保留旧列表，降低透明度避免闪烁）
+.context-list-fetching {
+  opacity: 0.6;
+  pointer-events: none;
+  transition: opacity 0.15s;
+}
+
+.context-modal-empty {
   text-align: center;
-  padding: 32px 12px;
-  font-size: 13px;
+  padding: 48px 12px;
+  font-size: 14px;
   color: var(--color-stone-400);
 }
 
-.option-row {
-  width: 100%;
-  display: flex;
+.context-table-head,
+.context-table-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 2.2fr) minmax(0, 1.4fr) 100px 96px;
   align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
+  gap: 12px;
+}
+
+.context-table-head-kb,
+.context-table-row-kb {
+  grid-template-columns: 28px minmax(0, 2.4fr) minmax(0, 1.6fr) 110px;
+}
+
+.context-table-head {
+  padding: 12px 10px 10px;
+  font-size: 13px;
+  color: var(--color-stone-400);
+  border-bottom: 1px solid var(--color-stone-100);
+}
+
+.context-table-row {
+  width: 100%;
+  padding: 14px 10px;
   border: none;
-  border-radius: 10px;
+  border-bottom: 1px solid var(--color-stone-100);
   background: transparent;
-  cursor: pointer;
   text-align: left;
+  font-family: var(--font-body);
+  cursor: pointer;
   transition: background 0.15s;
 
   &:hover { background: var(--color-stone-50); }
-  &.selected { background: var(--color-stone-100); }
+
+  &.selected {
+    background: #F5F8FF;
+
+    .context-row-name { color: #1D4ED8; font-weight: 600; }
+  }
 }
 
-.option-check {
+.context-row-check {
   width: 18px;
   height: 18px;
   border-radius: 5px;
@@ -1149,21 +1477,13 @@ onUnmounted(() => {
   transition: all 0.15s;
 
   &.checked {
-    background: var(--color-stone-900);
-    border-color: var(--color-stone-900);
+    background: #2563EB;
+    border-color: #2563EB;
   }
 }
 
-.option-info {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.option-name {
-  font-size: 14px;
+.context-row-name {
+  font-size: 15px;
   font-weight: 500;
   color: var(--color-stone-800);
   white-space: nowrap;
@@ -1171,38 +1491,100 @@ onUnmounted(() => {
   text-overflow: ellipsis;
 }
 
-.option-meta {
-  font-size: 12px;
-  color: var(--color-stone-400);
+.context-row-meta {
+  font-size: 13px;
+  color: var(--color-stone-500);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.popover-footer {
+.context-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 14px;
+}
+
+.context-pagination-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--color-stone-200);
+  border-radius: 8px;
+  background: #FFFFFF;
+  color: var(--color-stone-600);
+  cursor: pointer;
+  transition: all 0.15s;
+
+  &:hover:not(:disabled) {
+    background: var(--color-stone-50);
+    border-color: var(--color-stone-300);
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+}
+
+.context-pagination-text {
+  font-size: 12px;
+  color: var(--color-stone-500);
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.context-modal-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 12px;
+  padding: 14px 24px;
   border-top: 1px solid var(--color-stone-100);
-  background: var(--color-stone-50);
+  flex-shrink: 0;
 }
 
-.popover-tip {
-  font-size: 12px;
+.context-modal-tip {
+  font-size: 13px;
   color: var(--color-stone-500);
 }
 
-.popover-confirm-btn {
-  padding: 6px 16px;
-  border: none;
-  border-radius: 8px;
-  background: var(--color-stone-800);
-  color: #FFFFFF;
-  font-size: 13px;
+.context-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.context-modal-btn {
+  min-width: 88px;
+  padding: 9px 18px;
+  border-radius: 10px;
+  font-size: 15px;
   font-weight: 600;
   font-family: var(--font-body);
   cursor: pointer;
+  transition: all 0.15s;
 
-  &:hover { background: var(--color-stone-900); }
+  &.cancel {
+    border: 1px solid var(--color-stone-200);
+    background: #FFFFFF;
+    color: var(--color-stone-700);
+
+    &:hover { background: var(--color-stone-50); border-color: var(--color-stone-300); }
+  }
+
+  &.confirm {
+    border: none;
+    background: #2563EB;
+    color: #FFFFFF;
+
+    &:hover:not(:disabled) { background: #1D4ED8; }
+    &:disabled { opacity: 0.45; cursor: not-allowed; }
+  }
 }
 
 .chat-send-btn {
@@ -1447,9 +1829,59 @@ onUnmounted(() => {
     font-size: 12px;
   }
 
-  .context-popover {
-    width: min(330px, calc(100vw - 40px));
-    right: -52px;
+  .context-modal {
+    max-width: calc(100vw - 24px);
+    max-height: 86vh;
+    border-radius: 16px;
+  }
+
+  .context-modal-header {
+    padding: 16px 16px 10px;
+  }
+
+  .context-modal-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 0 16px 12px;
+  }
+
+  .context-modal-search {
+    width: 100%;
+  }
+
+  .context-modal-body {
+    padding: 4px 12px 14px;
+  }
+
+  .context-table-head,
+  .context-table-row {
+    grid-template-columns: 24px minmax(0, 1fr) 92px;
+    gap: 8px;
+  }
+
+  .context-table-head > span:nth-child(3),
+  .context-table-head > span:nth-child(4),
+  .context-table-head > span:nth-child(5),
+  .context-table-row > :nth-child(4),
+  .context-table-row > :nth-child(5) {
+    display: none;
+  }
+
+  .context-table-head-kb > span:nth-child(4),
+  .context-table-row-kb > :nth-child(4) {
+    display: block;
+  }
+
+  .context-modal-footer {
+    padding: 12px 16px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .context-modal-actions {
+    justify-content: flex-end;
   }
 }
 </style>
