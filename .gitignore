@@ -103,3 +103,7 @@ nul
 *.bak
 *.log
 *.tmp
+
+# ===== 部署运行日志与私钥 =====
+logs/
+nginx/certs/

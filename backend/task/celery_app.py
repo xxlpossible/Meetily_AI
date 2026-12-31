@@ -1,7 +1,15 @@
 # task/celery_app.py
+import os
+
 from celery import Celery
 
 from settings import settings
+
+# Celery 任务代码中的 loguru 日志写入独立文件（由 compose 的 CELERY_TASK_LOG_FILE 指定）
+_celery_task_log_file = os.getenv("CELERY_TASK_LOG_FILE")
+if _celery_task_log_file:
+    from utils.log_config import add_loguru_file_sink
+    add_loguru_file_sink(_celery_task_log_file, level=os.getenv("LOG_LEVEL", "INFO").upper())
 
 # 创建 Celery 应用实例
 celery_app = Celery('tasks')

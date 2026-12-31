@@ -42,6 +42,8 @@ backend/checkpoints.db
 backend/*.db
 backend/*.sqlite3
 backend/test
+backend/logs
+logs/
 
 # ===== Node.js (frontend) 构建产物与缓存 =====
 node_modules/

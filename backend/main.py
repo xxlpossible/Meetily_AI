@@ -4,6 +4,11 @@ from utils.env import load_project_env
 # 否则 settings.py 等模块在 import 时无法读取环境变量
 load_project_env()
 
+from utils.log_config import setup_fastapi_logging
+
+# 日志文件（backend.log）必须在导入业务模块/启动 uvicorn 前初始化
+setup_fastapi_logging()
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -38,4 +43,12 @@ app = create_app()
 if __name__ == '__main__':
     import uvicorn
 
-    uvicorn.run(app, host='0.0.0.0', port=31818, workers=1, ws_ping_timeout=60, ws_ping_interval=120)
+    uvicorn.run(
+        app,
+        host='0.0.0.0',
+        port=31818,
+        workers=1,
+        ws_ping_timeout=60,
+        ws_ping_interval=120,
+        log_config=None,  # 禁用 uvicorn 自带日志配置，统一走 loguru 文件输出
+    )

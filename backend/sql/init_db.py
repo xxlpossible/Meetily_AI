@@ -100,8 +100,8 @@ def main():
         print(f"  ✗ 连接 MySQL 失败: {e}")
         sys.exit(1)
 
-    # 4. 连接目标数据库，执行 SQL 建表脚本
-    print(f"\n[2/3] 执行建表脚本 {SQL_FILE.name} ...")
+    # 4. 连接目标数据库；若表已存在则跳过建表（避免重复执行 DROP TABLE 清空线上数据）
+    print(f"\n[2/3] 检查并执行建表脚本 {SQL_FILE.name} ...")
     sql_content = SQL_FILE.read_text(encoding="utf-8")
 
     try:
@@ -115,21 +115,26 @@ def main():
             cursorclass=DictCursor,
         )
         with conn.cursor() as cursor:
-            # 按分号拆分语句，过滤空语句
-            statements = [s.strip() for s in sql_content.split(";") if s.strip()]
-            executed = 0
-            for stmt in statements:
-                # 跳过纯注释或 SET/DROP 等非关键语句的单独处理
-                # 直接逐条执行
-                try:
-                    cursor.execute(stmt)
-                    executed += 1
-                except pymysql.Error as e:
-                    # 某些 SET/FOREIGN_KEY_CHECKS 可能受影响，打印警告但不中断
-                    print(f"  ⚠ 语句执行警告: {e}")
-        conn.commit()
+            cursor.execute("SHOW TABLES")
+            existing_tables = {list(row.values())[0] for row in cursor.fetchall()}
+            if existing_tables:
+                print(f"  ✓ 检测到已存在 {len(existing_tables)} 张表，跳过建表（保留现有数据）")
+            else:
+                # 按分号拆分语句，过滤空语句
+                statements = [s.strip() for s in sql_content.split(";") if s.strip()]
+                executed = 0
+                for stmt in statements:
+                    # 跳过纯注释或 SET/DROP 等非关键语句的单独处理
+                    # 直接逐条执行
+                    try:
+                        cursor.execute(stmt)
+                        executed += 1
+                    except pymysql.Error as e:
+                        # 某些 SET/FOREIGN_KEY_CHECKS 可能受影响，打印警告但不中断
+                        print(f"  ⚠ 语句执行警告: {e}")
+                conn.commit()
+                print(f"  ✓ 成功执行 {executed} 条 SQL 语句")
         conn.close()
-        print(f"  ✓ 成功执行 {executed} 条 SQL 语句")
 
         # 验证各表是否创建成功
         print(f"\n[3/3] 验证表结构 ...")

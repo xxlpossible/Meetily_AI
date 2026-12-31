@@ -17,8 +17,11 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      # Mount the whole tree because live certificates are symlinks into archive/.
-      - /etc/letsencrypt:/etc/letsencrypt:ro
+      # 证书目录：阿里云/腾讯云下载的 Nginx 证书放到宿主机 ./nginx/certs
+      # （也可按旧方式使用 /etc/letsencrypt，需自行调整 nginx 配置中的路径）
+      - ./nginx/certs:/etc/nginx/certs:ro
+      # Nginx 访问/错误日志持久化到宿主机 ./logs/nginx
+      - ./logs/nginx:/var/log/nginx
       # ACME HTTP-01 challenge webroot（certbot webroot 续期共用，见 docs/DEPLOY.md）
       # 可写：nginx worker 需要为 challenge 文件创建临时文件
       - certbot_webroot:/var/www/certbot
@@ -58,6 +61,9 @@ services:
       # tend to retain memory after a request has completed.
       - MALLOC_ARENA_MAX=2
       - MALLOC_TRIM_THRESHOLD_=65536
+      # FastAPI 主进程日志目录（loguru 写入 /app/logs/backend.log）
+      - LOG_DIR=/app/logs
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
       # Mask the env_file value and read the same secret as coturn from a file.
       - COTURN_SHARED_SECRET=
       - COTURN_SHARED_SECRET_FILE=/run/secrets/coturn_shared_secret
@@ -79,6 +85,8 @@ services:
     volumes:
       # 挂载 config.yaml，部署后可直接在服务器上编辑
       - ./backend/config.yaml:/app/config.yaml:ro
+      # 日志持久化到宿主机 ./logs/backend/backend.log
+      - ./logs/backend:/app/logs
       # 数据持久化
       - chroma_data:/app/chroma_db
       - checkpoints_data:/app/checkpoints_db
@@ -106,6 +114,7 @@ services:
     command: >
       celery -A task.celery_app worker
       --loglevel=info
+      --logfile=/app/logs/celery-worker.log
       --concurrency=2
       --pool=threads
       --prefetch-multiplier=1
@@ -117,6 +126,11 @@ services:
       - TZ=Asia/Shanghai
       - MALLOC_ARENA_MAX=2
       - MALLOC_TRIM_THRESHOLD_=65536
+      # Celery Worker 自身日志由 --logfile 写入 /app/logs/celery-worker.log
+      # 任务函数内 loguru 日志写入 /app/logs/celery-tasks.log
+      - LOG_DIR=/app/logs
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - CELERY_TASK_LOG_FILE=celery-tasks.log
       # Celery does not issue TURN credentials; mask the env_file secret.
       - COTURN_SHARED_SECRET=
     depends_on:
@@ -134,6 +148,8 @@ services:
     memswap_limit: 1024m
     volumes:
       - ./backend/config.yaml:/app/config.yaml:ro
+      # 日志持久化到宿主机 ./logs/celery/
+      - ./logs/celery:/app/logs
       # ChromaDB 向量库：必须与 backend 共用同一卷，否则 Celery 写入的向量
       # backend 查询不到（两个进程会各自使用独立的持久化目录）
       - chroma_data:/app/chroma_db
