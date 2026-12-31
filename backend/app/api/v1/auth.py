@@ -13,6 +13,7 @@ from loguru import logger
 from app.api.schemas import resp_200
 from app.api.request import RefreshTokenRequest, UserLogin, UserRegister
 from core.database.models.user import UserDao
+from services.sample_seed_service import seed_sample_data_for_user
 from utils.security import (
     TOKEN_TYPE_REFRESH,
     create_tokens,
@@ -35,10 +36,16 @@ async def register(user: UserRegister):
 
     # 3. 入库（密码哈希在 UserDao.add 内部完成）
     try:
-        UserDao.add(username=user.username, password=user.password)
+        created_user = UserDao.add(username=user.username, password=user.password)
     except Exception as e:
         logger.exception(f"注册入库失败: {e}")
         raise HTTPException(status_code=500, detail="注册失败，请稍后重试")
+
+    # 4. 预置示例会议与默认知识库（失败不影响注册结果）
+    try:
+        seed_sample_data_for_user(created_user.id)
+    except Exception as e:
+        logger.exception(f"新用户示例数据预置失败: user_id={created_user.id}, error={e}")
 
     return resp_200(message="注册成功")
 

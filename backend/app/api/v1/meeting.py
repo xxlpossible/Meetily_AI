@@ -51,6 +51,7 @@ from core.database.models.user import User, UserDao
 from services import audio_service as audio_merger
 from services.audio_frame_protocol import decode_meeting_pcm_frame
 from services.meeting_callback import MeetingCallback
+from services.meeting_number import MEETING_NUMBER_PATTERN, generate_meeting_number
 from services.meeting_service import meeting_manager
 from services.qwen_streaming_asr import QwenStreamingASRClient, build_realtime_asr_url
 from services.resilient_realtime_asr import ResilientRealtimeASRSession
@@ -97,16 +98,15 @@ def _generate_default_meeting_name(username: str | None) -> str:
     return f"{creator}_{date_part}_{suffix}"
 
 
-_MEETING_NUMBER_PATTERN = re.compile(r"^\d{9}$")
+_MEETING_NUMBER_PATTERN = MEETING_NUMBER_PATTERN
 
 
 def _generate_meeting_number() -> str:
     """生成 9 位纯数字会议号（首位非 0，保证始终为 9 位），全局唯一（含已软删除记录，避免唯一索引冲突）。"""
-    for _ in range(20):
-        number = str(secrets.randbelow(900_000_000) + 100_000_000)
-        if not MeetingDao.exists_meeting_number(number):
-            return number
-    raise HTTPException(status_code=500, detail="会议号生成失败，请重试")
+    number = generate_meeting_number(MeetingDao)
+    if not number:
+        raise HTTPException(status_code=500, detail="会议号生成失败，请重试")
+    return number
 
 
 class MeetingListRequest(BaseModel):
