@@ -17,6 +17,7 @@ import type { ChatSession, MeetingItem, KnowledgeItem } from '@/api/types'
 import { MeetingStatus } from '@/api/types'
 import { useAuthStore } from '@/stores'
 import { meetingApi, knowledgeApi, chatApi } from '@/api'
+import aiAssistantUrl from '@/assets/ai-assistant.png'
 
 const route = useRoute()
 const router = useRouter()
@@ -31,9 +32,7 @@ const inputTextareaRef = ref<HTMLTextAreaElement>()
 // ===== 上下文选择（会议 / 知识库） =====
 const selectedMeetingIds = ref<string[]>([])
 const selectedKnowledgeIds = ref<string[]>([])
-// 思考开关（会话级持久化，默认关闭）
-const enableThinking = ref(false)
-const thinkingSaving = ref(false)
+// 思考开关已隐藏，固定关闭
 const contextModalOpen = ref(false)
 const contextTab = ref<'meeting' | 'knowledge'>('meeting')
 const contextSearch = ref('')
@@ -387,13 +386,12 @@ async function restoreSessionById(sessionId: string) {
   await applySession(session)
 }
 
-/** 切换到指定会话（设置当前会话 + 恢复选择/思考开关 + 加载历史消息） */
+/** 切换到指定会话（设置当前会话 + 恢复选择 + 加载历史消息） */
 async function applySession(session: ChatSession) {
   chatStore.setCurrentSession(session)
   chatStore.restoreSelectionFromSession(session)
   selectedMeetingIds.value = [...(session.meeting_ids || [])].slice(0, MAX_CONTEXT_MEETINGS)
   selectedKnowledgeIds.value = [...(session.knowledge_ids || [])].slice(0, MAX_CONTEXT_KNOWLEDGE)
-  enableThinking.value = !!session.enable_thinking
   historyOpen.value = false
   await chatStore.loadHistory(session.session_id)
   await ensureMeetingMeta()
@@ -423,23 +421,6 @@ async function syncSessionAfterDone(sessionId: string) {
     }
   } catch {
     // 列表刷新失败不影响当前对话
-  }
-}
-
-/** 思考开关切换：已有持久化会话时同步到后端，新会话随 SSE 请求落库 */
-async function handleToggleThinking() {
-  const next = enableThinking.value
-  const session = currentSession.value
-  if (session && session.update_time && !thinkingSaving.value) {
-    thinkingSaving.value = true
-    try {
-      await chatStore.updateEnableThinking(session.session_id, next)
-    } catch (e: any) {
-      enableThinking.value = !next
-      ElMessage.error(e?.message || '思考开关保存失败')
-    } finally {
-      thinkingSaving.value = false
-    }
   }
 }
 
@@ -479,7 +460,6 @@ function startNewChat() {
   chatStore.clearSelection()
   selectedMeetingIds.value = []
   selectedKnowledgeIds.value = []
-  enableThinking.value = false
   contextModalOpen.value = false
   historyOpen.value = false
   inputText.value = ''
@@ -518,15 +498,15 @@ async function handleSendMessage() {
       sessionId,
       [...selectedMeetingIds.value],
       [...selectedKnowledgeIds.value],
-      { scope: 'global', enableThinking: enableThinking.value },
+      { scope: 'global', enableThinking: false },
     )
   } else {
-    // 同步可能变化的上下文 / 思考开关到会话
+    // 同步可能变化的上下文到会话
     await chatStore.syncSessionContext(
       currentSession.value.session_id,
       [...selectedMeetingIds.value],
       [...selectedKnowledgeIds.value],
-      enableThinking.value,
+      false,
     )
   }
 
@@ -540,7 +520,7 @@ async function handleSendMessage() {
     scope: 'global',
     meetingIds: [...selectedMeetingIds.value],
     knowledgeIds: [...selectedKnowledgeIds.value],
-    enableThinking: enableThinking.value,
+    enableThinking: false,
     onSessionId: (sid) => {
       // 后端返回了实际 session_id（理论上与本地一致）
       if (currentSession.value && currentSession.value.session_id === session.session_id) {
@@ -644,17 +624,11 @@ onUnmounted(() => {
       <div ref="chatScrollRef" class="chat-scroll">
         <div v-if="chatStore.messages.length === 0" class="chat-welcome">
           <div class="welcome-glow"></div>
-          <div class="welcome-icon">
-            <svg width="34" height="34" viewBox="0 0 48 48" fill="none">
-              <rect x="8" y="10" width="32" height="24" rx="8" fill="#262A30" />
-              <circle cx="18" cy="22" r="2.4" fill="#FFFFFF" />
-              <circle cx="30" cy="22" r="2.4" fill="#FFFFFF" />
-              <path d="M18 27.5c2.4 2 9.6 2 12 0" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" />
-              <path d="M24 34v4M18 40h12" stroke="#A5AAB4" stroke-width="2" stroke-linecap="round" />
-            </svg>
+          <div class="welcome-mascot">
+            <img :src="aiAssistantUrl" alt="AI 助手小迹" class="welcome-mascot-img" />
           </div>
           <h2 class="welcome-title">
-            <span class="wave">👋</span> Hi 我是你的AI助手小析
+            Hi 我是你的AI助手小迹
           </h2>
           <p class="welcome-desc">
             {{ currentSession ? '已开始新对话，继续向我提问吧' : '选择会议或知识库后，开始你的提问' }}
@@ -747,22 +721,6 @@ onUnmounted(() => {
               <span v-if="hasContext" class="context-badge">{{ contextCount }}</span>
             </button>
 
-            <!-- 深度思考开关（位于输入栏右侧、发送按钮左侧） -->
-            <button
-              type="button"
-              class="input-thinking-btn"
-              :class="{ active: enableThinking, saving: thinkingSaving }"
-              :disabled="chatStore.isStreaming || thinkingSaving"
-              :title="enableThinking ? '深度思考已开启（回答更深入，但首字会更慢）' : '开启深度思考'"
-              aria-label="深度思考"
-              @click="enableThinking = !enableThinking; handleToggleThinking()"
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M9 18h6M10 21h4" />
-                <path d="M12 3a6 6 0 0 0-3.5 10.9c.6.45 1 1.15 1 1.9V16h5v-.2c0-.75.4-1.45 1-1.9A6 6 0 0 0 12 3z" />
-              </svg>
-            </button>
-
             <button
               type="button"
               class="chat-send-btn"
@@ -778,10 +736,11 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- ========== 对话历史弹窗（每页 8 条，分页） ========== -->
-      <Teleport to="body">
-        <div v-if="historyOpen" class="history-modal-overlay" @click.self="closeHistory">
-          <div class="history-modal" role="dialog" aria-modal="true" aria-label="对话历史">
+      <!-- ========== 对话历史抽屉（从 chat-page 右侧弹出，每页 8 条分页） ========== -->
+      <Transition name="history-drawer">
+        <div v-if="historyOpen" class="history-drawer-root">
+          <div class="history-drawer-backdrop" @click="closeHistory"></div>
+          <aside class="history-drawer" role="dialog" aria-modal="true" aria-label="对话历史">
             <div class="history-header">
               <h2 class="history-title">对话历史</h2>
               <button type="button" class="history-close" title="关闭" aria-label="关闭" @click="closeHistory">
@@ -858,9 +817,9 @@ onUnmounted(() => {
                 ›
               </button>
             </div>
-          </div>
+          </aside>
         </div>
-      </Teleport>
+      </Transition>
     </div>
 
     <!-- ========== 选择会议和知识库弹窗（居中浮动） ========== -->
@@ -1110,41 +1069,6 @@ onUnmounted(() => {
   }
 }
 
-// 深度思考开关（位于输入栏内、发送按钮左侧）
-.input-thinking-btn {
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  border: none;
-  background: transparent;
-  color: var(--color-stone-500);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: all 0.15s ease;
-
-  &:hover:not(:disabled) {
-    background: var(--color-stone-100);
-    color: var(--color-stone-900);
-  }
-
-  &.active {
-    background: #EEF2FF;
-    color: #4338CA;
-  }
-
-  &.saving {
-    opacity: 0.6;
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
-  }
-}
-
 // ============================================================
 // 消息滚动区
 // ============================================================
@@ -1177,25 +1101,31 @@ onUnmounted(() => {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 520px;
-  height: 320px;
-  transform: translate(-50%, -58%);
-  background: radial-gradient(ellipse at center, rgba(255, 255, 255, 0.95) 0%, rgba(244, 245, 247, 0) 70%);
+  width: 560px;
+  height: 380px;
+  transform: translate(-50%, -56%);
+  background: radial-gradient(ellipse at center, rgba(59, 130, 246, 0.14) 0%, rgba(244, 245, 247, 0) 70%);
   pointer-events: none;
 }
 
-.welcome-icon {
+.welcome-mascot {
   position: relative;
-  width: 76px;
-  height: 76px;
-  border-radius: 24px;
-  background: #FFFFFF;
-  border: 1px solid var(--color-stone-200);
-  box-shadow: var(--shadow-md);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 22px;
+  width: clamp(200px, 30vh, 280px);
+  margin-bottom: 6px;
+  animation: mascotFloat 5s ease-in-out infinite;
+}
+
+.welcome-mascot-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 18px 26px rgba(30, 80, 160, 0.16));
+}
+
+@keyframes mascotFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-6px); }
 }
 
 .welcome-title {
@@ -1205,11 +1135,6 @@ onUnmounted(() => {
   font-weight: 700;
   color: var(--color-stone-800);
   margin-bottom: 8px;
-
-  .wave {
-    display: inline-block;
-    margin-right: 4px;
-  }
 }
 
 .welcome-desc {
@@ -1893,35 +1818,52 @@ onUnmounted(() => {
 }
 
 // ============================================================
-// 历史会话弹窗（居中，每页 8 条分页）
+// 历史会话抽屉（从 .chat-page 右侧弹出，每页 8 条分页）
 // ============================================================
-.history-modal-overlay {
-  position: fixed;
+.history-drawer-root {
+  position: absolute;
   inset: 0;
-  z-index: 1500;
+  z-index: 40;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(16, 18, 22, 0.42);
-  backdrop-filter: blur(3px);
+  justify-content: flex-end;
 }
 
-.history-modal {
-  width: min(620px, 100%);
-  max-height: min(640px, calc(100vh - 48px));
+.history-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(16, 18, 22, 0.32);
+  backdrop-filter: blur(2px);
+}
+
+.history-drawer {
+  position: relative;
+  z-index: 1;
+  width: min(420px, 88%);
+  height: 100%;
   display: flex;
   flex-direction: column;
   background: #FFFFFF;
-  border-radius: 18px;
-  box-shadow: var(--shadow-xl);
+  border-radius: 18px 0 0 18px;
+  box-shadow: -12px 0 32px rgba(16, 18, 22, 0.14);
   overflow: hidden;
-  animation: modalIn 0.2s ease-out;
 }
 
-@keyframes modalIn {
-  from { opacity: 0; transform: scale(0.96) translateY(8px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
+.history-drawer-enter-active,
+.history-drawer-leave-active {
+  transition: opacity 0.22s ease;
+
+  .history-drawer {
+    transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+
+.history-drawer-enter-from,
+.history-drawer-leave-to {
+  opacity: 0;
+
+  .history-drawer {
+    transform: translateX(100%);
+  }
 }
 
 .history-header {

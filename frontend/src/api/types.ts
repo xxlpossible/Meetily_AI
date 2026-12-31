@@ -78,6 +78,8 @@ export type MinutesStatus = 'generating' | 'complete' | 'error'
 export interface MeetingItem {
   id: string
   meeting_name: string
+  /** 9 位数字会议号（历史会议可能为空） */
+  meeting_number?: string | null
   host_user_id: number
   status: number // 0进行中 1结束解析中 2解析完成 -1异常
   task_id: string | null
@@ -112,6 +114,7 @@ export interface Participant {
 
 export interface CreateMeetingData {
   meeting_id: string
+  meeting_number: string
   meeting_name: string
   host_user_id: number
   template: MinutesTemplate
@@ -119,6 +122,7 @@ export interface CreateMeetingData {
 
 export interface JoinMeetingData {
   meeting_id: string
+  meeting_number?: string | null
   meeting_name: string
   host_user_id: number
   is_host: boolean

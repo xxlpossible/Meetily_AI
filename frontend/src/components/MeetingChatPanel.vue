@@ -13,6 +13,7 @@ import type { ChatScope, ChatSession, ChatSource, KnowledgeItem, SSEChatMessage 
 import { renderMarkdown } from '@/utils/markdown'
 import ChatSourcesBlock from '@/components/ChatSourcesBlock.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import aiAssistantUrl from '@/assets/ai-assistant.png'
 
 const props = defineProps<{
   meetingId: string
@@ -34,9 +35,7 @@ const isStreaming = ref(false)
 const sessionId = ref<string | null>(null)
 /** 当前对话所属 scope（默认为纪要页；查看会中默认会话时为 meeting_live） */
 const activeScope = ref<ChatScope>('meeting_minutes')
-/** 思考开关（会话级持久化，默认关闭） */
-const enableThinking = ref(false)
-const thinkingSaving = ref(false)
+/** 思考开关已隐藏，固定关闭 */
 const chatScrollRef = ref<HTMLElement | null>(null)
 const inputAreaRef = ref<HTMLTextAreaElement | null>(null)
 let controller: AbortController | null = null
@@ -246,12 +245,11 @@ async function loadSessionRecords() {
   }
 }
 
-/** 切换到指定会话（加载历史消息 + 恢复知识库与思考开关） */
+/** 切换到指定会话（加载历史消息 + 恢复知识库） */
 async function applySession(session: ChatSession) {
   cancelRequest()
   sessionId.value = session.session_id
   activeScope.value = session.scope === 'meeting_live' ? 'meeting_live' : 'meeting_minutes'
-  enableThinking.value = !!session.enable_thinking
   selectedKnowledgeIds.value = [...(session.knowledge_ids || [])]
   await ensureKnowledgeMeta()
   try {
@@ -307,31 +305,10 @@ function startNewChat() {
   cancelRequest()
   sessionId.value = null
   activeScope.value = 'meeting_minutes'
-  enableThinking.value = false
   messages.value = []
   inputText.value = ''
   lastRequest = null
   nextTick(() => inputAreaRef.value?.focus())
-}
-
-// ---- 思考开关 ----
-async function handleToggleThinking() {
-  const next = enableThinking.value
-  const sid = sessionId.value
-  const persisted = !!sid && sessionList.value.some((s) => s.session_id === sid && !!s.update_time)
-  if (persisted && sid && !thinkingSaving.value) {
-    thinkingSaving.value = true
-    try {
-      await chatApi.updateSession({ session_id: sid, enable_thinking: next })
-      const found = sessionList.value.find((s) => s.session_id === sid)
-      if (found) found.enable_thinking = next
-    } catch (e: any) {
-      enableThinking.value = !next
-      ElMessage.error(e?.message || '思考开关保存失败')
-    } finally {
-      thinkingSaving.value = false
-    }
-  }
 }
 
 // ---- 发送消息 ----
@@ -409,7 +386,7 @@ async function runStream(
         meeting_id: props.meetingId,
         meeting_ids: [props.meetingId],
         knowledge_ids: knowledgeIds,
-        enable_thinking: enableThinking.value,
+        enable_thinking: false,
         client_msg_id: clientMsgId || lastRequest?.clientMsgId,
       }),
       signal: ctrl.signal,
@@ -570,17 +547,11 @@ onUnmounted(() => {
     <!-- 消息区 -->
     <div ref="chatScrollRef" class="mc-scroll">
       <div v-if="messages.length === 0" class="mc-welcome">
-        <div class="mc-welcome-icon">
-          <svg width="26" height="26" viewBox="0 0 48 48" fill="none">
-            <rect x="8" y="10" width="32" height="24" rx="8" fill="#262A30" />
-            <circle cx="18" cy="22" r="2.4" fill="#FFFFFF" />
-            <circle cx="30" cy="22" r="2.4" fill="#FFFFFF" />
-            <path d="M18 27.5c2.4 2 9.6 2 12 0" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" />
-            <path d="M24 34v4M18 40h12" stroke="#A5AAB4" stroke-width="2" stroke-linecap="round" />
-          </svg>
+        <div class="mc-welcome-mascot">
+          <img :src="aiAssistantUrl" alt="AI 助手小迹" class="mc-welcome-mascot-img" />
         </div>
-        <p class="mc-welcome-title">Hi 我是你的AI助手小析</p>
-        <p class="mc-welcome-desc">已固定当前会议为上下文，可直接提问或选择知识库；{{ activeScope === 'meeting_live' ? '当前查看的是会中对话记录' : '纪要全文与转录均可检索' }}</p>
+        <p class="mc-welcome-title">Hi 我是你的AI助手小迹</p>
+        <p class="mc-welcome-desc">根据当前会议内容进行回答，可直接提问或选择知识库</p>
       </div>
 
       <div
@@ -644,21 +615,6 @@ onUnmounted(() => {
               <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
             </svg>
             <span v-if="selectedKnowledgeIds.length > 0" class="mc-kb-badge">{{ selectedKnowledgeIds.length }}</span>
-          </button>
-          <!-- 深度思考开关（位于输入栏右侧、发送按钮左侧） -->
-          <button
-            type="button"
-            class="mc-thinking-btn"
-            :class="{ active: enableThinking, saving: thinkingSaving }"
-            :disabled="isStreaming || thinkingSaving"
-            :title="enableThinking ? '深度思考已开启（回答更深入，但首字会更慢）' : '开启深度思考'"
-            aria-label="深度思考"
-            @click="enableThinking = !enableThinking; handleToggleThinking()"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M9 18h6M10 21h4" />
-              <path d="M12 3a6 6 0 0 0-3.5 10.9c.6.45 1 1.15 1 1.9V16h5v-.2c0-.75.4-1.45 1-1.9A6 6 0 0 0 12 3z" />
-            </svg>
           </button>
           <button
             type="button"
@@ -747,10 +703,11 @@ onUnmounted(() => {
       </div>
     </Teleport>
 
-    <!-- 会话记录弹窗（居中，每页 8 条分页） -->
-    <Teleport to="body">
-      <div v-if="sessionsOpen" class="mc-sessions-overlay" @click.self="sessionsOpen = false">
-        <div class="mc-sessions-modal" role="dialog" aria-modal="true" aria-label="会话记录" @click.stop>
+    <!-- 会话记录抽屉（从 minutes-chat 右侧边弹出，每页 8 条分页） -->
+    <Transition name="mc-sessions-drawer">
+      <div v-if="sessionsOpen" class="mc-sessions-root">
+        <div class="mc-sessions-backdrop" @click="sessionsOpen = false"></div>
+        <aside class="mc-sessions-drawer" role="dialog" aria-modal="true" aria-label="会话记录">
           <div class="mc-sessions-header">
             <h2 class="mc-sessions-title">会话记录</h2>
             <button type="button" class="mc-modal-close" title="关闭" aria-label="关闭" @click="sessionsOpen = false">
@@ -819,9 +776,9 @@ onUnmounted(() => {
               @click="handleSessionPageChange(sessionPage + 1)"
             >›</button>
           </div>
-        </div>
+        </aside>
       </div>
-    </Teleport>
+    </Transition>
 
     <ConfirmDialog
       :visible="showDeleteConfirm"
@@ -841,10 +798,12 @@ onUnmounted(() => {
 @use '@/styles/mixins.scss' as *;
 
 .meeting-chat {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  padding: 14px 16px 12px;
 }
 
 // ---- 顶部工具条 ----
@@ -926,17 +885,23 @@ onUnmounted(() => {
   padding: 20px 12px;
 }
 
-.mc-welcome-icon {
-  width: 58px;
-  height: 58px;
-  border-radius: 18px;
-  background: #FFFFFF;
-  border: 1px solid var(--color-stone-200);
-  box-shadow: var(--shadow-sm);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 14px;
+.mc-welcome-mascot {
+  width: clamp(130px, 35%, 170px);
+  margin-bottom: 4px;
+  animation: mcMascotFloat 5s ease-in-out infinite;
+}
+
+.mc-welcome-mascot-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 10px 16px rgba(30, 80, 160, 0.14));
+}
+
+@keyframes mcMascotFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
 }
 
 .mc-welcome-title {
@@ -1152,40 +1117,6 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-// 深度思考开关（位于输入栏内、发送按钮左侧）
-.mc-thinking-btn {
-  width: 32px;
-  height: 32px;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--color-stone-500);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-
-  &:hover:not(:disabled) {
-    background: var(--color-stone-100);
-    color: var(--color-stone-900);
-  }
-
-  &.active {
-    background: #EEF2FF;
-    color: #4338CA;
-  }
-
-  &.saving {
-    opacity: 0.6;
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
-  }
 }
 
 .mc-kb-select-btn {
@@ -1494,34 +1425,51 @@ onUnmounted(() => {
   }
 }
 
-// ---- 会话记录弹窗（居中，每页 8 条分页） ----
-.mc-sessions-overlay {
-  position: fixed;
+// ---- 会话记录抽屉（从 minutes-chat 右侧边弹出，每页 8 条分页） ----
+.mc-sessions-root {
+  position: absolute;
   inset: 0;
-  z-index: 1500;
+  z-index: 40;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(16, 18, 22, 0.42);
-  backdrop-filter: blur(3px);
+  justify-content: flex-end;
 }
 
-.mc-sessions-modal {
-  width: min(560px, 100%);
-  max-height: min(640px, calc(100vh - 48px));
+.mc-sessions-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(16, 18, 22, 0.32);
+  backdrop-filter: blur(2px);
+}
+
+.mc-sessions-drawer {
+  position: relative;
+  z-index: 1;
+  width: min(340px, 88%);
+  height: 100%;
   display: flex;
   flex-direction: column;
   background: #FFFFFF;
-  border-radius: 18px;
-  box-shadow: var(--shadow-xl);
+  border-radius: 16px 0 0 16px;
+  box-shadow: -12px 0 32px rgba(16, 18, 22, 0.14);
   overflow: hidden;
-  animation: mcModalIn 0.2s ease-out;
 }
 
-@keyframes mcModalIn {
-  from { opacity: 0; transform: scale(0.96) translateY(8px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
+.mc-sessions-drawer-enter-active,
+.mc-sessions-drawer-leave-active {
+  transition: opacity 0.22s ease;
+
+  .mc-sessions-drawer {
+    transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+
+.mc-sessions-drawer-enter-from,
+.mc-sessions-drawer-leave-to {
+  opacity: 0;
+
+  .mc-sessions-drawer {
+    transform: translateX(100%);
+  }
 }
 
 .mc-sessions-header {

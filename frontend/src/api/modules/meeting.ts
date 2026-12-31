@@ -28,9 +28,18 @@ export const meetingApi = {
     throw new Error(resp.data.status_message)
   },
 
-  /** 加入会议 */
+  /** 加入会议（按会议 ID） */
   async join(meetingId: string): Promise<JoinMeetingData> {
     const resp = await request.post<ApiResponse<JoinMeetingData>>(`/meeting/${meetingId}/join`)
+    if (resp.data.status_code === 200) return resp.data.data
+    throw new Error(resp.data.status_message)
+  },
+
+  /** 通过 9 位数字会议号加入会议，返回真实会议 ID 与参会者信息 */
+  async joinByNumber(meetingNumber: string): Promise<JoinMeetingData> {
+    const resp = await request.post<ApiResponse<JoinMeetingData>>('/meeting/join-by-number', {
+      meeting_number: meetingNumber,
+    })
     if (resp.data.status_code === 200) return resp.data.data
     throw new Error(resp.data.status_message)
   },

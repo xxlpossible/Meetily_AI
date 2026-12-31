@@ -1,16 +1,17 @@
 <script setup lang="ts">
 // ============================================================
 // KnowledgeView — 知识库管理
-// 列表视图：标题 + 搜索 + 新增（圆圈包裹的 +）→ 3 列文件夹卡片（每页 9 条）
-//          悬停显示 checkbox 与三点菜单（重命名/删除/授权）；多选后底部操作栏（全选/删除/授权）
+// 列表视图：标题 + 搜索 + 新增（圆圈包裹的 +）→ 3 列文件夹卡片（每页 8 条）
+//          悬停显示 checkbox 与三点菜单（重命名/删除）；多选后底部操作栏（全选/删除/取消）
 // 详情视图：知识库文件列表（按文件类型分类）+ 上传文件按钮
 // ============================================================
-import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import { knowledgeApi } from '@/api'
 import type { KnowledgeItem, KnowledgeFileItem } from '@/api/types'
+import knowledgeMascotUrl from '@/assets/knowledge-mascot.png'
 
 const knowledgeStore = useKnowledgeStore()
 
@@ -23,7 +24,7 @@ const kbSearchInput = ref('')
 const kbSearchExpanded = ref(false)
 const kbSearchInputRef = ref<HTMLInputElement | null>(null)
 const kbPageNum = ref(1)
-const kbPageSize = 8
+const kbPageSize = 6
 const kbTotal = ref(0)
 const kbLoading = ref(false)
 
@@ -67,28 +68,15 @@ const deleteFileDialogVisible = ref(false)
 const deleteFileId = ref('')
 const deleteFileName = ref('')
 
-// 新建知识库
+// 新建知识库（单步）
 const createKbDialogVisible = ref(false)
-const createKbStep = ref<1 | 2>(1)
 const createKbForm = reactive({ name: '', description: '' })
-const createKbUserSearch = ref('')
-const createKbSelectedUsers = ref<number[]>([])
-const createKbUserPage = ref(1)
 const createKbSubmitting = ref(false)
 
 // 重命名知识库
 const editKbDialogVisible = ref(false)
 const editKbForm = reactive({ id: '', name: '', description: '' })
 const editKbSubmitting = ref(false)
-
-// 授权弹窗
-const grantDialogVisible = ref(false)
-const grantKbId = ref('')
-const grantKbName = ref('')
-const grantUserSearch = ref('')
-const grantSelectedUsers = ref<number[]>([])
-const grantUserPage = ref(1)
-const grantSubmitting = ref(false)
 
 // 删除知识库确认
 const deleteKbDialogVisible = ref(false)
@@ -178,31 +166,6 @@ const filteredFiles = computed(() => {
   }
   return result
 })
-
-// 通用：授权用户筛选与分页（每页 10 条）
-const USER_PAGE_SIZE = 10
-
-function pagedUsers(search: string, page: number) {
-  const all = knowledgeStore.userList
-  const k = search.trim().toLowerCase()
-  const filtered = k ? all.filter((u) => (u.username || '').toLowerCase().includes(k)) : all
-  const total = filtered.length
-  const pages = Math.max(1, Math.ceil(total / USER_PAGE_SIZE))
-  const current = Math.min(page, pages)
-  const start = (current - 1) * USER_PAGE_SIZE
-  return { items: filtered.slice(start, start + USER_PAGE_SIZE), total, pages }
-}
-
-watch(grantUserSearch, () => {
-  grantUserPage.value = 1
-})
-
-watch(createKbUserSearch, () => {
-  createKbUserPage.value = 1
-})
-
-const grantPagedUsers = computed(() => pagedUsers(grantUserSearch.value, grantUserPage.value))
-const createPagedUsers = computed(() => pagedUsers(createKbUserSearch.value, createKbUserPage.value))
 
 // ================================================================
 // 工具函数
@@ -407,37 +370,10 @@ function backToList() {
 // ================================================================
 // 新建知识库
 // ================================================================
-async function openCreateKbDialog() {
+function openCreateKbDialog() {
   createKbForm.name = ''
   createKbForm.description = ''
-  createKbSelectedUsers.value = []
-  createKbUserSearch.value = ''
-  createKbUserPage.value = 1
-  createKbStep.value = 1
   createKbDialogVisible.value = true
-  try {
-    await knowledgeStore.loadUserList()
-  } catch {
-    ElMessage.error('获取用户列表失败')
-  }
-}
-
-function nextCreateKbStep() {
-  if (!createKbForm.name.trim()) {
-    ElMessage.warning('请输入知识库名称')
-    return
-  }
-  createKbStep.value = 2
-}
-
-function prevCreateKbStep() {
-  createKbStep.value = 1
-}
-
-function toggleCreateUser(userId: number) {
-  const idx = createKbSelectedUsers.value.indexOf(userId)
-  if (idx === -1) createKbSelectedUsers.value.push(userId)
-  else createKbSelectedUsers.value.splice(idx, 1)
 }
 
 async function handleCreateKb() {
@@ -447,7 +383,7 @@ async function handleCreateKb() {
   }
   createKbSubmitting.value = true
   try {
-    await knowledgeApi.create(createKbForm.name.trim(), createKbForm.description, createKbSelectedUsers.value)
+    await knowledgeApi.create(createKbForm.name.trim(), createKbForm.description, [])
     ElMessage.success('知识库已创建')
     createKbDialogVisible.value = false
     kbPageNum.value = 1
@@ -489,72 +425,6 @@ async function handleRenameKb() {
   } finally {
     editKbSubmitting.value = false
   }
-}
-
-// ================================================================
-// 授权知识库
-// ================================================================
-async function openGrantDialog(targets: KnowledgeItem[]) {
-  openMenuId.value = null
-  if (targets.length === 0) return
-  const target = targets[0]
-  grantKbId.value = target.id
-  grantKbName.value = target.name
-  grantUserSearch.value = ''
-  grantUserPage.value = 1
-  grantSelectedUsers.value = [...(target.accept_users || [])]
-  grantDialogVisible.value = true
-  try {
-    const [detail] = await Promise.all([
-      knowledgeApi.getDetail(target.id),
-      knowledgeStore.loadUserList(),
-    ])
-    grantSelectedUsers.value = [...(detail.accept_users || [])]
-  } catch (e: any) {
-    ElMessage.error(e?.response?.data?.detail || e?.message || '获取知识库详情失败')
-  }
-}
-
-function toggleGrantUser(userId: number) {
-  const idx = grantSelectedUsers.value.indexOf(userId)
-  if (idx === -1) grantSelectedUsers.value.push(userId)
-  else grantSelectedUsers.value.splice(idx, 1)
-}
-
-async function handleGrantSave() {
-  grantSubmitting.value = true
-  try {
-    await knowledgeApi.update(grantKbId.value, undefined, undefined, grantSelectedUsers.value)
-    ElMessage.success('授权已更新')
-    grantDialogVisible.value = false
-    await loadKbList()
-  } catch (e: any) {
-    ElMessage.error(e?.response?.data?.detail || e?.message || '授权失败')
-  } finally {
-    grantSubmitting.value = false
-  }
-}
-
-function handleBatchGrant() {
-  const targets = knowledgeStore.knowledgeList.filter((k) => selectedKbIds.value.includes(k.id))
-  if (targets.length === 0) return
-  if (targets.length > 1) {
-    ElMessage.info('批量授权请逐个知识库设置')
-  }
-  openGrantDialog([targets[0]])
-  selectedKbIds.value = []
-}
-
-function handleCurrentKbGrant() {
-  const target = knowledgeStore.knowledgeList.find((k) => k.id === activeKnowledgeId.value) || {
-    id: activeKnowledgeId.value,
-    name: knowledgeStore.currentKnowledgeName,
-    description: knowledgeStore.currentKnowledgeDesc,
-    accept_users: knowledgeStore.currentKnowledgeAcceptUsers,
-    create_time: null,
-    update_time: null,
-  }
-  openGrantDialog([target as KnowledgeItem])
 }
 
 // ================================================================
@@ -678,6 +548,20 @@ onUnmounted(() => {
       <!-- ======================== 列表视图 ========================== -->
       <!-- ============================================================ -->
       <template v-if="viewMode === 'list'">
+        <!-- ========== 欢迎区：动漫形象 + 大小标题 ========== -->
+        <section class="kb-hero">
+          <div class="kb-hero-mascot">
+            <span class="kb-hero-mascot-glow" aria-hidden="true"></span>
+            <img :src="knowledgeMascotUrl" alt="知识库助手" class="kb-hero-mascot-img" />
+          </div>
+          <div class="kb-hero-text">
+            <h1 class="kb-hero-title">你的专属知识宝库</h1>
+            <p class="kb-hero-subtitle">从资料整理到智能检索，让知识自由流动</p>
+          </div>
+          <span class="kb-hero-deco kb-hero-deco-1" aria-hidden="true"></span>
+          <span class="kb-hero-deco kb-hero-deco-2" aria-hidden="true"></span>
+        </section>
+
         <!-- 第一块：全部知识库（标题）+ 搜索 + 新增按钮 -->
         <section class="kb-head">
           <h2 class="kb-title">全部知识库</h2>
@@ -798,7 +682,6 @@ onUnmounted(() => {
                     @click.stop
                   >
                     <button type="button" class="kb-card-menu-item" @click="openRenameKbDialog(item)">重命名</button>
-                    <button type="button" class="kb-card-menu-item" @click="openGrantDialog([item])">授权</button>
                     <button type="button" class="kb-card-menu-item danger" @click="openDeleteKbDialog(item)">删除</button>
                   </div>
                 </Teleport>
@@ -825,10 +708,9 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <!-- 第三块：分页（与首页保持一致：右侧、含总条数、仅一页时显示文本） -->
-        <section v-if="!kbLoading && kbTotal > 0" class="kb-footer">
+        <!-- 第三块：分页（与首页保持一致：右侧、仅多页时展示分页条） -->
+        <section v-if="!kbLoading && Math.ceil(kbTotal / kbPageSize) > 1" class="kb-footer">
           <el-pagination
-            v-if="Math.ceil(kbTotal / kbPageSize) > 1"
             v-model:current-page="kbPageNum"
             :total="kbTotal"
             :page-size="kbPageSize"
@@ -836,10 +718,9 @@ onUnmounted(() => {
             background
             @current-change="handleKbPageChange"
           />
-          <span v-else class="total-text">共 {{ kbTotal }} 条</span>
         </section>
 
-        <!-- 底部多选操作区：全选 / 删除 / 授权 -->
+        <!-- 底部多选操作区：全选 / 删除 / 取消 -->
         <Transition name="sel-bar">
           <div v-if="selectionMode" class="selection-bar" @click.stop>
             <div class="selection-info">已选：{{ selectedKbIds.length }} 个知识库</div>
@@ -856,14 +737,6 @@ onUnmounted(() => {
                   <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
                 </svg>
                 <span>删除</span>
-              </button>
-              <button type="button" class="sel-btn" @click="handleBatchGrant">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                  <circle cx="9" cy="7" r="4" />
-                  <path d="M19 8v6M22 11h-6" />
-                </svg>
-                <span>授权</span>
               </button>
               <button type="button" class="sel-btn" @click="cancelSelection">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -898,14 +771,6 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="files-head-actions">
-            <button type="button" class="btn-secondary" @click="handleCurrentKbGrant">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                <circle cx="9" cy="7" r="4" />
-                <path d="M19 8v6M22 11h-6" />
-              </svg>
-              授权
-            </button>
             <button type="button" class="btn-primary" @click="uploadDialogVisible = true">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M12 16V4M7 9l5-5 5 5" />
@@ -1120,67 +985,23 @@ onUnmounted(() => {
           <div class="modal-header">
             <div>
               <h2 class="modal-title">新建知识库</h2>
-              <p class="modal-subtitle">
-                {{ createKbStep === 1 ? '第一步：填写知识库名称与描述' : '第二步：选择授权对象（可选）' }}
-              </p>
+              <p class="modal-subtitle">填写知识库名称与描述</p>
             </div>
             <button class="modal-close" @click="createKbDialogVisible = false">✕</button>
           </div>
-          <div class="step-indicator">
-            <span class="step-dot" :class="{ active: createKbStep === 1, done: createKbStep === 2 }">1</span>
-            <span class="step-label" :class="{ active: createKbStep === 1 }">基本信息</span>
-            <span class="step-line" :class="{ done: createKbStep === 2 }"></span>
-            <span class="step-dot" :class="{ active: createKbStep === 2 }">2</span>
-            <span class="step-label" :class="{ active: createKbStep === 2 }">授权对象</span>
-          </div>
           <div class="modal-body">
-            <template v-if="createKbStep === 1">
-              <div class="form-group">
-                <label class="form-label">知识库名称</label>
-                <input v-model="createKbForm.name" class="form-input" placeholder="输入知识库名称，如：用户调研报告" />
-              </div>
-              <div class="form-group">
-                <label class="form-label">描述（可选）</label>
-                <textarea v-model="createKbForm.description" class="form-input form-textarea" placeholder="描述这个知识库的用途和内容..."></textarea>
-              </div>
-            </template>
-            <template v-else>
-              <div class="grant-search">
-                <input v-model="createKbUserSearch" type="text" placeholder="搜索用户名..." />
-              </div>
-              <div class="grant-selected-count">已选 {{ createKbSelectedUsers.length }} 个用户</div>
-              <div class="grant-user-list">
-                <div
-                  v-for="user in createPagedUsers.items"
-                  :key="user.id"
-                  class="grant-user-item"
-                  :class="{ selected: createKbSelectedUsers.includes(user.id) }"
-                  @click="toggleCreateUser(user.id)"
-                >
-                  <div class="grant-user-checkbox">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="3.5"><path d="M20 6L9 17l-5-5" /></svg>
-                  </div>
-                  <div class="grant-user-avatar">{{ (user.username || '?').charAt(0) }}</div>
-                  <div class="grant-user-name">{{ user.username }}</div>
-                </div>
-                <div v-if="createPagedUsers.items.length === 0" class="grant-empty">无匹配用户</div>
-              </div>
-              <div class="grant-pagination" v-if="createPagedUsers.pages > 1">
-                <button class="grant-pagination-btn" :disabled="createKbUserPage <= 1" @click="createKbUserPage--">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M15 18l-6-6 6-6" /></svg>
-                </button>
-                <span class="grant-pagination-text">{{ createKbUserPage }} / {{ createPagedUsers.pages }}</span>
-                <button class="grant-pagination-btn" :disabled="createKbUserPage >= createPagedUsers.pages" @click="createKbUserPage++">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6" /></svg>
-                </button>
-              </div>
-            </template>
+            <div class="form-group">
+              <label class="form-label">知识库名称</label>
+              <input v-model="createKbForm.name" class="form-input" placeholder="输入知识库名称，如：用户调研报告" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">描述（可选）</label>
+              <textarea v-model="createKbForm.description" class="form-input form-textarea" placeholder="描述这个知识库的用途和内容..."></textarea>
+            </div>
           </div>
           <div class="modal-footer">
-            <button v-if="createKbStep === 2" class="btn-secondary" @click="prevCreateKbStep">上一步</button>
             <button class="btn-secondary" @click="createKbDialogVisible = false">取消</button>
-            <button v-if="createKbStep === 1" class="btn-primary" @click="nextCreateKbStep">下一步</button>
-            <button v-else class="btn-primary" :disabled="createKbSubmitting" @click="handleCreateKb">
+            <button class="btn-primary" :disabled="createKbSubmitting" @click="handleCreateKb">
               {{ createKbSubmitting ? '创建中...' : '确认创建' }}
             </button>
           </div>
@@ -1211,56 +1032,6 @@ onUnmounted(() => {
             <button class="btn-secondary" @click="editKbDialogVisible = false">取消</button>
             <button class="btn-primary" :disabled="editKbSubmitting" @click="handleRenameKb">
               {{ editKbSubmitting ? '保存中...' : '保存' }}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 授权弹窗 -->
-      <div v-if="grantDialogVisible" class="modal-overlay" @click.self="grantDialogVisible = false">
-        <div class="modal">
-          <div class="modal-header">
-            <div>
-              <h2 class="modal-title">授权知识库</h2>
-              <p class="modal-subtitle">为「{{ grantKbName }}」设置可访问的用户</p>
-            </div>
-            <button class="modal-close" @click="grantDialogVisible = false">✕</button>
-          </div>
-          <div class="modal-body">
-            <div class="grant-search">
-              <input v-model="grantUserSearch" type="text" placeholder="搜索用户名..." />
-            </div>
-            <div class="grant-selected-count">已选 {{ grantSelectedUsers.length }} 个用户</div>
-            <div class="grant-user-list">
-              <div
-                v-for="user in grantPagedUsers.items"
-                :key="user.id"
-                class="grant-user-item"
-                :class="{ selected: grantSelectedUsers.includes(user.id) }"
-                @click="toggleGrantUser(user.id)"
-              >
-                <div class="grant-user-checkbox">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="3.5"><path d="M20 6L9 17l-5-5" /></svg>
-                </div>
-                <div class="grant-user-avatar">{{ (user.username || '?').charAt(0) }}</div>
-                <div class="grant-user-name">{{ user.username }}</div>
-              </div>
-              <div v-if="grantPagedUsers.items.length === 0" class="grant-empty">无匹配用户</div>
-            </div>
-            <div class="grant-pagination" v-if="grantPagedUsers.pages > 1">
-              <button class="grant-pagination-btn" :disabled="grantUserPage <= 1" @click="grantUserPage--">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M15 18l-6-6 6-6" /></svg>
-              </button>
-              <span class="grant-pagination-text">{{ grantUserPage }} / {{ grantPagedUsers.pages }}</span>
-              <button class="grant-pagination-btn" :disabled="grantUserPage >= grantPagedUsers.pages" @click="grantUserPage++">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6" /></svg>
-              </button>
-            </div>
-          </div>
-          <div class="modal-footer">
-            <button class="btn-secondary" @click="grantDialogVisible = false">取消</button>
-            <button class="btn-primary" :disabled="grantSubmitting" @click="handleGrantSave">
-              {{ grantSubmitting ? '保存中...' : '保存授权' }}
             </button>
           </div>
         </div>
@@ -1360,6 +1131,99 @@ onUnmounted(() => {
   margin: 0 auto;
   padding: 28px 32px 120px;
   position: relative;
+}
+
+// ============================================================
+// 欢迎区：动漫形象 + 大小标题（参照首页 hero 排布）
+// ============================================================
+.kb-hero {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 18px 6px 6px;
+  margin-bottom: 16px;
+  min-height: 146px;
+  overflow: hidden;
+}
+
+.kb-hero-mascot {
+  position: relative;
+  flex-shrink: 0;
+  width: 180px;
+  height: 146px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.kb-hero-mascot-glow {
+  position: absolute;
+  inset: 6px 2px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 46%, rgba(59, 130, 246, 0.16) 0%, rgba(59, 130, 246, 0.05) 46%, rgba(59, 130, 246, 0) 72%);
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+.kb-hero-mascot-img {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 14px 22px rgba(16, 18, 22, 0.14));
+  animation: kbMascotFloat 4.6s ease-in-out infinite;
+}
+
+@keyframes kbMascotFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+
+.kb-hero-text {
+  flex: 1;
+  min-width: 0;
+  padding-left: 6px;
+}
+
+.kb-hero-title {
+  font-family: var(--font-body);
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: var(--color-stone-900);
+  letter-spacing: 0.01em;
+}
+
+.kb-hero-subtitle {
+  margin-top: 6px;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--color-stone-500);
+  max-width: 560px;
+}
+
+.kb-hero-deco {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.kb-hero-deco-1 {
+  right: 26px;
+  top: 14px;
+  width: 9px;
+  height: 9px;
+  background: rgba(75, 127, 227, 0.28);
+}
+
+.kb-hero-deco-2 {
+  right: 78px;
+  bottom: 20px;
+  width: 5px;
+  height: 5px;
+  background: rgba(75, 127, 227, 0.22);
 }
 
 // ============================================================
@@ -1841,11 +1705,6 @@ onUnmounted(() => {
   justify-content: flex-end;
   margin-top: 20px;
   padding: 0 4px;
-}
-
-.total-text {
-  font-size: 14px;
-  color: var(--color-stone-500);
 }
 
 // ============================================================
@@ -2626,206 +2485,6 @@ onUnmounted(() => {
 }
 
 // ============================================================
-// 授权用户区域
-// ============================================================
-.grant-section {
-  border-top: 1px solid var(--color-stone-200);
-  padding-top: 14px;
-  margin-top: 12px;
-}
-
-.grant-search {
-  display: flex;
-  align-items: center;
-  padding: 8px 12px;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 10px;
-  background: var(--color-stone-50);
-  margin-bottom: 8px;
-
-  input {
-    flex: 1;
-    border: none;
-    background: transparent;
-    font-size: 13px;
-    color: var(--color-stone-800);
-    outline: none;
-
-    &::placeholder { color: var(--color-stone-400); }
-  }
-}
-
-.grant-selected-count {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-stone-600);
-  margin-bottom: 6px;
-}
-
-.grant-user-list {
-  max-height: 440px;
-  overflow-y: auto;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 12px;
-  padding: 4px;
-  min-height: 120px;
-}
-
-.grant-user-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &:hover { background: var(--color-stone-50); }
-  &.selected { background: var(--color-stone-100); }
-}
-
-.grant-user-checkbox {
-  width: 18px;
-  height: 18px;
-  border: 1.5px solid var(--color-stone-300);
-  border-radius: 5px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  background: #FFFFFF;
-  transition: all 0.15s;
-
-  svg { opacity: 0; transition: opacity 0.15s; }
-}
-
-.grant-user-item.selected .grant-user-checkbox {
-  background: var(--color-stone-900);
-  border-color: var(--color-stone-900);
-
-  svg { opacity: 1; }
-}
-
-.grant-user-avatar {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--color-stone-100);
-  border: 1px solid var(--color-stone-200);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-stone-600);
-  flex-shrink: 0;
-}
-
-.grant-user-name {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--color-stone-800);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.grant-empty {
-  text-align: center;
-  padding: 20px;
-  color: var(--color-stone-400);
-  font-size: 13px;
-}
-
-.grant-pagination {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding-top: 8px;
-}
-
-.grant-pagination-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border: 1px solid var(--color-stone-200);
-  border-radius: 8px;
-  background: #FFFFFF;
-  color: var(--color-stone-600);
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &:hover:not(:disabled) { background: var(--color-stone-50); }
-  &:disabled { opacity: 0.4; cursor: not-allowed; }
-}
-
-// 新建知识库：步骤指示器
-.step-indicator {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 24px 14px;
-}
-
-.step-dot {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: 700;
-  background: var(--color-stone-100);
-  color: var(--color-stone-400);
-  flex-shrink: 0;
-  transition: all 0.2s;
-
-  &.active {
-    background: var(--color-stone-900);
-    color: #FFFFFF;
-  }
-
-  &.done {
-    background: #E8F0FE;
-    color: #2F62C9;
-  }
-}
-
-.step-label {
-  font-size: 13px;
-  color: var(--color-stone-400);
-  white-space: nowrap;
-
-  &.active {
-    color: var(--color-stone-800);
-    font-weight: 600;
-  }
-}
-
-.step-line {
-  flex: 1;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--color-stone-200);
-
-  &.done {
-    background: #9DB7E8;
-  }
-}
-
-.grant-pagination-text {
-  font-size: 12px;
-  color: var(--color-stone-500);
-  padding: 0 8px;
-  white-space: nowrap;
-}
-
-// ============================================================
 // 上传区域 & 切片弹窗
 // ============================================================
 .dialog-upload-zone {
@@ -2894,6 +2553,31 @@ onUnmounted(() => {
 @include respond-to(sm) {
   .knowledge-page {
     padding: 16px 14px 110px;
+  }
+
+  .kb-hero {
+    padding: 2px 6px 4px;
+    min-height: 112px;
+    margin-bottom: 12px;
+    gap: 4px;
+  }
+
+  .kb-hero-mascot {
+    width: 118px;
+    height: 104px;
+  }
+
+  .kb-hero-text {
+    padding-left: 2px;
+  }
+
+  .kb-hero-title {
+    font-size: 20px;
+  }
+
+  .kb-hero-subtitle {
+    font-size: 13px;
+    line-height: 1.55;
   }
 
   .kb-head {

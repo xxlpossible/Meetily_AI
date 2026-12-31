@@ -1,12 +1,12 @@
 # ============================================================
-# Meetily 后端 Docker 镜像
+# 言有迹 后端 Docker 镜像
 # 基于 python:3.11-slim，使用 uv 管理依赖
 # ============================================================
 
 FROM python:3.11-slim
 
 LABEL maintainer="dbs"
-LABEL description="Meetily FastAPI Backend"
+LABEL description="言有迹 FastAPI Backend"
 
 # 系统依赖：gcc 用于编译某些 Python 包，libmagic 用于文件类型检测，
 # ffmpeg 用于会议录音的多路音频合并/转码（audio_service.py 通过 subprocess 调用）

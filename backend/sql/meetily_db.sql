@@ -1,5 +1,5 @@
 -- ============================================================
--- Meetily 数据库初始化脚本
+-- 言有迹 数据库初始化脚本
 -- 实时会议与问答平台 · MySQL 8 · utf8mb4
 -- 用法：python sql/init_db.py（自动建库并执行本脚本）
 -- ============================================================
@@ -110,6 +110,7 @@ DROP TABLE IF EXISTS `meeting`;
 CREATE TABLE `meeting`  (
   `id` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `meeting_name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '会议名称',
+  `meeting_number` varchar(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '9位数字会议号（入会凭证）',
   `host_user_id` int NOT NULL COMMENT '会议发起人(主持人)ID',
   `user_ids` json NOT NULL COMMENT '参会者用户ID列表',
   `status` int NULL DEFAULT 0 COMMENT '会议状态 0进行中 1已结束 -1异常',
@@ -122,7 +123,8 @@ CREATE TABLE `meeting`  (
   `is_delete` tinyint(1) NULL DEFAULT 0 COMMENT '软删除标记 0正常 -1已删除',
   PRIMARY KEY (`id`) USING BTREE,
   INDEX `ix_meeting_host_user_id`(`host_user_id` ASC) USING BTREE,
-  INDEX `ix_meeting_create_time`(`create_time` ASC) USING BTREE
+  INDEX `ix_meeting_create_time`(`create_time` ASC) USING BTREE,
+  UNIQUE INDEX `uk_meeting_meeting_number`(`meeting_number` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
 
 -- ----------------------------

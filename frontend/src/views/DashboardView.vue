@@ -15,8 +15,6 @@ import type { MeetingItem, MeetingStatusItem, MinutesTemplate } from '@/api/type
 import { MeetingStatus } from '@/api/types'
 import {
   DEFAULT_MINUTES_TEMPLATE,
-  getMinutesTemplateShortLabel,
-  normalizeMinutesTemplate,
 } from '@/config/minutesTemplates'
 import { minutesToMarkdown } from '@/utils/minutesMarkdown'
 import mascotUrl from '@/assets/mascot.png'
@@ -70,7 +68,8 @@ const menuPos = ref({ top: 0, left: 0 })
 
 // ---- 弹窗状态 ----
 const joinDialogVisible = ref(false)
-const joinMeetingId = ref('')
+const joinMeetingNumber = ref('')
+const joinLoading = ref(false)
 
 const createDialogVisible = ref(false)
 const createTemplate = ref<MinutesTemplate>(DEFAULT_MINUTES_TEMPLATE)
@@ -527,14 +526,39 @@ async function handleCreateConfirm() {
   }
 }
 
-function handleJoinMeeting() {
-  const id = joinMeetingId.value.trim()
-  if (!id) {
-    ElMessage.warning('请输入会议 ID')
+function openJoinDialog() {
+  joinMeetingNumber.value = ''
+  joinDialogVisible.value = true
+}
+
+function handleJoinNumberInput(e: Event) {
+  const input = e.target as HTMLInputElement
+  const digits = input.value.replace(/\D/g, '').slice(0, 9)
+  joinMeetingNumber.value = digits
+  if (input.value !== digits) input.value = digits
+}
+
+async function handleJoinMeeting() {
+  const number = joinMeetingNumber.value.trim()
+  if (!/^\d{9}$/.test(number)) {
+    ElMessage.warning('请输入 9 位数字会议号')
     return
   }
-  joinDialogVisible.value = false
-  router.push(`/meeting/room/${id}`)
+  if (joinLoading.value) return
+  joinLoading.value = true
+  try {
+    const data = await meetingApi.joinByNumber(number)
+    joinDialogVisible.value = false
+    joinMeetingNumber.value = ''
+    meetingStore.recordRecentMeeting(data.meeting_id, data.meeting_name)
+    router.push(`/meeting/room/${data.meeting_id}`)
+  } catch (e: any) {
+    if (!e?.response?.data?.detail) {
+      ElMessage.error(e?.message || '加入会议失败')
+    }
+  } finally {
+    joinLoading.value = false
+  }
 }
 
 /** el-upload before-upload：不立即上传，先打开模板选择弹窗 */
@@ -571,11 +595,6 @@ async function confirmUploadAudio() {
   }
 }
 
-/** 会议列表项模板标签（列表卡片空间受限，使用短名称） */
-function getItemTemplateLabel(item: MeetingItem): string {
-  return getMinutesTemplateShortLabel(normalizeMinutesTemplate(item.template))
-}
-
 onMounted(() => {
   loadData()
   document.addEventListener('click', closeMenu)
@@ -594,13 +613,13 @@ onUnmounted(() => {
       <section class="hero">
         <div class="hero-mascot">
           <span class="hero-mascot-glow" aria-hidden="true"></span>
-          <img :src="mascotUrl" alt="Yanyouji 助手" class="hero-mascot-img" />
+          <img :src="mascotUrl" alt="言有迹助手" class="hero-mascot-img" />
         </div>
         <div class="hero-text">
           <p class="hero-eyebrow">HELLO, 欢迎回来</p>
           <h1 class="hero-title">
-            聆听回声
-            <span class="hero-title-accent">让每一次会议被记住</span>
+            言有迹
+            <span class="hero-title-accent">让每一次交流都有迹可循</span>
           </h1>
           <p class="hero-subtitle">
             实时记录会议、智能整理纪要、一键沉淀知识库，让沟通留痕，让灵感回响。
@@ -634,10 +653,10 @@ onUnmounted(() => {
           </span>
         </button>
 
-        <button type="button" class="entry-card entry-light" @click="joinDialogVisible = true">
+        <button type="button" class="entry-card entry-light" @click="openJoinDialog">
           <span class="entry-text">
             <span class="entry-title">加入会议</span>
-            <span class="entry-desc">通过会议 ID 进入会议</span>
+            <span class="entry-desc">通过会议号进入会议</span>
           </span>
           <span class="entry-art" aria-hidden="true">
             <span class="art-doc art-doc-join">
@@ -904,10 +923,6 @@ onUnmounted(() => {
                   </svg>
                   {{ formatDate(item.create_time) }}
                 </span>
-                <span class="meta-sep"></span>
-                <span class="template-tag" :title="`纪要模板：${getItemTemplateLabel(item)}`">
-                  {{ getItemTemplateLabel(item) }}
-                </span>
               </div>
             </div>
 
@@ -941,10 +956,9 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <!-- ========== 第四块：分页（含总条数展示，居右） ========== -->
-      <section v-if="!loading && totalCount > 0" class="list-footer">
+      <!-- ========== 第四块：分页（仅多页时展示，居右） ========== -->
+      <section v-if="!loading && Math.ceil(totalCount / pageSize) > 1" class="list-footer">
         <el-pagination
-          v-if="Math.ceil(totalCount / pageSize) > 1"
           v-model:current-page="currentPage"
           :total="totalCount"
           :page-size="pageSize"
@@ -952,7 +966,6 @@ onUnmounted(() => {
           background
           @current-change="handlePageChange"
         />
-        <span v-else class="total-text">共 {{ totalCount }} 条</span>
       </section>
 
       <!-- ========== 底部多选操作区 ========== -->
@@ -997,25 +1010,30 @@ onUnmounted(() => {
         <div class="modal-header">
           <div>
             <h2 class="modal-title">加入会议</h2>
-            <p class="modal-subtitle">输入会议 ID 加入已有会议</p>
+            <p class="modal-subtitle">输入 9 位数字会议号加入已有会议</p>
           </div>
           <button class="modal-close" @click="joinDialogVisible = false">✕</button>
         </div>
         <div class="modal-body">
           <div class="form-group">
-            <label class="form-label">会议 ID</label>
+            <label class="form-label">会议号</label>
             <input
-              v-model="joinMeetingId"
+              :value="joinMeetingNumber"
               type="text"
-              placeholder="请输入会议 ID"
+              inputmode="numeric"
+              maxlength="9"
+              placeholder="请输入 9 位数字会议号"
               class="form-input"
+              @input="handleJoinNumberInput($event)"
               @keyup.enter="handleJoinMeeting"
             />
           </div>
         </div>
         <div class="modal-footer">
-          <button class="btn-secondary" @click="joinDialogVisible = false">取消</button>
-          <button class="btn-primary" @click="handleJoinMeeting">加入</button>
+          <button class="btn-secondary" :disabled="joinLoading" @click="joinDialogVisible = false">取消</button>
+          <button class="btn-primary" :disabled="joinLoading" @click="handleJoinMeeting">
+            {{ joinLoading ? '加入中...' : '加入' }}
+          </button>
         </div>
       </div>
     </div>
@@ -2334,11 +2352,6 @@ onUnmounted(() => {
   padding: 0 4px;
 }
 
-.total-text {
-  font-size: 14px;
-  color: var(--color-stone-500);
-}
-
 // ============================================================
 // 底部多选操作区
 // ============================================================
@@ -2548,22 +2561,6 @@ onUnmounted(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.template-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: var(--color-stone-100);
-  color: var(--color-stone-600);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.6;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 148px;
 }
 
 .modal-footer {

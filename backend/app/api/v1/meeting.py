@@ -97,6 +97,18 @@ def _generate_default_meeting_name(username: str | None) -> str:
     return f"{creator}_{date_part}_{suffix}"
 
 
+_MEETING_NUMBER_PATTERN = re.compile(r"^\d{9}$")
+
+
+def _generate_meeting_number() -> str:
+    """生成 9 位纯数字会议号（首位非 0，保证始终为 9 位），全局唯一（含已软删除记录，避免唯一索引冲突）。"""
+    for _ in range(20):
+        number = str(secrets.randbelow(900_000_000) + 100_000_000)
+        if not MeetingDao.exists_meeting_number(number):
+            return number
+    raise HTTPException(status_code=500, detail="会议号生成失败，请重试")
+
+
 class MeetingListRequest(BaseModel):
     page_num: int = 1
     page_size: int = 10
@@ -222,10 +234,12 @@ async def create_meeting(
     if template not in {item.value for item in MinutesTemplate}:
         raise HTTPException(status_code=400, detail=f"未知纪要模板: {template}")
     meeting_id = uuid.uuid4().hex
+    meeting_number = _generate_meeting_number()
     meeting_name = (body.meeting_name or "").strip() or _generate_default_meeting_name(current_user.username)
     meeting = Meeting(
         id=meeting_id,
         meeting_name=meeting_name,
+        meeting_number=meeting_number,
         host_user_id=current_user.id,
         user_ids=[current_user.id],
         status=MeetingStatus.ACTIVE.value,
@@ -234,9 +248,13 @@ async def create_meeting(
         source="realtime",
     )
     MeetingDao.add(meeting)
-    logger.info(f"创建会议: id={meeting_id} host={current_user.username} name={meeting.meeting_name}")
+    logger.info(
+        f"创建会议: id={meeting_id} number={meeting_number} "
+        f"host={current_user.username} name={meeting.meeting_name}"
+    )
     return resp_200(data={
         "meeting_id": meeting_id,
+        "meeting_number": meeting_number,
         "meeting_name": meeting.meeting_name,
         "host_user_id": current_user.id,
         "template": meeting.template,
@@ -280,6 +298,7 @@ async def list_meetings(
         data.append({
             "id": m.id,
             "meeting_name": m.meeting_name,
+            "meeting_number": m.meeting_number,
             "host_user_id": m.host_user_id,
             "status": m.status,
             "task_id": m.task_id,
@@ -314,6 +333,54 @@ async def meeting_statistics(
     })
 
 
+class JoinMeetingByNumberRequest(BaseModel):
+    meeting_number: str
+
+
+async def _build_join_payload(meeting: Meeting, current_user: User) -> dict:
+    """加入会议并构造响应：写入 user_ids，返回当前活跃参会者列表（供 WebRTC mesh 建连）。"""
+    # 加入会议（追加到 user_ids）
+    MeetingDao.add_participant(meeting.id, current_user.id)
+
+    # 返回当前活跃参会者（含自己，前端据此发起 WebRTC mesh）
+    active = meeting_manager.get_participants(meeting.id)
+    if not active:
+        # 房间尚未有人连入 WS，从 DB user_ids 查用户信息
+        active = []
+        latest = MeetingDao.get_by_id(m_id=meeting.id) or meeting
+        for uid in latest.user_ids or []:
+            u = UserDao.get_by_id(uid)
+            if u:
+                active.append({"id": u.id, "name": u.username, "avatar": u.avatar})
+
+    return {
+        "meeting_id": meeting.id,
+        "meeting_number": meeting.meeting_number,
+        "meeting_name": meeting.meeting_name,
+        "host_user_id": meeting.host_user_id,
+        "is_host": meeting.host_user_id == current_user.id,
+        "participants": active,
+        "note": await _get_live_note_async(meeting.id),
+    }
+
+
+@router.post("/join-by-number", summary="通过会议号加入会议")
+async def join_meeting_by_number(
+        body: JoinMeetingByNumberRequest,
+        current_user: User = Depends(get_current_user),
+):
+    """根据 9 位数字会议号查找会议并加入，返回真实会议ID与参会者信息。"""
+    meeting_number = (body.meeting_number or "").strip()
+    if not _MEETING_NUMBER_PATTERN.match(meeting_number):
+        raise HTTPException(status_code=400, detail="会议号应为 9 位数字")
+    meeting = MeetingDao.get_by_number(meeting_number)
+    if not meeting:
+        raise HTTPException(status_code=404, detail="会议号不存在")
+    if meeting.status != MeetingStatus.ACTIVE.value:
+        raise HTTPException(status_code=400, detail="会议已结束")
+    return resp_200(data=await _build_join_payload(meeting, current_user))
+
+
 @router.post("/{meeting_id}/join", summary="加入会议")
 async def join_meeting(
         meeting_id: str,
@@ -325,28 +392,7 @@ async def join_meeting(
         raise HTTPException(status_code=404, detail="会议不存在")
     if meeting.status != MeetingStatus.ACTIVE.value:
         raise HTTPException(status_code=400, detail="会议已结束")
-
-    # 加入会议（追加到 user_ids）
-    MeetingDao.add_participant(meeting_id, current_user.id)
-
-    # 返回当前活跃参会者（含自己，前端据此发起 WebRTC mesh）
-    active = meeting_manager.get_participants(meeting_id)
-    if not active:
-        # 房间尚未有人连入 WS，从 DB user_ids 查用户信息
-        active = []
-        for uid in meeting.user_ids:
-            u = UserDao.get_by_id(uid)
-            if u:
-                active.append({"id": u.id, "name": u.username, "avatar": u.avatar})
-
-    return resp_200(data={
-        "meeting_id": meeting_id,
-        "meeting_name": meeting.meeting_name,
-        "host_user_id": meeting.host_user_id,
-        "is_host": meeting.host_user_id == current_user.id,
-        "participants": active,
-        "note": await _get_live_note_async(meeting_id),
-    })
+    return resp_200(data=await _build_join_payload(meeting, current_user))
 
 
 @router.get("/{meeting_id}/participants", summary="获取会议活跃参会者")

@@ -1,7 +1,7 @@
 [project]
 name = "meetily"
 version = "0.1.0"
-description = "Meetily - 实时会议与问答平台"
+description = "言有迹 - 实时会议与问答平台"
 authors = [{name = "dbs", email = "3260406958@qq.com"}]
 readme = "README.md"
 requires-python = ">=3.11,<3.14"

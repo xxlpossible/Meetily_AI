@@ -39,6 +39,11 @@ class MeetingDelete(IntEnum):
 
 class MeetingBase(SQLModel):
     meeting_name: str | None = Field(default=None, description="会议名称")
+    # 9 位纯数字会议号，用于加入会议；数据库唯一（含已软删除记录，保证不冲突）
+    meeting_number: str | None = Field(
+        default=None,
+        sa_column=Column(String(9), nullable=True, unique=True, index=True, comment="9位数字会议号")
+    )
     host_user_id: int = Field(nullable=False, index=True, description="会议发起人(主持人)ID")
     # 参会者ID列表，存为 JSON 数组，查询时用 JSON_CONTAINS 过滤
     user_ids: list[int] | None = Field(
@@ -106,6 +111,29 @@ class MeetingDao:
                     func.json_contains(Meeting.user_ids, cast(user_id, JSON))
                 )
             return session.exec(statement).first()
+
+    @classmethod
+    def get_by_number(cls, meeting_number: str, user_id: int | None = None) -> Meeting | None:
+        """按会议号查询会议（未软删除）。传入 user_id 时仅当该用户有权访问才返回。"""
+        with session_getter() as session:
+            statement = select(Meeting).where(
+                Meeting.meeting_number == meeting_number,
+                Meeting.is_delete == MeetingDelete.NOT.value,
+            )
+            if user_id is not None:
+                statement = statement.where(
+                    func.json_contains(Meeting.user_ids, cast(user_id, JSON))
+                )
+            return session.exec(statement).first()
+
+    @classmethod
+    def exists_meeting_number(cls, meeting_number: str) -> bool:
+        """判断会议号是否已被占用（含已软删除记录，保证数据库唯一索引不冲突）。"""
+        with session_getter() as session:
+            statement = select(func.count()).select_from(Meeting).where(
+                Meeting.meeting_number == meeting_number,
+            )
+            return (session.scalar(statement) or 0) > 0
 
     @classmethod
     def update_status(cls, m_id: str, status: int):

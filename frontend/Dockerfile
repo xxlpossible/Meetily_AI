@@ -1,5 +1,5 @@
 # ============================================================
-# Meetily 前端 Docker 镜像 - 多阶段构建
+# 言有迹 前端 Docker 镜像 - 多阶段构建
 # 阶段 1: Node 20 Alpine → 构建 Vue3 + Vite 产物
 # 阶段 2: Nginx Alpine → 托管静态文件 + 反向代理
 # ============================================================
@@ -27,7 +27,7 @@ RUN npx vite build
 FROM nginx:alpine
 
 LABEL maintainer="dbs"
-LABEL description="Meetily Frontend + Nginx"
+LABEL description="言有迹 Frontend + Nginx"
 
 # 从构建阶段复制静态文件
 COPY --from=builder /app/dist /usr/share/nginx/html

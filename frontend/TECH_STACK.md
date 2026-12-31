@@ -1,4 +1,4 @@
-# Meetily 前端技术选型方案
+# 言有迹 前端技术选型方案
 
 > 基于 `design/` 设计系统、`backend/` 全部 API 接口、`frontend_test/` 测试页代码的综合分析，制定的前端技术栈选型。
 

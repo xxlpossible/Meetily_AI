@@ -79,7 +79,7 @@ router.beforeEach((to, _from, next) => {
   const auth = useAuthStore()
 
   // 设置页面标题
-  document.title = `${to.meta.title || 'Meetily'} — Meetily`
+  document.title = `${to.meta.title || '言有迹'} — 言有迹`
 
   if (to.meta.requiresAuth && !auth.isLoggedIn) {
     next({ name: 'login', query: { redirect: to.fullPath } })

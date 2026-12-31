@@ -49,6 +49,7 @@ const meetingId = route.params.meetingId as string
 
 // ---- 状态 ----
 const meetingName = ref('')
+const meetingNumber = ref('')
 const isHost = ref(false)
 const micEnabled = ref(true)
 const elapsedSeconds = ref(0)
@@ -58,11 +59,9 @@ const transcriptViewportHeight = ref(0)
 const transcriptViewportWidth = ref(0)
 const hasMoreTranscripts = ref(false)
 const loadingOlderTranscripts = ref(false)
-const copyIdDone = ref(false)  // 复制 ID 成功反馈
+const copyNumberDone = ref(false)  // 复制会议号成功反馈
 // 缩放 AI 对话区域：默认笔记折叠、对话占满右侧；缩放后对话收缩、笔记展开
 const chatShrunk = ref(false)
-// AI 对话区：深度思考开关（位于 MeetingRoomChat 输入栏内，这里仅同步其持久化状态）
-const roomThinking = ref(false)
 
 // ---- 参与者 ----
 const participants = reactive<Map<number, Participant>>(new Map())
@@ -231,13 +230,17 @@ const isLastParticipant = computed(() => {
   return participants.size <= 1
 })
 
-// ---- 复制会议 ID ----
-async function copyMeetingId() {
+// ---- 复制会议号 ----
+async function copyMeetingNumber() {
+  if (!meetingNumber.value) {
+    ElMessage.error('暂无会议号可复制')
+    return
+  }
   try {
-    await navigator.clipboard.writeText(meetingId)
-    copyIdDone.value = true
-    ElMessage.success('会议 ID 已复制')
-    setTimeout(() => { copyIdDone.value = false }, 1500)
+    await navigator.clipboard.writeText(meetingNumber.value)
+    copyNumberDone.value = true
+    ElMessage.success('会议号已复制')
+    setTimeout(() => { copyNumberDone.value = false }, 1500)
   } catch {
     ElMessage.error('复制失败，请手动复制')
   }
@@ -259,6 +262,7 @@ onMounted(async () => {
     if (lifecycleGuard.stopIfDisposed()) return
 
     meetingName.value = data.meeting_name
+    meetingNumber.value = data.meeting_number || ''
     isHost.value = data.is_host
     meetingStore.setCurrentMeeting(meetingId, data.meeting_name, data.is_host)
     // 记录到左侧栏最近会议快捷入口（创建 / 加入会议都会进入本页面）
@@ -731,15 +735,16 @@ function formatElapsedTime(totalSeconds: number): string {
                 <span class="live-dot" aria-hidden="true"></span>
                 <h1 class="transcript-title" :title="meetingName || '会议中'">{{ meetingName || '会议中' }}</h1>
                 <span class="meeting-id-chip">
-                  <span class="meeting-id-text">会议ID: {{ meetingId.slice(0, 12) }}</span>
+                  <span class="meeting-id-text">会议号: {{ meetingNumber || '--' }}</span>
                   <button
                     class="copy-id-btn"
-                    :class="{ copied: copyIdDone }"
-                    title="复制会议 ID"
-                    aria-label="复制会议 ID"
-                    @click="copyMeetingId"
+                    :class="{ copied: copyNumberDone }"
+                    :disabled="!meetingNumber"
+                    title="复制会议号"
+                    aria-label="复制会议号"
+                    @click="copyMeetingNumber"
                   >
-                    <svg v-if="!copyIdDone" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <svg v-if="!copyNumberDone" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                       <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
                     </svg>
@@ -913,12 +918,7 @@ function formatElapsedTime(totalSeconds: number): string {
               </button>
             </div>
           </div>
-          <MeetingRoomChat
-            :context="transcriptContext"
-            :enable-thinking="roomThinking"
-            @update:enable-thinking="roomThinking = $event"
-            @thinking-change="roomThinking = $event"
-          />
+          <MeetingRoomChat :context="transcriptContext" />
         </section>
       </div>
     </div>
@@ -1236,7 +1236,7 @@ function formatElapsedTime(totalSeconds: number): string {
   background: #FEF2F2;
 }
 
-// 复制会议 ID 按钮
+// 复制会议号按钮
 .copy-id-btn {
   display: inline-flex;
   align-items: center;

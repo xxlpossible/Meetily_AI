@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// Meetily 根组件 — 仅承载路由出口
+// 言有迹 根组件 — 仅承载路由出口
 </script>
 
 <template>

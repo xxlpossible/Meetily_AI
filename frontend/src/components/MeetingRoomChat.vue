@@ -4,7 +4,7 @@
 // - 仅使用当前会议的"会中默认会话"（每用户每会议唯一，无新建会话）
 // - 对话信息源：本会议实时转录（后端读取最近 20 句）+ 所选知识库
 // - 后端 /chat/temp/question（NDJSON 流，持久化默认会话）
-// - 支持知识库选择、深度思考开关、停止生成、错误重试、引用来源展示
+// - 支持知识库选择、停止生成、错误重试、引用来源展示（深度思考固定关闭）
 // ============================================================
 import { ref, computed, nextTick, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
@@ -16,17 +16,14 @@ import { useMeetingStore } from '@/stores'
 import { useTempChat } from '@/composables/useTempChat'
 import ChatSourcesBlock from '@/components/ChatSourcesBlock.vue'
 import { renderMarkdown } from '@/utils/markdown'
+import aiAssistantUrl from '@/assets/ai-assistant.png'
 
 // 兼容旧调用方传入的 context（不再用于请求，后端直接读取实时转录）
-// enable-thinking：由父组件（会议页头部右上角）控制的深度思考开关，双向同步
-const props = defineProps<{
+defineProps<{
   context?: string
-  enableThinking?: boolean
 }>()
 
 const emit = defineEmits<{
-  (e: 'update:enableThinking', value: boolean): void
-  (e: 'thinking-change', value: boolean): void
   (e: 'streaming-change', value: boolean): void
 }>()
 
@@ -58,9 +55,6 @@ const retryQuestion = ref<string | null>(null)
 const retryClientMsgId = ref<string | null>(null)
 /** 当前会中默认会话 ID（服务端返回的实际会话 ID 优先） */
 const activeSessionId = ref<string | null>(null)
-/** 思考开关（默认关闭；会中默认会话持久化；与父组件双向同步） */
-const enableThinking = ref(false)
-const historyLoading = ref(false)
 
 // ---- 知识库选择 ----
 const selectedKnowledgeIds = ref<string[]>([])
@@ -132,14 +126,12 @@ async function ensureKnowledgeMeta() {
 async function restoreDefaultLiveSession() {
   const mid = meetingId.value
   if (!mid) return
-  historyLoading.value = true
   try {
     const data = await chatApi.getSessionList(1, 20, { scope: 'meeting_live', meeting_id: mid })
     const session: ChatSession | undefined = (data.items || []).find((s) => s.is_default)
     if (!session) return
     activeSessionId.value = session.session_id
     defaultSessionId.value = session.session_id
-    syncThinking(!!session.enable_thinking)
     selectedKnowledgeIds.value = [...(session.knowledge_ids || [])]
     await ensureKnowledgeMeta()
     const history = await chatApi.getChatList(session.session_id, 1, 100)
@@ -152,45 +144,8 @@ async function restoreDefaultLiveSession() {
     scrollToBottom()
   } catch {
     // 加载失败时保持空白会话（首次提问时后端自动创建默认会话）
-  } finally {
-    historyLoading.value = false
   }
 }
-
-// ---- 思考开关（输入栏内按钮触发；变更后同步给父组件并持久化到默认会话） ----
-function syncThinking(value: boolean) {
-  enableThinking.value = value
-  emit('update:enableThinking', value)
-  emit('thinking-change', value)
-}
-
-async function handleToggleThinking(value: boolean) {
-  const sid = activeSessionId.value
-  if (!sid) return
-  try {
-    await chatApi.updateSession({ session_id: sid, enable_thinking: value })
-  } catch (e: any) {
-    syncThinking(!value)
-    ElMessage.error(e?.message || '思考开关保存失败')
-  }
-}
-
-/** 输入栏深度思考按钮：本地切换并持久化 */
-function toggleThinking() {
-  if (streaming.value) return
-  const next = !enableThinking.value
-  syncThinking(next)
-  void handleToggleThinking(next)
-}
-
-// 父组件显式传入的 enableThinking 变化时同步到本地（本地点击已经通过 syncThinking 同步，这里避免重复持久化）
-watch(
-  () => props.enableThinking,
-  (val) => {
-    if (typeof val !== 'boolean' || val === enableThinking.value) return
-    enableThinking.value = val
-  },
-)
 
 // 流式状态同步给父组件（用于禁用相关按钮等）
 watch(streaming, (val) => emit('streaming-change', !!val))
@@ -311,7 +266,7 @@ async function sendMessage(questionOverride?: string, reusedClientMsgId?: string
     knowledgeIds: [...selectedKnowledgeIds.value],
     // 尚未拿到服务端默认会话 ID 时传前端生成 id，由服务端首行 session 事件回传实际 ID
     sessionId: activeSessionId.value || generateChatSessionId(),
-    enableThinking: enableThinking.value,
+    enableThinking: false,
     clientMsgId: clientMsgIdRef,
     onSession: (sid) => {
       activeSessionId.value = sid
@@ -386,17 +341,11 @@ onUnmounted(() => {
     <!-- 消息区 -->
     <div ref="scrollRef" class="rc-scroll">
       <div v-if="messages.length === 0" class="rc-welcome">
-        <div class="rc-welcome-icon">
-          <svg width="24" height="24" viewBox="0 0 48 48" fill="none">
-            <rect x="8" y="10" width="32" height="24" rx="8" fill="#262A30" />
-            <circle cx="18" cy="22" r="2.4" fill="#FFFFFF" />
-            <circle cx="30" cy="22" r="2.4" fill="#FFFFFF" />
-            <path d="M18 27.5c2.4 2 9.6 2 12 0" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" />
-            <path d="M24 34v4M18 40h12" stroke="#A5AAB4" stroke-width="2" stroke-linecap="round" />
-          </svg>
+        <div class="rc-welcome-mascot">
+          <img :src="aiAssistantUrl" alt="AI 助手小迹" class="rc-welcome-mascot-img" />
         </div>
-        <p class="rc-welcome-title">Hi 我是你的AI助手小析</p>
-        <p class="rc-welcome-desc">{{ historyLoading ? '正在加载会中对话记录...' : '可以随时问我当前会议的讨论内容' }}</p>
+        <p class="rc-welcome-title">Hi 我是你的AI助手小迹</p>
+        <p class="rc-welcome-desc">根据当前会议内容进行回答，可直接提问或选择知识库</p>
       </div>
 
       <div
@@ -477,21 +426,6 @@ onUnmounted(() => {
               <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
             </svg>
             <span v-if="kbCount > 0" class="rc-kb-badge">{{ kbCount }}</span>
-          </button>
-          <!-- 深度思考开关（位于输入栏右侧、发送按钮左侧） -->
-          <button
-            type="button"
-            class="rc-thinking-btn"
-            :class="{ active: enableThinking }"
-            :disabled="streaming"
-            :title="enableThinking ? '深度思考已开启（回答更深入，但首字会更慢）' : '开启深度思考'"
-            aria-label="深度思考"
-            @click="toggleThinking"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M9 18h6M10 21h4" />
-              <path d="M12 3a6 6 0 0 0-3.5 10.9c.6.45 1 1.15 1 1.9V16h5v-.2c0-.75.4-1.45 1-1.9A6 6 0 0 0 12 3z" />
-            </svg>
           </button>
           <button
             v-if="streaming"
@@ -624,17 +558,23 @@ onUnmounted(() => {
   padding: 16px 12px;
 }
 
-.rc-welcome-icon {
-  width: 52px;
-  height: 52px;
-  border-radius: 16px;
-  background: #FFFFFF;
-  border: 1px solid var(--color-stone-200);
-  box-shadow: var(--shadow-sm);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 12px;
+.rc-welcome-mascot {
+  width: clamp(120px, 36%, 156px);
+  margin-bottom: 4px;
+  animation: rcMascotFloat 5s ease-in-out infinite;
+}
+
+.rc-welcome-mascot-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 10px 16px rgba(30, 80, 160, 0.14));
+}
+
+@keyframes rcMascotFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
 }
 
 .rc-welcome-title {
@@ -923,36 +863,6 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-// 深度思考开关（位于输入栏内、发送按钮左侧）
-.rc-thinking-btn {
-  width: 32px;
-  height: 32px;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--color-stone-500);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-
-  &:hover:not(:disabled) {
-    background: var(--color-stone-100);
-    color: var(--color-stone-900);
-  }
-
-  &.active {
-    background: #EEF2FF;
-    color: #4338CA;
-  }
-
-  &:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
 }
 
 .rc-kb-btn {
@@ -1280,5 +1190,4 @@ onUnmounted(() => {
   }
 }
 
-// 深度思考开关位于 AI 对话区输入栏内、发送按钮左侧（rc-thinking-btn）
 </style>

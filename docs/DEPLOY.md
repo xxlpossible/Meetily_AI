@@ -1,8 +1,8 @@
-# Meetily 生产环境部署指南
+# 言有迹 生产环境部署指南
 
 > **当前生产配置说明：** 正式入口为 `https://meeting.meetilyai.cn`（旧 `meetilyai.cn` / `www.meetilyai.cn` 已弃用，不做跳转），会议 STUN/TURN 使用 `turn.meetilyai.cn`。数据库名为 `meetily_db`。本文是部署、域名和 HTTPS 配置的统一维护入口。
 
-> 从零开始，将 Meetily（实时会议与问答平台）部署到云服务器。
+> 从零开始，将 言有迹（实时会议与问答平台）部署到云服务器。
 > 适用配置：**4核4G**，公网 IP **106.52.186.56**，操作系统 **CentOS 7.6（裸机，未预装任何软件）**。
 > CentOS 7 已 EOL，官方 yum 源已下线，必须先按下文切换到 vault 归档源。
 
@@ -545,7 +545,7 @@ docker compose logs --tail=50 backend
 
 在浏览器中访问：`https://meeting.meetilyai.cn`
 
-应能看到 Meetily 的登录/注册页面。
+应能看到 言有迹 的登录/注册页面。
 
 ### 8.2 验证 API
 

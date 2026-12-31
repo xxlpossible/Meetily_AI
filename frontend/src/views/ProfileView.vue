@@ -1,9 +1,9 @@
 <script setup lang="ts">
 // ============================================================
 // ProfileView — 用户信息编辑
-// 功能：可编辑用户头像、昵称、修改密码、绑定的电话号码
+// 功能：可编辑用户头像、昵称、修改密码
 // ============================================================
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules, UploadRequestOptions } from 'element-plus'
@@ -19,7 +19,7 @@ function getErrorMessage(e: any, fallback: string): string {
   return e?.response?.data?.detail || e?.message || fallback
 }
 
-const activeTab = ref<'profile' | 'password' | 'phone'>('profile')
+const activeTab = ref<'profile' | 'password'>('profile')
 
 // ========== 资料编辑 ==========
 const profileFormRef = ref<FormInstance>()
@@ -141,36 +141,6 @@ async function handleChangePassword() {
   }
 }
 
-// ========== 绑定手机号 ==========
-const phoneFormRef = ref<FormInstance>()
-const phoneForm = reactive({ phoneNumber: '' })
-const bindingPhone = ref(false)
-const phoneRules: FormRules = {
-  phoneNumber: [
-    { required: true, message: '请输入手机号', trigger: 'blur' },
-    { pattern: /^1[3-9]\d{9}$/, message: '请输入正确的 11 位手机号', trigger: 'blur' },
-  ],
-}
-
-const displayPhone = computed(() => auth.phoneMasked || '未绑定手机号')
-const phoneActionLabel = computed(() => (auth.phoneBound ? '更换手机号' : '绑定手机号'))
-
-async function handleBindPhone() {
-  const valid = await phoneFormRef.value?.validate().catch(() => false)
-  if (!valid) return
-  bindingPhone.value = true
-  try {
-    await auth.updatePhone(phoneForm.phoneNumber.trim())
-    ElMessage.success(auth.phoneBound ? '手机号已更新' : '手机号已绑定')
-    phoneForm.phoneNumber = ''
-    phoneFormRef.value?.resetFields()
-  } catch (e: any) {
-    ElMessage.error(getErrorMessage(e, '手机号更新失败，请稍后重试'))
-  } finally {
-    bindingPhone.value = false
-  }
-}
-
 onMounted(() => {
   profileForm.username = auth.username
   auth.fetchProfile()
@@ -183,7 +153,7 @@ onMounted(() => {
       <!-- ========== 页头 ========== -->
       <div class="page-head">
         <h1 class="page-title">用户中心</h1>
-        <p class="page-subtitle">管理您的头像、昵称、密码与绑定手机号</p>
+        <p class="page-subtitle">管理您的头像、昵称与密码</p>
       </div>
 
       <div class="profile-grid">
@@ -193,12 +163,6 @@ onMounted(() => {
             <img :src="auth.avatar || defaultAvatarUrl" alt="头像" />
           </div>
           <div class="summary-name">{{ auth.username || '未登录用户' }}</div>
-          <div class="summary-phone">{{ displayPhone }}</div>
-          <div class="summary-badges">
-            <span class="summary-badge" :class="{ on: auth.phoneBound }">
-              {{ auth.phoneBound ? '已绑定手机号' : '未绑定手机号' }}
-            </span>
-          </div>
         </aside>
 
         <!-- 右侧：编辑区 -->
@@ -219,14 +183,6 @@ onMounted(() => {
               @click="activeTab = 'password'"
             >
               修改密码
-            </button>
-            <button
-              type="button"
-              class="profile-tab"
-              :class="{ active: activeTab === 'phone' }"
-              @click="activeTab = 'phone'"
-            >
-              绑定手机号
             </button>
           </nav>
 
@@ -301,35 +257,6 @@ onMounted(() => {
             </div>
           </div>
 
-          <!-- ===== 绑定手机号 ===== -->
-          <div v-show="activeTab === 'phone'" class="tab-panel">
-            <div class="panel-section">
-              <h2 class="section-title">绑定的电话号码</h2>
-              <div class="current-phone-box">
-                <div class="current-phone-label">当前绑定号码</div>
-                <div class="current-phone-value" :class="{ unbound: !auth.phoneBound }">
-                  {{ displayPhone }}
-                </div>
-              </div>
-              <el-form ref="phoneFormRef" :model="phoneForm" :rules="phoneRules" label-position="top">
-                <el-form-item prop="phoneNumber">
-                  <template #label><span class="form-label">{{ phoneActionLabel }}</span></template>
-                  <el-input
-                    v-model="phoneForm.phoneNumber"
-                    maxlength="11"
-                    placeholder="请输入 11 位手机号"
-                    @keyup.enter="handleBindPhone"
-                  />
-                </el-form-item>
-                <p class="phone-tip">手机号仅用于账号安全验证与通知，页面中只展示脱敏后的号码。</p>
-                <div class="form-actions">
-                  <el-button type="primary" :loading="bindingPhone" @click="handleBindPhone">
-                    {{ auth.phoneBound ? '更换手机号' : '绑定手机号' }}
-                  </el-button>
-                </div>
-              </el-form>
-            </div>
-          </div>
         </section>
       </div>
     </div>
@@ -405,32 +332,6 @@ onMounted(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.summary-phone {
-  font-size: 13px;
-  color: var(--color-stone-500);
-  margin-top: 4px;
-}
-
-.summary-badges {
-  margin-top: 14px;
-  display: flex;
-  justify-content: center;
-}
-
-.summary-badge {
-  padding: 4px 12px;
-  border-radius: 20px;
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--color-stone-100);
-  color: var(--color-stone-500);
-
-  &.on {
-    background: #ECFDF5;
-    color: #065F46;
-  }
 }
 
 // ============================================================
@@ -530,42 +431,6 @@ onMounted(() => {
   margin-top: 4px;
 }
 
-.current-phone-box {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: var(--color-stone-50);
-  border: 1px solid var(--color-stone-200);
-  margin-bottom: 16px;
-}
-
-.current-phone-label {
-  font-size: 13px;
-  color: var(--color-stone-500);
-}
-
-.current-phone-value {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--color-stone-800);
-  letter-spacing: 0.04em;
-
-  &.unbound {
-    color: var(--color-stone-400);
-    font-weight: 500;
-    font-size: 14px;
-    letter-spacing: 0;
-  }
-}
-
-.phone-tip {
-  font-size: 13px;
-  color: var(--color-stone-400);
-  margin: -6px 0 14px;
-}
-
 :deep(.el-form-item) {
   margin-bottom: 20px;
 }
@@ -637,11 +502,6 @@ onMounted(() => {
     margin: 0;
     flex-shrink: 0;
   }
-
-  .summary-badges {
-    margin-top: 0;
-    margin-left: auto;
-  }
 }
 
 @include respond-to(sm) {
@@ -673,10 +533,6 @@ onMounted(() => {
   .avatar-preview {
     width: 64px;
     height: 64px;
-  }
-
-  .summary-badges {
-    display: none;
   }
 }
 </style>

@@ -1637,11 +1637,12 @@ onBeforeUnmount(() => {
 }
 
 .minutes-chat {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 14px 16px 12px;
+  overflow: hidden;
 }
 
 .minutes-body {

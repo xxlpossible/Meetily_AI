@@ -40,8 +40,6 @@ const tabItems = [
 const showLogoutConfirm = ref(false)
 const recentNavigatingId = ref<string | null>(null)
 
-const displayPhone = computed(() => auth.phoneMasked || '未绑定手机号')
-
 const activeNav = computed(() => {
   const name = route.name?.toString() || ''
   if (name.startsWith('knowledge')) return 'knowledge'
@@ -116,7 +114,6 @@ async function openRecentMeeting(meetingId: string) {
         </div>
         <div class="user-card-info">
           <div class="user-name">{{ auth.username || '未登录用户' }}</div>
-          <div class="user-phone">{{ displayPhone }}</div>
         </div>
         <el-icon class="user-card-arrow"><ArrowRight /></el-icon>
       </div>
@@ -271,15 +268,6 @@ async function openRecentMeeting(meetingId: string) {
   font-size: 15px;
   font-weight: 600;
   color: var(--color-stone-800);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.user-phone {
-  font-size: 12px;
-  color: var(--color-stone-400);
-  margin-top: 2px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

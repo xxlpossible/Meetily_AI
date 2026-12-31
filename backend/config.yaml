@@ -1,4 +1,4 @@
-# Meetily 配置文件
+# 言有迹 配置文件
 # Docker 部署：使用服务名作为地址（mysql/redis 是 docker-compose 中的 service name）
 # 本地开发：设置环境变量 LOCAL_DEV=true 自动切换为 127.0.0.1
 # 密码通过 ${MYSQL_ROOT_PASSWORD} 从 .env 注入，不写明文
