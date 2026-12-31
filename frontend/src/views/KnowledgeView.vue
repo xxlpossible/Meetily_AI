@@ -555,8 +555,10 @@ onUnmounted(() => {
             <img :src="knowledgeMascotUrl" alt="知识库助手" class="kb-hero-mascot-img" />
           </div>
           <div class="kb-hero-text">
-            <h1 class="kb-hero-title">你的专属知识宝库</h1>
-            <p class="kb-hero-subtitle">从资料整理到智能检索，让知识自由流动</p>
+            <h1 class="kb-hero-title">
+              你的专属知识宝库
+              <span class="kb-hero-title-accent">从资料整理到智能检索，让知识自由流动</span>
+            </h1>
           </div>
           <span class="kb-hero-deco kb-hero-deco-1" aria-hidden="true"></span>
           <span class="kb-hero-deco kb-hero-deco-2" aria-hidden="true"></span>
@@ -1194,14 +1196,17 @@ onUnmounted(() => {
   line-height: 1.25;
   color: var(--color-stone-900);
   letter-spacing: 0.01em;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 12px;
 }
 
-.kb-hero-subtitle {
-  margin-top: 6px;
-  font-size: 14.5px;
-  line-height: 1.65;
+.kb-hero-title-accent {
+  font-size: 15px;
+  font-weight: 600;
   color: var(--color-stone-500);
-  max-width: 560px;
+  letter-spacing: 0.02em;
 }
 
 .kb-hero-deco {
@@ -2573,11 +2578,11 @@ onUnmounted(() => {
 
   .kb-hero-title {
     font-size: 20px;
+    gap: 2px 10px;
   }
 
-  .kb-hero-subtitle {
+  .kb-hero-title-accent {
     font-size: 13px;
-    line-height: 1.55;
   }
 
   .kb-head {
