@@ -7,12 +7,17 @@
 # ── 阶段 1: 构建 ──
 FROM node:20-alpine AS builder
 
+# npm 镜像源（默认腾讯云镜像，适配腾讯云服务器；可通过 --build-arg 覆盖）
+ARG NPM_REGISTRY=https://mirrors.cloud.tencent.com/npm/
+ENV NPM_CONFIG_REGISTRY=${NPM_REGISTRY}
+
 WORKDIR /app
 
 # 安装依赖（利用 Docker 缓存层）
-# 使用淘宝 npm 镜像加速
+# 使用腾讯云 npm 镜像加速；package-lock.json 中的 resolved URL 统一改写为该镜像
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm config set registry https://registry.npmmirror.com && npm ci
+RUN sed -i "s|https://registry.npmmirror.com|${NPM_REGISTRY%/}|g" package-lock.json \
+    && npm ci
 
 # 复制源码
 COPY frontend/ .
@@ -24,7 +29,9 @@ COPY frontend/.env.production .env.production
 RUN npx vite build
 
 # ── 阶段 2: 运行 ──
-FROM nginx:alpine
+# 固定 nginx 1.27-alpine：最新版 nginx:alpine (1.31+) 在 CentOS 7 / Linux 3.10 内核 + 默认 seccomp 下
+# 写入 /run/nginx.pid 会被 pwrite 拦截（Operation not permitted）而无法启动
+FROM nginx:1.27-alpine
 
 LABEL maintainer="dbs"
 LABEL description="言有迹 Frontend + Nginx"
