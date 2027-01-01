@@ -192,7 +192,7 @@ async def temp_chat(body: UserTempQA, current_user: User = Depends(get_current_u
             session_id=body.session_id,
             knowledge_ids=knowledge_ids if body.knowledge_ids is not None else None,
             enable_thinking=body.enable_thinking,
-            session_name=_generate_session_name(question) if _created else None,
+            session_name=_generate_session_name(question),
         )
     except ScopeValidationError as exc:
         _raise_http(exc)

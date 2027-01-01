@@ -13,7 +13,10 @@ import type { ChatScope, ChatSession, ChatSource, KnowledgeItem, SSEChatMessage 
 import { renderMarkdown } from '@/utils/markdown'
 import ChatSourcesBlock from '@/components/ChatSourcesBlock.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import { useAuthStore } from '@/stores'
 import aiAssistantUrl from '@/assets/ai-assistant.png'
+import aiAvatarUrl from '@/assets/ai-avatar.png'
+import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 const props = defineProps<{
   meetingId: string
@@ -27,6 +30,8 @@ interface LocalChatMessage {
   streaming?: boolean
   sources?: ChatSource[]
 }
+
+const auth = useAuthStore()
 
 // ---- 会话状态 ----
 const messages = ref<LocalChatMessage[]>([])
@@ -561,8 +566,18 @@ onUnmounted(() => {
         :class="msg.role"
       >
         <div class="mc-msg-avatar" :class="msg.role">
-          <span v-if="msg.role === 'assistant'">AI</span>
-          <span v-else>我</span>
+          <img
+            v-if="msg.role === 'assistant'"
+            :src="aiAvatarUrl"
+            alt="AI 助手"
+            class="mc-msg-avatar-img"
+          />
+          <img
+            v-else
+            :src="auth.avatar || defaultAvatarUrl"
+            alt="用户头像"
+            class="mc-msg-avatar-img"
+          />
         </div>
         <div class="mc-msg-content">
           <div
@@ -938,22 +953,19 @@ onUnmounted(() => {
   width: 28px;
   height: 28px;
   border-radius: 50%;
+  overflow: hidden;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
-  font-weight: 700;
+  background: var(--color-stone-100);
+}
 
-  &.assistant {
-    background: var(--color-stone-900);
-    color: #FFFFFF;
-  }
-
-  &.user {
-    background: var(--color-stone-200);
-    color: var(--color-stone-700);
-  }
+.mc-msg-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .mc-msg-content {

@@ -950,8 +950,9 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Chat 视图：固定当前会议，仅可选知识库 -->
-          <div v-if="activeView === 'chat'" class="minutes-chat">
-            <MeetingChatPanel :meeting-id="meetingId" :meeting-name="displayName" />
+          <!-- 使用 v-show 保留组件实例：切换「纪要 / Chat」时聊天记录与已选知识库不丢失 -->
+          <div v-show="activeView === 'chat'" class="minutes-chat">
+            <MeetingChatPanel :key="meetingId" :meeting-id="meetingId" :meeting-name="displayName" />
           </div>
         </section>
 

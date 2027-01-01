@@ -12,11 +12,13 @@ import { ElMessage } from 'element-plus'
 import { chatApi, knowledgeApi } from '@/api'
 import { generateChatSessionId } from '@/api/modules/chat'
 import type { ChatSession, ChatSource, KnowledgeItem } from '@/api/types'
-import { useMeetingStore } from '@/stores'
+import { useAuthStore, useMeetingStore } from '@/stores'
 import { useTempChat } from '@/composables/useTempChat'
 import ChatSourcesBlock from '@/components/ChatSourcesBlock.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import aiAssistantUrl from '@/assets/ai-assistant.png'
+import aiAvatarUrl from '@/assets/ai-avatar.png'
+import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 // 兼容旧调用方传入的 context（不再用于请求，后端直接读取实时转录）
 defineProps<{
@@ -37,6 +39,7 @@ interface ChatMsg {
 
 const route = useRoute()
 const meetingStore = useMeetingStore()
+const auth = useAuthStore()
 const { streaming, sessionId: defaultSessionId, ask, abort } = useTempChat()
 
 // 当前会议 ID：优先路由参数，回退 meeting store
@@ -355,8 +358,18 @@ onUnmounted(() => {
         :class="msg.role"
       >
         <div class="rc-avatar" :class="msg.role">
-          <span v-if="msg.role === 'assistant'">AI</span>
-          <span v-else>我</span>
+          <img
+            v-if="msg.role === 'assistant'"
+            :src="aiAvatarUrl"
+            alt="AI 助手"
+            class="rc-avatar-img"
+          />
+          <img
+            v-else
+            :src="auth.avatar || defaultAvatarUrl"
+            alt="用户头像"
+            class="rc-avatar-img"
+          />
         </div>
         <div class="rc-msg-content">
           <div
@@ -611,22 +624,19 @@ onUnmounted(() => {
   width: 26px;
   height: 26px;
   border-radius: 50%;
+  overflow: hidden;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
-  font-weight: 700;
+  background: var(--color-stone-100);
+}
 
-  &.assistant {
-    background: var(--color-stone-900);
-    color: #FFFFFF;
-  }
-
-  &.user {
-    background: var(--color-stone-200);
-    color: var(--color-stone-700);
-  }
+.rc-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .rc-msg-content {

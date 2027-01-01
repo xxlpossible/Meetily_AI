@@ -18,6 +18,8 @@ import { MeetingStatus } from '@/api/types'
 import { useAuthStore } from '@/stores'
 import { meetingApi, knowledgeApi, chatApi } from '@/api'
 import aiAssistantUrl from '@/assets/ai-assistant.png'
+import aiAvatarUrl from '@/assets/ai-avatar.png'
+import defaultAvatarUrl from '@/assets/default-avatar.png'
 
 const route = useRoute()
 const router = useRouter()
@@ -30,8 +32,19 @@ const chatScrollRef = ref<HTMLElement>()
 const inputTextareaRef = ref<HTMLTextAreaElement>()
 
 // ===== 上下文选择（会议 / 知识库） =====
-const selectedMeetingIds = ref<string[]>([])
-const selectedKnowledgeIds = ref<string[]>([])
+// 选择状态保存在 chatStore 中：切换页面导致组件卸载后重新进入对话页仍可恢复
+const selectedMeetingIds = computed<string[]>({
+  get: () => chatStore.selectedMeetingIds,
+  set: (value) => {
+    chatStore.selectedMeetingIds = value
+  },
+})
+const selectedKnowledgeIds = computed<string[]>({
+  get: () => chatStore.selectedKnowledgeIds,
+  set: (value) => {
+    chatStore.selectedKnowledgeIds = value
+  },
+})
 // 思考开关已隐藏，固定关闭
 const contextModalOpen = ref(false)
 const contextTab = ref<'meeting' | 'knowledge'>('meeting')
@@ -577,6 +590,14 @@ onMounted(async () => {
   const routeSessionId = route.params.sessionId as string | undefined
   if (routeSessionId) {
     await restoreSessionById(routeSessionId)
+    return
+  }
+  // 从其它页面返回对话页：沿用 store 中保留的当前会话与上下文选择
+  if (chatStore.currentSession && !chatStore.hasSelection) {
+    chatStore.restoreSelectionFromSession(chatStore.currentSession)
+  }
+  if (hasContext.value) {
+    await Promise.all([ensureMeetingMeta(), ensureKnowledgeMeta()])
   }
 })
 
@@ -642,8 +663,18 @@ onUnmounted(() => {
           :class="msg.role"
         >
           <div class="msg-avatar" :class="msg.role">
-            <span v-if="msg.role === 'assistant'">AI</span>
-            <span v-else>{{ auth.username?.charAt(0) || '我' }}</span>
+            <img
+              v-if="msg.role === 'assistant'"
+              :src="aiAvatarUrl"
+              alt="AI 助手"
+              class="msg-avatar-img"
+            />
+            <img
+              v-else
+              :src="auth.avatar || defaultAvatarUrl"
+              alt="用户头像"
+              class="msg-avatar-img"
+            />
           </div>
           <div class="msg-content">
             <div
@@ -1163,23 +1194,19 @@ onUnmounted(() => {
   width: 34px;
   height: 34px;
   border-radius: 50%;
+  overflow: hidden;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
-  font-weight: 700;
-  font-family: var(--font-body);
+  background: var(--color-stone-100);
+}
 
-  &.assistant {
-    background: var(--color-stone-900);
-    color: #FFFFFF;
-  }
-
-  &.user {
-    background: var(--color-stone-200);
-    color: var(--color-stone-700);
-  }
+.msg-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .msg-content {

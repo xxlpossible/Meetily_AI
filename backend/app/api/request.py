@@ -5,6 +5,10 @@ import re
 from pydantic import field_validator
 from sqlmodel import Field, SQLModel
 
+# 用户名（昵称）：3-20 位，仅含汉字、字母、数字、下划线
+USERNAME_PATTERN = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9_]{3,20}$")
+USERNAME_RULE_MESSAGE = "用户名需 3-20 位，仅含汉字、字母、数字、下划线"
+
 
 class UserQA(SQLModel):
     task_id: str | None = Field(default=None)
@@ -98,8 +102,8 @@ class UserRegister(SQLModel):
         if v is None or not str(v).strip():
             raise ValueError("用户名不能为空")
         v = str(v).strip()
-        if not re.match(r"^[a-zA-Z][a-zA-Z0-9_]{2,19}$", v):
-            raise ValueError("用户名需 3-20 位，以字母开头，仅含字母、数字、下划线")
+        if not USERNAME_PATTERN.match(v):
+            raise ValueError(USERNAME_RULE_MESSAGE)
         return v
 
     @field_validator("password")
@@ -139,8 +143,8 @@ class UserProfileUpdate(SQLModel):
         v = str(v).strip()
         if not v:
             raise ValueError("用户名不能为空")
-        if not re.match(r"^[a-zA-Z][a-zA-Z0-9_]{2,19}$", v):
-            raise ValueError("用户名需 3-20 位，以字母开头，仅含字母、数字、下划线")
+        if not USERNAME_PATTERN.match(v):
+            raise ValueError(USERNAME_RULE_MESSAGE)
         return v
 
 
