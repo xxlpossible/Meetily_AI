@@ -184,6 +184,21 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
     pollTargets.delete(fileId)
   }
 
+  /** 重置全部知识库状态（退出登录 / 切换账号时调用，避免串号） */
+  function reset(): void {
+    pollTargets.clear()
+    togglePolling()
+    knowledgeList.value = []
+    currentKnowledgeId.value = ''
+    currentKnowledgeName.value = ''
+    currentKnowledgeDesc.value = ''
+    currentKnowledgeCreater.value = 0
+    currentKnowledgeAcceptUsers.value = []
+    files.value = []
+    userList.value = []
+    fileStateMap.clear()
+  }
+
   /** 删除知识库 */
   async function deleteKnowledge(knowledgeId: string): Promise<void> {
     await knowledgeApi.deleteKnowledge(knowledgeId)
@@ -226,5 +241,6 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
     deleteFile,
     deleteKnowledge,
     getFileChunks,
+    reset,
   }
 })

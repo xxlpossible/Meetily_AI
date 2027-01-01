@@ -27,8 +27,8 @@ const profileForm = reactive({ username: '' })
 const savingProfile = ref(false)
 const uploadingAvatar = ref(false)
 
-/** 昵称规则：去除首尾空白后 3-20 位，仅含汉字、字母、数字、下划线 */
-const PROFILE_USERNAME_PATTERN = /^[\u4e00-\u9fa5A-Za-z0-9_]{3,20}$/
+/** 昵称规则：去除首尾空白后 3-20 位，仅含字母、数字、下划线，不能以下划线开头 */
+const PROFILE_USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_]{2,19}$/
 const profileUsernameValidator = (_rule: any, value: string, cb: (err?: Error) => void) => {
   const trimmed = (value || '').trim()
   if (!trimmed) {
@@ -36,7 +36,7 @@ const profileUsernameValidator = (_rule: any, value: string, cb: (err?: Error) =
     return
   }
   if (!PROFILE_USERNAME_PATTERN.test(trimmed)) {
-    cb(new Error('昵称需 3-20 位，仅含汉字、字母、数字、下划线'))
+    cb(new Error('昵称 3-20 位，仅含字母、数字、下划线，不以下划线开头'))
     return
   }
   cb()
@@ -228,7 +228,7 @@ onMounted(() => {
               <el-form ref="profileFormRef" :model="profileForm" :rules="profileRules" label-position="top">
                 <el-form-item prop="username">
                   <template #label><span class="form-label">昵称</span></template>
-                  <el-input v-model="profileForm.username" placeholder="3-20位，支持汉字、字母、数字、下划线" />
+                  <el-input v-model="profileForm.username" placeholder="3-20位，字母/数字开头，含字母、数字、下划线" />
                 </el-form-item>
                 <div class="form-actions">
                   <el-button type="primary" :loading="savingProfile" @click="handleSaveProfile">

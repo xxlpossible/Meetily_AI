@@ -7,6 +7,8 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { authApi, userApi } from '@/api'
 import { getAccessToken, clearTokens } from '@/api/request'
+import { useChatStore } from './chat'
+import { useKnowledgeStore } from './knowledge'
 import type { LoginRequest, RegisterRequest, UpdateProfileRequest, ChangePasswordRequest } from '@/api/types'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -51,9 +53,17 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  /** 重置与当前账号绑定的业务 store，避免切换账号后残留上一个账号的会话/选择 */
+  function resetUserScopedStores(): void {
+    useChatStore().resetAll()
+    useKnowledgeStore().reset()
+  }
+
   /** 登录 */
   async function login(data: LoginRequest): Promise<void> {
     await authApi.login(data)
+    // 切换账号时清空上一个账号遗留的对话与知识库状态
+    resetUserScopedStores()
     accessToken.value = getAccessToken()
     username.value = data.username
     localStorage.setItem('username', data.username)
@@ -112,6 +122,7 @@ export const useAuthStore = defineStore('auth', () => {
     phoneMasked.value = ''
     phoneBound.value = false
     localStorage.removeItem('avatar')
+    resetUserScopedStores()
   }
 
   // 初始化时解析 userId

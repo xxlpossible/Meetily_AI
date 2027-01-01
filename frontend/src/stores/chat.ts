@@ -397,6 +397,32 @@ export const useChatStore = defineStore('chat', () => {
     isStreaming.value = false
   }
 
+  /**
+   * 重置全部对话状态（退出登录 / 切换账号时调用）。
+   * 避免上一个账号的当前会话、已选会议/知识库被带到新账号，触发越权访问提示。
+   */
+  function resetAll(): void {
+    sessionList.value = []
+    sessionTotal.value = 0
+    sessionPage.value = 1
+    sessionSearch.value = ''
+    sessionScopeFilter.value = null
+    sessionMeetingIdFilter.value = null
+    currentSession.value = null
+    messages.value = []
+    isStreaming.value = false
+    availableMeetings.value = []
+    availableKnowledge.value = []
+    meetingPage.value = 1
+    knowledgePage.value = 1
+    meetingTotal.value = 0
+    knowledgeTotal.value = 0
+    meetingSearch.value = ''
+    knowledgeSearch.value = ''
+    selectedMeetingIds.value = []
+    selectedKnowledgeIds.value = []
+  }
+
   return {
     // State
     sessionList,
@@ -450,5 +476,6 @@ export const useChatStore = defineStore('chat', () => {
     setMessageSources,
     loadHistory,
     clearMessages,
+    resetAll,
   }
 })

@@ -38,14 +38,14 @@ async function handleLogin() {
 const registerFormRef = ref<FormInstance>()
 const registerForm = reactive({ username: '', password: '', confirmPassword: '' })
 
-/** 用户名（昵称）规则：去除首尾空白后 3-20 位，仅含汉字、字母、数字、下划线 */
-const USERNAME_PATTERN = /^[\u4e00-\u9fa5A-Za-z0-9_]{3,20}$/
+/** 用户名（昵称）规则：去除首尾空白后 3-20 位，仅含字母、数字、下划线，不能以下划线开头 */
+const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_]{2,19}$/
 
 const usernameValidator = (_rule: any, value: string, cb: (err?: Error) => void) => {
   const trimmed = (value || '').trim()
   if (!trimmed) { cb(new Error('请输入用户名')); return }
   if (!USERNAME_PATTERN.test(trimmed)) {
-    cb(new Error('用户名需 3-20 位，仅含汉字、字母、数字、下划线'))
+    cb(new Error('用户名 3-20 位，仅含字母、数字、下划线，不以下划线开头'))
     return
   }
   cb()
@@ -232,7 +232,7 @@ const cardSubtitle = computed(() =>
         <section v-show="activeTab === 'register'" class="form-section">
           <el-form ref="registerFormRef" :model="registerForm" :rules="registerRules" label-position="top" @keyup.enter="handleRegister">
             <el-form-item prop="username">
-              <el-input v-model="registerForm.username" placeholder="请输入用户名（3-20位，支持汉字、字母、数字、下划线）" size="large">
+              <el-input v-model="registerForm.username" placeholder="请输入用户名（3-20位，字母/数字开头，含字母、数字、下划线）" size="large">
                 <template #prefix>
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="12" cy="8" r="4" />

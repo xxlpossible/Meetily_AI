@@ -5,9 +5,9 @@ import re
 from pydantic import field_validator
 from sqlmodel import Field, SQLModel
 
-# 用户名（昵称）：3-20 位，仅含汉字、字母、数字、下划线
-USERNAME_PATTERN = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9_]{3,20}$")
-USERNAME_RULE_MESSAGE = "用户名需 3-20 位，仅含汉字、字母、数字、下划线"
+# 用户名（昵称）：3-20 位，仅含字母、数字、下划线，可以字母或数字开头，不能以下划线开头
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_]{2,19}$")
+USERNAME_RULE_MESSAGE = "用户名 3-20 位，仅含字母、数字、下划线，不以下划线开头"
 
 
 class UserQA(SQLModel):
